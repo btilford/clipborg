@@ -73,7 +73,9 @@ enum View {
 }
 
 /// Which pane has keyboard focus. `Tab` toggles; the list pane owns j/k/h/l navigation as
-/// before, the detail pane repurposes j/k/Up/Down (and Ctrl-d/Ctrl-u) to scroll instead.
+/// before, the detail pane repurposes j/k/Up/Down plus vim-style paging (Ctrl-d/u half page,
+/// Ctrl-f/b and PageDown/PageUp full page, g/G top/bottom) to scroll instead. List-mutating
+/// keys (d/D/e/p/s/u/a) only fire with list focus.
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Pane {
     List,
@@ -139,6 +141,12 @@ struct App {
     all_actions: Vec<Action>,
     focus: Pane,
     detail_scroll: u16,
+    /// Inner height of the detail pane, refreshed every draw. Drives page sizes for
+    /// Ctrl-d/u/f/b; one frame stale after a resize, self-healing on the next draw.
+    detail_view_height: u16,
+    /// Rendered (wrapped) line count minus viewport height — the largest useful scroll
+    /// offset. Refreshed every draw; zero for image/empty previews so paging is a no-op.
+    detail_max_scroll: u16,
     theme: Theme,
     highlighter: Highlighter,
     image_preview: ImagePreview,
@@ -481,11 +489,13 @@ fn run_app(
             ..Default::default()
         },
         status:
-            "j/k move  t tree  /search  f filter  Enter copy  p/s/u pin  e edit  d delete  D bulk-delete  q quit"
+            "j/k move  t tree  Tab detail (^d/^u page)  /search  f filter  Enter copy  p/s/u pin  e edit  d delete  D bulk-delete  q quit"
                 .into(),
         all_actions: config.all_actions(),
         focus: Pane::List,
         detail_scroll: 0,
+        detail_view_height: 0,
+        detail_max_scroll: 0,
         theme: Theme::load(&config.theme),
         highlighter: Highlighter::load(),
         image_preview: ImagePreview::new(),
@@ -525,13 +535,35 @@ fn run_app(
                         Pane::Detail => Pane::List,
                     };
                 }
+                // Ctrl paging (detail focus). These arms sit above the plain-char arms so a
+                // held Ctrl never falls through to d=delete / u=pin-until / f=filter below;
+                // with list focus they deliberately swallow the key instead.
+                KeyCode::Char(c @ ('d' | 'u' | 'f' | 'b'))
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    if app.focus == Pane::Detail {
+                        let delta = match c {
+                            'd' => app.detail_half_page(),
+                            'u' => -app.detail_half_page(),
+                            'f' => app.detail_full_page(),
+                            _ => -app.detail_full_page(),
+                        };
+                        app.detail_scroll_by(delta);
+                    }
+                }
+                KeyCode::PageDown if app.focus == Pane::Detail => {
+                    app.detail_scroll_by(app.detail_full_page());
+                }
+                KeyCode::PageUp if app.focus == Pane::Detail => {
+                    app.detail_scroll_by(-app.detail_full_page());
+                }
                 KeyCode::Char('j') | KeyCode::Down => match app.focus {
                     Pane::List => app.move_cursor(1),
-                    Pane::Detail => app.detail_scroll = app.detail_scroll.saturating_add(1),
+                    Pane::Detail => app.detail_scroll_by(1),
                 },
                 KeyCode::Char('k') | KeyCode::Up => match app.focus {
                     Pane::List => app.move_cursor(-1),
-                    Pane::Detail => app.detail_scroll = app.detail_scroll.saturating_sub(1),
+                    Pane::Detail => app.detail_scroll_by(-1),
                 },
                 KeyCode::Char('h') | KeyCode::Left if app.focus == Pane::List => {
                     app.collapse_or_up();
@@ -554,7 +586,7 @@ fn run_app(
                             app.cursor = app.rows.len() - 1;
                         }
                     }
-                    Pane::Detail => app.detail_scroll = app.detail_scroll.saturating_add(1000),
+                    Pane::Detail => app.detail_scroll = app.detail_max_scroll,
                 },
                 KeyCode::Enter => {
                     if let Some(e) = app.selected_entry() {
@@ -567,7 +599,7 @@ fn run_app(
                 // p: toggle favorite (forever). s: toggle session pin. u: prompt
                 // for an `until` duration. Three simple keys instead of a modal
                 // picker, matching the four pin modes without extra ceremony.
-                KeyCode::Char('p') => {
+                KeyCode::Char('p') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         let id = e.id;
                         let mode = if e.pin_mode == "forever" {
@@ -580,7 +612,7 @@ fn run_app(
                         app.reload(conn)?;
                     }
                 }
-                KeyCode::Char('s') => {
+                KeyCode::Char('s') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         let id = e.id;
                         let mode = if e.pin_mode == "session" {
@@ -593,7 +625,7 @@ fn run_app(
                         app.reload(conn)?;
                     }
                 }
-                KeyCode::Char('u') => {
+                KeyCode::Char('u') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         app.mode = Mode::PinDuration {
                             id: e.id,
@@ -601,7 +633,7 @@ fn run_app(
                         };
                     }
                 }
-                KeyCode::Char('a') => {
+                KeyCode::Char('a') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         let acts: Vec<Action> = crate::actions::applicable(&app.all_actions, e)
                             .into_iter()
@@ -617,7 +649,7 @@ fn run_app(
                         }
                     }
                 }
-                KeyCode::Char('e') => {
+                KeyCode::Char('e') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         if e.kind != "text" && e.kind != "files" {
                             app.status = format!("cannot edit {} entries", e.kind);
@@ -641,7 +673,7 @@ fn run_app(
                         }
                     }
                 }
-                KeyCode::Char('d') => {
+                KeyCode::Char('d') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         app.mode = Mode::ConfirmDelete {
                             ids: vec![e.id],
@@ -649,7 +681,7 @@ fn run_app(
                         };
                     }
                 }
-                KeyCode::Char('D') => {
+                KeyCode::Char('D') if app.focus == Pane::List => {
                     app.bulk = BulkDeleteState::default();
                     app.mode = Mode::BulkDelete;
                 }
@@ -1114,6 +1146,26 @@ impl App {
     fn bulk_active_for(&self, entry_idx: usize) -> bool {
         matches!(self.mode, Mode::BulkDelete) && self.bulk.selected.contains(&self.entries[entry_idx].id)
     }
+
+    /// Scroll the detail pane by `delta` lines, clamped into `0..=detail_max_scroll`.
+    /// `detail_max_scroll` is refreshed by `draw_detail` each frame, so the clamp can be one
+    /// frame stale — the next draw re-applies it.
+    fn detail_scroll_by(&mut self, delta: i32) {
+        let max = self.detail_max_scroll as i32;
+        self.detail_scroll = (self.detail_scroll as i32)
+            .saturating_add(delta)
+            .clamp(0, max) as u16;
+    }
+
+    /// Half page for Ctrl-d/u, matching vim's default `scroll` of half the window.
+    fn detail_half_page(&self) -> i32 {
+        (self.detail_view_height / 2).max(1) as i32
+    }
+
+    /// Full page for Ctrl-f/b and PageDown/PageUp, with vim's 2-line overlap.
+    fn detail_full_page(&self) -> i32 {
+        self.detail_view_height.saturating_sub(2).max(1) as i32
+    }
 }
 
 fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
@@ -1123,7 +1175,7 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         app.theme.border
     };
     let title = if app.focus == Pane::Detail {
-        " detail (Tab to list, j/k scroll) "
+        " detail (j/k ^d/^u ^f/^b g/G, Tab to list) "
     } else {
         " detail "
     };
@@ -1134,7 +1186,8 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let fg = app.theme.fg;
-    let scroll = app.detail_scroll;
+    app.detail_view_height = inner.height;
+    app.detail_max_scroll = 0;
 
     let Some(e) = app.selected_entry() else {
         f.render_widget(
@@ -1236,9 +1289,14 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
 
     let p = Paragraph::new(lines)
         .style(Style::default().fg(fg))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll, 0));
-    f.render_widget(p, inner);
+        .wrap(Wrap { trim: false });
+    // Wrapped line count, not raw lines — `Wrap` inflates the total, and a raw count would
+    // land `G` short of the real bottom. Clamp the scroll here too so a shrunk viewport or
+    // shorter entry can't leave the offset pointing past the end.
+    let total = p.line_count(inner.width).min(u16::MAX as usize) as u16;
+    app.detail_max_scroll = total.saturating_sub(inner.height);
+    app.detail_scroll = app.detail_scroll.min(app.detail_max_scroll);
+    f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
 }
 
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
@@ -1281,7 +1339,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
 fn draw_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     f.render_widget(
         Paragraph::new(
-            "hjkl/za/zR/zM tree  t view  Tab focus detail  R registers  /search  f filter  Enter copy  p/s/u pin  e edit  d/D delete  q quit",
+            "hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit  d/D delete  q quit",
         )
         .style(Style::default().fg(theme.subtext)),
         area,
