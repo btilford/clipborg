@@ -1,0 +1,21 @@
+[package]
+name = "clipvault"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.103"
+blake3 = "1.8.5"
+clap = { version = "4.6.1", features = ["derive"] }
+crossterm = "0.29.0"
+dirs = "6.0.0"
+ratatui = "0.30.2"
+regex = "1.13.0"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+toml = "1.1.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wayland-client = "0.31.14"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
