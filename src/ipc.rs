@@ -1,0 +1,290 @@
+//! Unix domain socket control plane for the running daemon: newline-delimited
+//! JSON requests/responses at `$XDG_RUNTIME_DIR/clipvault.sock`, plus a
+//! `subscribe` op that turns a connection into a one-way "something changed"
+//! push feed. Lets a UI (quickshell) avoid spawning a `clipvault` process per
+//! query and avoid polling for new captures.
+//!
+//! Each request opens its own short-lived `rusqlite::Connection` (WAL +
+//! busy_timeout already make concurrent opens safe — this mirrors how the
+//! CLI already talks to the db, just without the process-spawn cost). Not a
+//! replacement for the CLI: `clipvault delete`/`pin`/etc. run standalone
+//! still work, they just don't trigger the push notification since they
+//! don't go through this server.
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use tracing::{debug, warn};
+
+use crate::config::Config;
+use crate::db::{self, DeleteFilter, ListFilter};
+
+/// Fan-out signal for "the db changed, you may want to requery." Carries no
+/// payload — subscribers just get woken up and re-list.
+#[derive(Clone)]
+pub struct Subscribers(Arc<Mutex<Vec<mpsc::Sender<()>>>>);
+
+impl Subscribers {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    fn register(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        self.0.lock().unwrap().push(tx);
+        rx
+    }
+
+    pub fn notify_all(&self) {
+        let mut subs = self.0.lock().unwrap();
+        subs.retain(|tx| tx.send(()).is_ok());
+    }
+}
+
+impl Default for Subscribers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn socket_path() -> PathBuf {
+    dirs::runtime_dir()
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("clipvault.sock")
+}
+
+/// Bind and serve forever. Meant to run on its own thread; a bind failure
+/// (e.g. another daemon already holds the socket) is reported but not fatal
+/// to the caller — the clipboard-capture loop works fine without this.
+pub fn serve(db_path: &Path, config: &Config, subs: Subscribers) -> Result<()> {
+    let path = socket_path();
+    let _ = std::fs::remove_file(&path); // best-effort: clear a stale socket from a crashed daemon
+    let listener = UnixListener::bind(&path)
+        .with_context(|| format!("binding ipc socket at {}", path.display()))?;
+    debug!(path = %path.display(), "ipc socket listening");
+
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else { continue };
+        let db_path = db_path.to_path_buf();
+        let config = config.clone();
+        let subs = subs.clone();
+        std::thread::spawn(move || handle_conn(stream, &db_path, &config, &subs));
+    }
+    Ok(())
+}
+
+fn handle_conn(mut stream: UnixStream, db_path: &Path, config: &Config, subs: &Subscribers) {
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let reader = BufReader::new(reader_stream);
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = write_line(&mut stream, &json!({"error": e.to_string()}));
+                continue;
+            }
+        };
+        let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
+
+        if op == "subscribe" {
+            if write_line(&mut stream, &json!({"ok": true})).is_err() {
+                return;
+            }
+            let rx = subs.register();
+            for () in rx {
+                if write_line(&mut stream, &json!({"event": "changed"})).is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+
+        let (resp, changed) = handle_op(op, &req, db_path, config);
+        if changed {
+            subs.notify_all();
+        }
+        if write_line(&mut stream, &resp).is_err() {
+            return;
+        }
+    }
+}
+
+fn write_line(stream: &mut UnixStream, v: &Value) -> std::io::Result<()> {
+    let mut s = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
+    s.push('\n');
+    stream.write_all(s.as_bytes())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ListReq {
+    query: Option<String>,
+    app: Option<String>,
+    category: Option<String>,
+    kind: Option<String>,
+    pinned_only: bool,
+    limit: Option<u64>,
+    group_by: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EntryReq {
+    id: Option<i64>,
+    app: Option<String>,
+    action: Option<String>,
+    pinned: Option<bool>,
+}
+
+/// Returns (response, whether-a-subscriber-notification-is-warranted).
+fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, bool) {
+    let conn = match db::open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (json!({"error": e.to_string()}), false),
+    };
+
+    match op {
+        "list" => {
+            let r: ListReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            let filter = ListFilter {
+                query: r.query.filter(|s| !s.trim().is_empty()),
+                app: r.app,
+                category: r.category,
+                kind: r.kind,
+                pinned_only: r.pinned_only,
+                older_than_secs: None,
+                limit: r.limit.or(Some(100)),
+                group_by: r.group_by,
+            };
+            match db::list(&conn, &filter) {
+                Ok(mut entries) => {
+                    for e in &mut entries {
+                        e.content = None; // keep list payloads light, like `clipvault list --json`
+                    }
+                    (json!({"entries": entries}), false)
+                }
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "get" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            match db::get(&conn, id) {
+                Ok(e) => (json!({"entry": e}), false),
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "actions" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            match db::get(&conn, id) {
+                Ok(e) => {
+                    let acts = config.actions_for(&e);
+                    let out: Vec<Value> = acts
+                        .iter()
+                        .map(|a| json!({"id": a.id, "label": a.label}))
+                        .collect();
+                    (json!({"actions": out}), false)
+                }
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "act" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let (Some(id), Some(action_id)) = (r.id, r.action) else {
+                return (json!({"error": "missing id/action"}), false);
+            };
+            let entry = match db::get(&conn, id) {
+                Ok(e) => e,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            let all = config.all_actions();
+            let Some(action) = all.iter().find(|a| a.id == action_id) else {
+                return (
+                    json!({"error": format!("no such action: {action_id}")}),
+                    false,
+                );
+            };
+            match crate::actions::run(action, &entry) {
+                Ok(()) => {
+                    let _ = db::touch(&conn, id);
+                    (json!({"ok": true}), true)
+                }
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "copy" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            let entry = match db::get(&conn, id) {
+                Ok(e) => e,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            match crate::copyback::copy(&entry) {
+                Ok(()) => {
+                    let _ = db::touch(&conn, id);
+                    (json!({"ok": true}), true)
+                }
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "pin" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let (Some(id), Some(pinned)) = (r.id, r.pinned) else {
+                return (json!({"error": "missing id/pinned"}), false);
+            };
+            match db::set_pinned(&conn, id, pinned) {
+                Ok(()) => (json!({"ok": true}), true),
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "delete" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let filter = DeleteFilter {
+                ids: r.id.into_iter().collect(),
+                list: ListFilter {
+                    app: r.app,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let victims = match db::delete_candidates(&conn, &filter) {
+                Ok(v) => v,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            let n = victims.len();
+            match db::delete_ids(&conn, &victims) {
+                Ok(images) => {
+                    for p in images {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    (json!({"ok": true, "deleted": n}), n > 0)
+                }
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        other => {
+            warn!(op = other, "ipc: unknown op");
+            (json!({"error": format!("unknown op: {other}")}), false)
+        }
+    }
+}

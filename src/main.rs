@@ -6,6 +6,7 @@ mod copyback;
 mod daemon;
 mod db;
 mod editing;
+mod ipc;
 mod tui;
 
 fn main() -> anyhow::Result<()> {

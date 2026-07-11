@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::actions::Action;
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub storage: Storage,
@@ -15,7 +15,7 @@ pub struct Config {
     pub actions: Vec<Action>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
     pub db_path: Option<PathBuf>,
@@ -33,7 +33,7 @@ impl Default for Storage {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Retention {
     pub max_text_entries: u64,
@@ -51,7 +51,7 @@ impl Default for Retention {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
     pub dedup_window_secs: i64,
@@ -65,7 +65,7 @@ impl Default for Capture {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Filters {
     pub apps: Vec<String>,

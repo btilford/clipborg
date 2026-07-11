@@ -90,6 +90,18 @@ pub fn run(config: &Config) -> Result<()> {
         active_title: String::new(),
     };
 
+    let subs = crate::ipc::Subscribers::new();
+    {
+        let db_path = db_path.clone();
+        let config = config.clone();
+        let subs = subs.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::ipc::serve(&db_path, &config, subs) {
+                warn!("ipc server exited: {e:#}");
+            }
+        });
+    }
+
     info!(db = %db_path.display(), "clipvault daemon started");
 
     loop {
@@ -101,10 +113,11 @@ pub fn run(config: &Config) -> Result<()> {
             let mimes = state.offers.remove(&offer.id()).unwrap_or_default();
             let app = state.active_app.clone();
             let title = state.active_title.clone();
-            if let Err(e) = handle_selection(
+            match handle_selection(
                 &conn, &conn_db, config, &filters, &image_dir, &offer, &mimes, &app, &title,
             ) {
-                warn!("capture failed: {e:#}");
+                Ok(()) => subs.notify_all(),
+                Err(e) => warn!("capture failed: {e:#}"),
             }
             offer.destroy();
         }
