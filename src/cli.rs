@@ -190,7 +190,7 @@ pub fn run() -> Result<()> {
                 s
             } else {
                 let e = db::get(&conn, id)?;
-                edit_in_editor(e.content.as_deref().unwrap_or_default())?
+                crate::editing::edit_in_editor(e.content.as_deref().unwrap_or_default())?
             };
             db::edit_content(&conn, id, &new_content)?;
         }
@@ -306,7 +306,7 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-pub fn age(ts: i64) -> String {
+pub(crate) fn age(ts: i64) -> String {
     let d = (db::now() - ts).max(0);
     match d {
         0..60 => format!("{d}s"),
@@ -338,28 +338,6 @@ fn confirm(prompt: &str) -> Result<bool> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
-}
-
-fn edit_in_editor(current: &str) -> Result<String> {
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
-    let mut tmp = std::env::temp_dir();
-    tmp.push(format!("clipvault-edit-{}.txt", std::process::id()));
-    std::fs::write(&tmp, current)?;
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} {}", shell_quote(&tmp.to_string_lossy())))
-        .status()?;
-    let result = if status.success() {
-        Ok(std::fs::read_to_string(&tmp)?)
-    } else {
-        bail!("editor exited with {status}")
-    };
-    let _ = std::fs::remove_file(&tmp);
-    result
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn unlink_images(paths: &[String]) {

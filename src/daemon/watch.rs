@@ -47,12 +47,10 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
                 }
                 state.pending_selection = id;
             }
-            Event::PrimarySelection { id } => {
-                // never capture primary selection (mouse-select flood)
-                if let Some(offer) = id {
-                    state.offers.remove(&offer.id());
-                    offer.destroy();
-                }
+            // never capture primary selection (mouse-select flood)
+            Event::PrimarySelection { id: Some(offer) } => {
+                state.offers.remove(&offer.id());
+                offer.destroy();
             }
             Event::Finished => {
                 state.device_finished = true;
