@@ -62,6 +62,14 @@ pub fn run(config: &Config) -> Result<()> {
     let image_dir = config.image_dir()?;
     std::fs::create_dir_all(&image_dir)?;
     let conn_db = db::open(&db_path)?;
+    // Session-scoped pins protect an entry only until the daemon restarts. This
+    // must live here, not in db::open(), which every CLI subcommand also calls —
+    // running it there would wipe session pins on e.g. a `clipvault list` invoked
+    // between actual daemon restarts.
+    conn_db.execute(
+        "UPDATE entries SET pin_mode='none', expires_at=NULL WHERE pin_mode='session'",
+        [],
+    )?;
 
     let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;

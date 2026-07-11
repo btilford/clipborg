@@ -124,6 +124,26 @@ pub fn insert_or_merge(
     e: &NewEntry,
     dedup_window_secs: i64,
 ) -> Result<InsertOutcome> {
+    // The nvim hook (one-shot `clipvault insert` process) and the daemon's clipboard
+    // watcher can both fire for the same yank at nearly the same instant, each on its own
+    // connection. Without a transaction here, both see "no existing row" in the SELECT
+    // below and both INSERT, producing duplicate rows with the same hash — the nvim-sourced
+    // row (with file/register/line-range metadata) then loses out to whichever generic
+    // clipboard row happens to sort first. BEGIN IMMEDIATE takes the write lock up front so
+    // the second caller blocks until the first commits, then sees the just-inserted row.
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .context("starting insert_or_merge transaction")?;
+    let result = insert_or_merge_locked(conn, e, dedup_window_secs);
+    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .context("finishing insert_or_merge transaction")?;
+    result
+}
+
+fn insert_or_merge_locked(
+    conn: &Connection,
+    e: &NewEntry,
+    dedup_window_secs: i64,
+) -> Result<InsertOutcome> {
     let ts = now();
     let existing: Option<(i64, i64, String, String, String)> = conn
         .query_row(

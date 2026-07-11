@@ -14,18 +14,19 @@ CREATE TABLE entries (
   filetype      TEXT,
   line_range    TEXT,
   register      TEXT,
-  pinned        INTEGER NOT NULL DEFAULT 0,
+  pin_mode      TEXT NOT NULL DEFAULT 'none', -- 'none'|'session'|'until'|'forever'
+  expires_at    INTEGER,                      -- set when pin_mode = 'until'
   created_at    INTEGER NOT NULL,
   modified_at   INTEGER NOT NULL,
   last_used_at  INTEGER NOT NULL,
   use_count     INTEGER NOT NULL DEFAULT 1
 );
 
-CREATE INDEX idx_entries_hash    ON entries(hash);
-CREATE INDEX idx_entries_kind    ON entries(kind, last_used_at DESC);
-CREATE INDEX idx_entries_app     ON entries(app_class);
-CREATE INDEX idx_entries_created ON entries(created_at);
-CREATE INDEX idx_entries_pinned  ON entries(pinned);
+CREATE INDEX idx_entries_hash     ON entries(hash);
+CREATE INDEX idx_entries_kind     ON entries(kind, last_used_at DESC);
+CREATE INDEX idx_entries_app      ON entries(app_class);
+CREATE INDEX idx_entries_created  ON entries(created_at);
+CREATE INDEX idx_entries_pin_mode ON entries(pin_mode);
 
 CREATE VIRTUAL TABLE entries_fts USING fts5(
   content, app_class, window_title, file_path,

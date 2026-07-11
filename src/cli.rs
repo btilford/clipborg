@@ -34,13 +34,20 @@ enum Command {
         category: Option<String>,
         #[arg(long)]
         kind: Option<String>,
+        /// Filter by pin mode: none | session | until | forever
         #[arg(long)]
-        pinned: bool,
+        pin_mode: Option<String>,
+        /// Only entries whose `until` pin expires at or before this duration from now (e.g. 24h)
+        #[arg(long)]
+        expiring_before: Option<String>,
         #[arg(long, default_value = "100")]
         limit: u64,
         /// Order for grouped display: app | title
         #[arg(long)]
         group_by: Option<String>,
+        /// Sort key: recent (default) | created | modified | use_count
+        #[arg(long)]
+        sort: Option<String>,
     },
     /// Print one entry
     Get {
@@ -58,9 +65,17 @@ enum Command {
         #[arg(long)]
         content_from_stdin: bool,
     },
-    /// Pin an entry (never pruned or bulk-deleted)
-    Pin { id: i64 },
-    /// Unpin an entry
+    /// Pin an entry. No flags: forever (favorite, never expires).
+    Pin {
+        id: i64,
+        /// Protect only until the daemon restarts
+        #[arg(long)]
+        session: bool,
+        /// Protect until this duration from now, e.g. 24h, 30m (then rejoins normal eligibility)
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// Unpin an entry (back to pin mode 'none')
     Unpin { id: i64 },
     /// Delete entries by filter
     Delete {
@@ -75,6 +90,12 @@ enum Command {
         /// e.g. 30d, 12h, 45m, 90s
         #[arg(long)]
         older_than: Option<String>,
+        /// Filter by pin mode: none | session | until | forever
+        #[arg(long)]
+        pin_mode: Option<String>,
+        /// Only entries whose `until` pin expires at or before this duration from now
+        #[arg(long)]
+        expiring_before: Option<String>,
         /// Regex applied to content / preview / window title
         #[arg(long)]
         pattern: Option<String>,
@@ -83,7 +104,7 @@ enum Command {
         /// Allow deleting with no filter at all
         #[arg(long)]
         all: bool,
-        /// Also delete pinned entries
+        /// Also delete protected (pinned/session/until-not-expired) entries
         #[arg(long)]
         include_pinned: bool,
         #[arg(long)]
@@ -136,19 +157,27 @@ pub fn run() -> Result<()> {
             app,
             category,
             kind,
-            pinned,
+            pin_mode,
+            expiring_before,
             limit,
             group_by,
+            sort,
         } => {
             let f = ListFilter {
                 query: none_if_empty(query),
                 app,
                 category,
                 kind,
-                pinned_only: pinned,
+                pin_mode,
+                expiring_before: expiring_before
+                    .as_deref()
+                    .map(parse_duration)
+                    .transpose()?
+                    .map(|secs| db::now() + secs),
                 older_than_secs: None,
                 limit: Some(limit),
                 group_by,
+                sort,
             };
             let mut entries = db::list(&conn, &f)?;
             if json {
@@ -159,10 +188,16 @@ pub fn run() -> Result<()> {
                 println!("{}", serde_json::to_string(&entries)?);
             } else {
                 for e in &entries {
+                    let glyph = match e.pin_mode.as_str() {
+                        "forever" => "📌",
+                        "until" => "⏳",
+                        "session" => "🕐",
+                        _ => "  ",
+                    };
                     println!(
                         "{:>6} {}{:<9} {:<20} {:<40} {}",
                         e.id,
-                        if e.pinned { "📌" } else { "  " },
+                        glyph,
                         e.category,
                         truncate(&e.app_class, 20),
                         truncate(&e.preview, 40),
@@ -229,14 +264,24 @@ pub fn run() -> Result<()> {
             crate::actions::run(act, &e)?;
             db::touch(&conn, id)?;
         }
-        Command::Pin { id } => db::set_pinned(&conn, id, true)?,
-        Command::Unpin { id } => db::set_pinned(&conn, id, false)?,
+        Command::Pin { id, session, until } => {
+            let (mode, expires_at) = match (session, until) {
+                (true, None) => (db::PinMode::Session, None),
+                (false, Some(d)) => (db::PinMode::Until, Some(db::now() + parse_duration(&d)?)),
+                (false, None) => (db::PinMode::Forever, None),
+                (true, Some(_)) => bail!("--session and --until are mutually exclusive"),
+            };
+            db::set_pin_mode(&conn, id, mode, expires_at)?
+        }
+        Command::Unpin { id } => db::set_pin_mode(&conn, id, db::PinMode::None, None)?,
         Command::Delete {
             ids,
             app,
             category,
             kind,
             older_than,
+            pin_mode,
+            expiring_before,
             pattern,
             query,
             all,
@@ -251,6 +296,12 @@ pub fn run() -> Result<()> {
                     app,
                     category,
                     kind,
+                    pin_mode,
+                    expiring_before: expiring_before
+                        .as_deref()
+                        .map(parse_duration)
+                        .transpose()?
+                        .map(|secs| db::now() + secs),
                     older_than_secs: older_than.as_deref().map(parse_duration).transpose()?,
                     ..Default::default()
                 },

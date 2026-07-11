@@ -132,7 +132,9 @@ struct ListReq {
     app: Option<String>,
     category: Option<String>,
     kind: Option<String>,
-    pinned_only: bool,
+    pin_mode: Option<String>,
+    expiring_before: Option<i64>,
+    sort: Option<String>,
     limit: Option<u64>,
     group_by: Option<String>,
 }
@@ -143,7 +145,27 @@ struct EntryReq {
     id: Option<i64>,
     app: Option<String>,
     action: Option<String>,
-    pinned: Option<bool>,
+    pin_mode: Option<String>,
+    expires_at: Option<i64>,
+}
+
+/// Bulk-delete request, mirroring `cli::Command::Delete`'s filter shape. `dry_run`
+/// lets a UI (the QS bulk-delete screen) ask "how many would this delete" before
+/// showing a confirm step, without actually deleting anything.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeleteReq {
+    ids: Vec<i64>,
+    app: Option<String>,
+    category: Option<String>,
+    kind: Option<String>,
+    pin_mode: Option<String>,
+    expiring_before: Option<i64>,
+    pattern: Option<String>,
+    query: Option<String>,
+    all: bool,
+    include_pinned: bool,
+    dry_run: bool,
 }
 
 /// Returns (response, whether-a-subscriber-notification-is-warranted).
@@ -164,10 +186,12 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 app: r.app,
                 category: r.category,
                 kind: r.kind,
-                pinned_only: r.pinned_only,
+                pin_mode: r.pin_mode,
+                expiring_before: r.expiring_before,
                 older_than_secs: None,
                 limit: r.limit.or(Some(100)),
                 group_by: r.group_by,
+                sort: r.sort,
             };
             match db::list(&conn, &filter) {
                 Ok(mut entries) => {
@@ -249,28 +273,45 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
         }
         "pin" => {
             let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
-            let (Some(id), Some(pinned)) = (r.id, r.pinned) else {
-                return (json!({"error": "missing id/pinned"}), false);
+            let (Some(id), Some(mode_str)) = (r.id, r.pin_mode) else {
+                return (json!({"error": "missing id/pin_mode"}), false);
             };
-            match db::set_pinned(&conn, id, pinned) {
+            let mode = match mode_str.parse::<db::PinMode>() {
+                Ok(m) => m,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            match db::set_pin_mode(&conn, id, mode, r.expires_at) {
                 Ok(()) => (json!({"ok": true}), true),
                 Err(e) => (json!({"error": e.to_string()}), false),
             }
         }
         "delete" => {
-            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let r: DeleteReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
             let filter = DeleteFilter {
-                ids: r.id.into_iter().collect(),
+                ids: r.ids,
                 list: ListFilter {
                     app: r.app,
+                    category: r.category,
+                    kind: r.kind,
+                    pin_mode: r.pin_mode,
+                    expiring_before: r.expiring_before,
+                    query: r.query,
                     ..Default::default()
                 },
-                ..Default::default()
+                pattern: r.pattern,
+                all: r.all,
+                include_pinned: r.include_pinned,
             };
             let victims = match db::delete_candidates(&conn, &filter) {
                 Ok(v) => v,
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
+            if r.dry_run {
+                return (json!({"dry_run": true, "count": victims.len()}), false);
+            }
             let n = victims.len();
             match db::delete_ids(&conn, &victims) {
                 Ok(images) => {
