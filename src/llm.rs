@@ -28,6 +28,9 @@ pub struct LlmConfig {
     pub copy_result: bool,
     /// Insert the harness output as a new entry (source = "llm").
     pub insert_result: bool,
+    /// Default to running harnesses interactively in a detached tmux session
+    /// instead of capturing their output. Per-prompt `tmux` overrides this.
+    pub tmux: bool,
     pub timeout_secs: u64,
     pub harnesses: Vec<Harness>,
     pub prompts: Vec<Prompt>,
@@ -39,6 +42,7 @@ impl Default for LlmConfig {
             default_harness: "claude".into(),
             copy_result: true,
             insert_result: true,
+            tmux: false,
             timeout_secs: 120,
             harnesses: Vec::new(),
             prompts: Vec::new(),
@@ -79,6 +83,10 @@ pub struct Prompt {
     /// Always open the composed prompt in `$EDITOR` before sending.
     #[serde(default)]
     pub edit_before_send: bool,
+    /// Run interactively in a detached tmux session instead of capturing
+    /// output. Unset = the `[llm]` `tmux` default.
+    #[serde(default)]
+    pub tmux: Option<bool>,
 }
 
 fn builtin_harnesses() -> Vec<Harness> {
@@ -123,6 +131,11 @@ impl LlmConfig {
             .iter()
             .find(|p| p.id == id)
             .with_context(|| format!("no such llm prompt: {id}"))
+    }
+
+    /// Whether this prompt should run in a tmux session by default.
+    pub fn wants_tmux(&self, prompt: &Prompt) -> bool {
+        prompt.tmux.unwrap_or(self.tmux)
     }
 
     /// Prompts whose `categories` match this entry's category, in config order.
@@ -248,6 +261,54 @@ pub fn run_harness(
     Ok(out)
 }
 
+/// Render a harness argv for interactive use: substitute `{prompt}` if the
+/// template asks for it, otherwise append the composed prompt as the final
+/// argument (an interactive session has no stdin to pipe into).
+fn interactive_argv(argv: &[String], prompt: &str) -> Vec<String> {
+    if argv.iter().any(|a| a.contains("{prompt}")) {
+        argv.iter().map(|a| a.replace("{prompt}", prompt)).collect()
+    } else {
+        let mut v = argv.to_vec();
+        v.push(prompt.to_string());
+        v
+    }
+}
+
+/// Start the harness interactively in a new detached tmux session and return
+/// the session name. No output capture / routing — the conversation lives in
+/// the session. Each argv element is single-quoted before tmux joins them
+/// into a shell command, so clipboard content can't break out of the argv.
+/// (The prompt does appear in the session's command line, unlike the
+/// stdin-delivery capture path.)
+pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<String> {
+    let rendered = interactive_argv(&harness.argv, prompt);
+    if rendered.is_empty() {
+        bail!("llm harness has an empty argv");
+    }
+    let name = format!(
+        "llm-{}-{}-{}",
+        harness.id,
+        entry_id,
+        crate::db::now() % 86400 // disambiguate re-runs within the day
+    );
+    let cmdline = rendered
+        .iter()
+        .map(|a| crate::editing::shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let status = Command::new("tmux")
+        .args(["new-session", "-d", "-s", &name, &cmdline])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("spawning tmux (is it installed?)")?;
+    if !status.success() {
+        bail!("tmux new-session exited with {status}");
+    }
+    Ok(name)
+}
+
 /// First ~200 chars of stderr for error messages, newlines flattened.
 fn excerpt(s: &str) -> String {
     let flat = s.trim().replace('\n', " ");
@@ -263,6 +324,9 @@ pub struct LlmOutcome {
     /// Id of the inserted entry, if `insert_result` and the output was non-empty.
     pub entry_id: Option<i64>,
     pub copied: bool,
+    /// Set when the run was handed to a detached tmux session instead of
+    /// captured (entry_id/copied are then always None/false).
+    pub tmux_session: Option<String>,
 }
 
 /// Route harness output on the caller's thread (DB writes stay off worker
@@ -277,6 +341,7 @@ pub fn route_result(
         return Ok(LlmOutcome {
             entry_id: None,
             copied: false,
+            tmux_session: None,
         });
     }
     if text.len() > config.storage.max_text_bytes {
@@ -308,7 +373,11 @@ pub fn route_result(
     } else {
         false
     };
-    Ok(LlmOutcome { entry_id, copied })
+    Ok(LlmOutcome {
+        entry_id,
+        copied,
+        tmux_session: None,
+    })
 }
 
 /// Compose + run + route in one blocking call — the CLI and IPC path. The TUI
@@ -320,6 +389,7 @@ pub fn run_prompt_blocking(
     entry: &Entry,
     prompt_id: &str,
     harness_id: Option<&str>,
+    tmux: Option<bool>,
 ) -> Result<LlmOutcome> {
     let llm = &config.llm;
     let prompt = llm.prompt(prompt_id)?;
@@ -328,6 +398,14 @@ pub fn run_prompt_blocking(
         .unwrap_or(&llm.default_harness);
     let harness = llm.harness(harness_id)?;
     let composed = compose_for(prompt, entry)?;
+    if tmux.unwrap_or_else(|| llm.wants_tmux(prompt)) {
+        let session = run_in_tmux(&harness, &composed, entry.id)?;
+        return Ok(LlmOutcome {
+            entry_id: None,
+            copied: false,
+            tmux_session: Some(session),
+        });
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let output = run_harness(
         &harness.argv,
@@ -448,6 +526,7 @@ mod tests {
                     categories: vec![],
                     harness: None,
                     edit_before_send: false,
+                    tmux: None,
                 },
                 Prompt {
                     id: "code-only".into(),
@@ -456,6 +535,7 @@ mod tests {
                     categories: vec!["code".into()],
                     harness: None,
                     edit_before_send: false,
+                    tmux: None,
                 },
             ],
             ..Default::default()
@@ -463,6 +543,36 @@ mod tests {
         let e = entry("text", "x");
         let ids: Vec<&str> = cfg.prompts_for(&e).iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["all"]);
+    }
+
+    #[test]
+    fn interactive_argv_appends_or_substitutes() {
+        let appended = interactive_argv(&["claude".into()], "do the thing");
+        assert_eq!(appended, vec!["claude", "do the thing"]);
+        let substituted = interactive_argv(
+            &["opencode".into(), "run".into(), "{prompt}".into()],
+            "do the thing",
+        );
+        assert_eq!(substituted, vec!["opencode", "run", "do the thing"]);
+    }
+
+    #[test]
+    fn tmux_default_and_prompt_override() {
+        let mut cfg = LlmConfig::default();
+        let mut p = Prompt {
+            id: "x".into(),
+            label: "X".into(),
+            file: "p.md".into(),
+            categories: vec![],
+            harness: None,
+            edit_before_send: false,
+            tmux: None,
+        };
+        assert!(!cfg.wants_tmux(&p));
+        cfg.tmux = true;
+        assert!(cfg.wants_tmux(&p));
+        p.tmux = Some(false);
+        assert!(!cfg.wants_tmux(&p));
     }
 
     #[test]

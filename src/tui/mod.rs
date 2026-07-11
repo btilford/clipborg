@@ -934,12 +934,14 @@ fn run_app(
                     *selected = selected.saturating_sub(1);
                 }
                 // Enter runs; `e` forces an edit-before-send hop even when the
-                // prompt doesn't ask for one.
-                KeyCode::Enter | KeyCode::Char('e') => {
+                // prompt doesn't ask for one; `t` forces an interactive tmux
+                // session even when neither the prompt nor config default to one.
+                KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('t') => {
                     let force_edit = matches!(key.code, KeyCode::Char('e'));
+                    let force_tmux = matches!(key.code, KeyCode::Char('t'));
                     let prompt = prompts[*selected].clone();
                     app.mode = Mode::Normal;
-                    start_llm_run(terminal, &mut app, prompt, force_edit)?;
+                    start_llm_run(terminal, &mut app, prompt, force_edit, force_tmux)?;
                 }
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
@@ -1067,6 +1069,7 @@ fn start_llm_run(
     app: &mut App,
     prompt: crate::llm::Prompt,
     force_edit: bool,
+    force_tmux: bool,
 ) -> Result<()> {
     let Some(entry) = app.selected_entry().cloned() else {
         return Ok(());
@@ -1103,6 +1106,15 @@ fn start_llm_run(
                 return Ok(());
             }
         }
+    }
+    if force_tmux || app.llm.wants_tmux(&prompt) {
+        match crate::llm::run_in_tmux(&harness, &composed, entry.id) {
+            Ok(session) => {
+                app.status = format!("llm: tmux session {session} (tmux attach -t {session})");
+            }
+            Err(e) => app.status = format!("llm: {e:#}"),
+        }
+        return Ok(());
     }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1269,7 +1281,7 @@ fn draw_llm_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" llm prompts (j/k, Enter run, e edit+run, Esc) "),
+            .title(" llm prompts (j/k, Enter run, e edit+run, t tmux, Esc) "),
     );
     f.render_widget(list, popup);
 }

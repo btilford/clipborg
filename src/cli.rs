@@ -146,6 +146,10 @@ enum Command {
         /// Open the composed prompt in $EDITOR before sending
         #[arg(long)]
         edit: bool,
+        /// Run the harness interactively in a new detached tmux session
+        /// (no output capture; overrides config)
+        #[arg(long)]
+        tmux: bool,
         /// Print the output instead of inserting/copying it
         #[arg(long)]
         stdout: bool,
@@ -395,6 +399,7 @@ pub fn run() -> Result<()> {
             prompt,
             harness,
             edit,
+            tmux,
             stdout,
             list,
             json,
@@ -427,6 +432,11 @@ pub fn run() -> Result<()> {
             let mut composed = crate::llm::compose_for(p, &e)?;
             if edit || p.edit_before_send {
                 composed = crate::editing::edit_in_editor(&composed)?;
+            }
+            if tmux || (!stdout && config.llm.wants_tmux(p)) {
+                let session = crate::llm::run_in_tmux(&h, &composed, e.id)?;
+                eprintln!("llm: started tmux session {session} (tmux attach -t {session})");
+                return Ok(());
             }
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let output = crate::llm::run_harness(

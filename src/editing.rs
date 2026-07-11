@@ -20,6 +20,6 @@ pub fn edit_in_editor(current: &str) -> Result<String> {
     result
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }

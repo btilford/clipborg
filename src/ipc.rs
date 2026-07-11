@@ -155,6 +155,8 @@ struct LlmReq {
     id: Option<i64>,
     prompt: Option<String>,
     harness: Option<String>,
+    /// Run interactively in a detached tmux session; unset = config default.
+    tmux: Option<bool>,
 }
 
 /// Bulk-delete request, mirroring `cli::Command::Delete`'s filter shape. `dry_run`
@@ -370,9 +372,15 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 &entry,
                 &prompt,
                 r.harness.as_deref(),
+                r.tmux,
             ) {
                 Ok(outcome) => (
-                    json!({"ok": true, "entry_id": outcome.entry_id, "copied": outcome.copied}),
+                    json!({
+                        "ok": true,
+                        "entry_id": outcome.entry_id,
+                        "copied": outcome.copied,
+                        "tmux_session": outcome.tmux_session,
+                    }),
                     outcome.entry_id.is_some(),
                 ),
                 Err(e) => (json!({"error": format!("{e:#}")}), false),

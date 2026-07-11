@@ -116,6 +116,7 @@ clipvault llm <id> --prompt summarize
 clipvault llm <id> --prompt summarize --harness opencode
 clipvault llm <id> --prompt summarize --edit      # tweak the composed prompt in $EDITOR first
 clipvault llm <id> --prompt summarize --stdout    # print instead of insert/copy
+clipvault llm <id> --prompt summarize --tmux      # interactive: detached tmux session, no capture
 ```
 
 Launch the TUI:
@@ -125,7 +126,9 @@ clipvault tui
 ```
 
 In the TUI, `i` opens the LLM prompt picker for the selected entry; a spinner
-runs in the status line while the harness works and `Esc` cancels it.
+runs in the status line while the harness works and `Esc` cancels it. `t` in
+the picker starts the harness interactively in a detached tmux session
+instead (attach with the session name shown in the status line).
 
 ## Config
 
@@ -152,6 +155,8 @@ title_regex   = []   # e.g. ["(?i)incognito"]
 default_harness = "claude"
 copy_result     = true    # copy the output to the clipboard
 insert_result   = true    # insert the output as a new entry (source = "llm")
+tmux            = false   # default to interactive runs in a detached tmux
+                          # session (no capture); per-prompt `tmux` overrides
 timeout_secs    = 120
 
 # Harnesses are argv templates — adding one is config-only. Without a
@@ -173,7 +178,13 @@ timeout_secs    = 120
 #categories = ["text", "code"]   # empty/omitted = all categories
 #harness = "claude"              # optional override
 #edit_before_send = false        # open composed prompt in $EDITOR first
+#tmux = false                    # run interactively in a tmux session
 ```
+
+In tmux mode the composed prompt is substituted into the argv (`{prompt}`) or
+appended as the final argument — an interactive session has no stdin pipe.
+Elements are shell-quoted so clipboard content can't inject commands, but the
+prompt is visible in the session's command line.
 
 Database: `~/.local/share/clipvault/db.sqlite3`. Images:
 `~/.local/share/clipvault/images/`.

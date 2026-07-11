@@ -4,6 +4,11 @@ use std::process::{Command, Stdio};
 use crate::db::Entry;
 
 /// Re-offer an entry to the clipboard via wl-copy with its original mime.
+///
+/// wl-copy forks a background process that keeps serving the clipboard after
+/// we return; both spawn sites below null stdout/stderr so that fork holds no
+/// terminal fds — otherwise a tmux `display-popup -E "clipvault tui"` stays
+/// open after the TUI exits, waiting on the inherited pty.
 pub fn copy(entry: &Entry) -> Result<()> {
     match entry.kind.as_str() {
         "image" => {
@@ -39,6 +44,8 @@ fn pipe_wl_copy(args: &[&str], content: &str) -> Result<()> {
     let mut child = Command::new("wl-copy")
         .args(args)
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .context("spawning wl-copy (is wl-clipboard installed?)")?;
     child
@@ -53,6 +60,8 @@ fn run_wl_copy(args: &[&str], stdin: Stdio) -> Result<()> {
     let child = Command::new("wl-copy")
         .args(args)
         .stdin(stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .context("spawning wl-copy (is wl-clipboard installed?)")?;
     wait(child)
