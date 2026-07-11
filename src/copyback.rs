@@ -29,6 +29,11 @@ pub fn copy(entry: &Entry) -> Result<()> {
     }
 }
 
+/// Copy arbitrary text to the clipboard (used by action-system Copy mode).
+pub fn copy_text(text: &str) -> Result<()> {
+    pipe_wl_copy(&[], text)
+}
+
 fn pipe_wl_copy(args: &[&str], content: &str) -> Result<()> {
     use std::io::Write;
     let mut child = Command::new("wl-copy")

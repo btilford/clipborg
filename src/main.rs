@@ -1,3 +1,4 @@
+mod actions;
 mod categorize;
 mod cli;
 mod config;

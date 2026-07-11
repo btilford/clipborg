@@ -14,6 +14,7 @@ use rusqlite::Connection;
 use std::io::Stdout;
 use std::time::Duration;
 
+use crate::actions::Action;
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, Entry, ListFilter};
 use crate::{copyback, editing};
@@ -22,7 +23,14 @@ enum Mode {
     Normal,
     Search(String),
     Filter(String),
-    ConfirmDelete { ids: Vec<i64>, label: String },
+    ConfirmDelete {
+        ids: Vec<i64>,
+        label: String,
+    },
+    ActionPicker {
+        actions: Vec<Action>,
+        selected: usize,
+    },
 }
 
 struct App {
@@ -31,6 +39,7 @@ struct App {
     mode: Mode,
     filter: ListFilter,
     status: String,
+    all_actions: Vec<Action>,
 }
 
 impl App {
@@ -61,14 +70,14 @@ impl App {
     }
 }
 
-pub fn run(conn: &Connection, _config: &Config) -> Result<()> {
+pub fn run(conn: &Connection, config: &Config) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_app(&mut terminal, conn);
+    let result = run_app(&mut terminal, conn, config);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -76,7 +85,11 @@ pub fn run(conn: &Connection, _config: &Config) -> Result<()> {
     result
 }
 
-fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, conn: &Connection) -> Result<()> {
+fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    conn: &Connection,
+    config: &Config,
+) -> Result<()> {
     let mut app = App {
         entries: Vec::new(),
         state: ListState::default(),
@@ -87,8 +100,9 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, conn: &Connection)
             ..Default::default()
         },
         status:
-            "j/k move  /search  f filter  Enter copy  p pin  e edit  d delete  D delete-all  q quit"
+            "j/k move  /search  f filter  Enter copy  a actions  p pin  e edit  d delete  D delete-all  q quit"
                 .into(),
+        all_actions: config.all_actions(),
     };
     app.reload(conn)?;
 
@@ -148,6 +162,22 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, conn: &Connection)
                             format!("unpinned #{id}")
                         };
                         app.reload(conn)?;
+                    }
+                }
+                KeyCode::Char('a') => {
+                    if let Some(e) = app.selected_entry() {
+                        let acts: Vec<Action> = crate::actions::applicable(&app.all_actions, e)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                        if acts.is_empty() {
+                            app.status = format!("no actions for category {:?}", e.category);
+                        } else {
+                            app.mode = Mode::ActionPicker {
+                                actions: acts,
+                                selected: 0,
+                            };
+                        }
                     }
                 }
                 KeyCode::Char('e') => {
@@ -266,6 +296,30 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, conn: &Connection)
                 }
                 _ => app.mode = Mode::Normal,
             },
+            Mode::ActionPicker { actions, selected } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    *selected = (*selected + 1).min(actions.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    let action = actions[*selected].clone();
+                    app.mode = Mode::Normal;
+                    if let Some(e) = app.selected_entry() {
+                        let id = e.id;
+                        match crate::actions::run(&action, e) {
+                            Ok(()) => {
+                                db::touch(conn, id)?;
+                                app.status = format!("ran {}", action.label);
+                            }
+                            Err(err) => app.status = format!("action failed: {err:#}"),
+                        }
+                    }
+                }
+                KeyCode::Esc => app.mode = Mode::Normal,
+                _ => {}
+            },
         }
     }
 }
@@ -309,6 +363,40 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     draw_detail(f, body[1], app);
     draw_input_or_status(f, chunks[1], app);
     draw_help(f, chunks[2]);
+
+    if let Mode::ActionPicker { actions, selected } = &app.mode {
+        draw_action_picker(f, area, actions, *selected);
+    }
+}
+
+fn draw_action_picker(f: &mut ratatui::Frame, area: Rect, actions: &[Action], selected: usize) {
+    let width = 50.min(area.width.saturating_sub(4));
+    let height = (actions.len() as u16 + 2).min(area.height.saturating_sub(4));
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let items: Vec<ListItem> = actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let style = if i == selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            ListItem::new(Line::from(Span::styled(a.label.clone(), style)))
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" actions (j/k, Enter, Esc) "),
+    );
+    f.render_widget(list, popup);
 }
 
 fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
@@ -414,6 +502,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::Search(buf) => format!("search: {buf}"),
         Mode::Filter(buf) => format!("filter (app:X cat:X kind:X pinned): {buf}"),
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
+        Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Normal => app.status.clone(),
     };
     f.render_widget(Paragraph::new(line), area);

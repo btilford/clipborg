@@ -92,6 +92,14 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// List actions applicable to an entry (open in browser, edit, tmux, ...)
+    Actions {
+        id: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run an action from `clipvault actions <id>` against an entry
+    Act { id: i64, action: String },
     /// Insert an entry from stdin (used by editor hooks)
     Insert {
         #[arg(long, default_value = "cli")]
@@ -193,6 +201,33 @@ pub fn run() -> Result<()> {
                 crate::editing::edit_in_editor(e.content.as_deref().unwrap_or_default())?
             };
             db::edit_content(&conn, id, &new_content)?;
+        }
+        Command::Actions { id, json } => {
+            let e = db::get(&conn, id)?;
+            let acts = config.actions_for(&e);
+            if json {
+                let out: Vec<_> = acts
+                    .iter()
+                    .map(|a| serde_json::json!({"id": a.id, "label": a.label}))
+                    .collect();
+                println!("{}", serde_json::to_string(&out)?);
+            } else if acts.is_empty() {
+                eprintln!("no actions for category {:?}", e.category);
+            } else {
+                for a in &acts {
+                    println!("{:<20} {}", a.id, a.label);
+                }
+            }
+        }
+        Command::Act { id, action } => {
+            let e = db::get(&conn, id)?;
+            let all = config.all_actions();
+            let act = all
+                .iter()
+                .find(|a| a.id == action)
+                .with_context(|| format!("no such action: {action}"))?;
+            crate::actions::run(act, &e)?;
+            db::touch(&conn, id)?;
         }
         Command::Pin { id } => db::set_pinned(&conn, id, true)?,
         Command::Unpin { id } => db::set_pinned(&conn, id, false)?,

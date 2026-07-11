@@ -3,6 +3,8 @@ use regex::Regex;
 use serde::Deserialize;
 use std::path::PathBuf;
 
+use crate::actions::Action;
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -10,6 +12,7 @@ pub struct Config {
     pub retention: Retention,
     pub capture: Capture,
     pub filters: Filters,
+    pub actions: Vec<Action>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +98,20 @@ impl Config {
             return Ok(p.clone());
         }
         Ok(data_dir()?.join("images"))
+    }
+
+    /// Built-in actions with `[[actions]]` overrides/additions from config merged in.
+    pub fn all_actions(&self) -> Vec<Action> {
+        crate::actions::merged_actions(&self.actions)
+    }
+
+    /// Actions applicable to a specific entry (filtered by category).
+    pub fn actions_for(&self, entry: &crate::db::Entry) -> Vec<Action> {
+        let all = self.all_actions();
+        crate::actions::applicable(&all, entry)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     pub fn compiled_filters(&self) -> Result<CompiledFilters> {

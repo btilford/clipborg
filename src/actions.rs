@@ -1,0 +1,434 @@
+//! Per-entry actions beyond the default copy-back: open in browser, edit in
+//! `$EDITOR`, tmux session in a file's directory, curl commands, etc.
+//!
+//! Built-ins and user-defined actions (from config.toml) share the same
+//! `Action` shape and are matched purely by `categories` (empty = universal) —
+//! every entry kind sets a 1:1 category (text/url/color/email/file-path/code,
+//! or "files"/"image"), so category alone is enough to scope an action.
+//!
+//! Template placeholders are substituted per-argv-element, never concatenated
+//! into a shell string: `Exec`/`Terminal` actions pass the rendered Vec<String>
+//! straight to `Command`, so clipboard content containing shell metacharacters
+//! can't break out of the intended argv. `Copy` actions never execute
+//! anything — the rendered text just becomes the new clipboard content.
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::copyback;
+use crate::db::Entry;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionMode {
+    /// Render the template, join with spaces, copy the result as clipboard text.
+    Copy,
+    /// Render the template, spawn it detached (no TTY needed).
+    Exec,
+    /// Render the template, run it inside `$TERMINAL -e` (or `ghostty`).
+    Terminal,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    pub template: Vec<String>,
+    pub mode: ActionMode,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+impl Action {
+    fn matches(&self, category: &str) -> bool {
+        self.categories.is_empty() || self.categories.iter().any(|c| c == category)
+    }
+}
+
+pub fn builtin_actions() -> Vec<Action> {
+    use ActionMode::*;
+    vec![
+        // -- url --
+        Action {
+            id: "open-browser".into(),
+            label: "Open in browser".into(),
+            categories: vec!["url".into()],
+            template: vec!["xdg-open".into(), "{content}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "curl-cmd".into(),
+            label: "Copy as curl command".into(),
+            categories: vec!["url".into()],
+            template: vec!["curl -sL '{content}'".into()],
+            mode: Copy,
+            cwd: None,
+        },
+        Action {
+            id: "curl-view".into(),
+            label: "Run curl in terminal".into(),
+            categories: vec!["url".into()],
+            template: vec![
+                "sh".into(),
+                "-c".into(),
+                "exec curl -sL \"$1\"".into(),
+                "curl-view".into(),
+                "{content}".into(),
+            ],
+            mode: Terminal,
+            cwd: None,
+        },
+        Action {
+            id: "download".into(),
+            label: "Download to ~/Downloads".into(),
+            categories: vec!["url".into()],
+            template: vec!["curl".into(), "-LO".into(), "{content}".into()],
+            mode: Terminal,
+            cwd: Some("~/Downloads".into()),
+        },
+        Action {
+            id: "markdown-link".into(),
+            label: "Copy as markdown link".into(),
+            categories: vec!["url".into()],
+            template: vec!["[{content}]({content})".into()],
+            mode: Copy,
+            cwd: None,
+        },
+        // -- email --
+        Action {
+            id: "mailto".into(),
+            label: "Open in mail client".into(),
+            categories: vec!["email".into()],
+            template: vec!["xdg-open".into(), "mailto:{content}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+        // -- file-path --
+        Action {
+            id: "open-file".into(),
+            label: "Open file".into(),
+            categories: vec!["file-path".into()],
+            template: vec!["xdg-open".into(), "{path}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "edit-file".into(),
+            label: "Edit in $EDITOR".into(),
+            categories: vec!["file-path".into()],
+            template: vec![
+                "sh".into(),
+                "-c".into(),
+                "exec \"${EDITOR:-vi}\" \"$1\"".into(),
+                "edit-file".into(),
+                "{path}".into(),
+            ],
+            mode: Terminal,
+            cwd: None,
+        },
+        Action {
+            id: "reveal-file".into(),
+            label: "Reveal in file manager".into(),
+            categories: vec!["file-path".into()],
+            template: vec!["xdg-open".into(), "{dir}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "tmux-file-dir".into(),
+            label: "tmux session here".into(),
+            categories: vec!["file-path".into()],
+            template: vec![
+                "sh".into(),
+                "-c".into(),
+                "exec tmux new-session -A -s \"$1\" -c \"$2\"".into(),
+                "tmux-file-dir".into(),
+                "{basename}".into(),
+                "{dir}".into(),
+            ],
+            mode: Terminal,
+            cwd: None,
+        },
+        Action {
+            id: "copy-file-uri".into(),
+            label: "Copy as file:// URI".into(),
+            categories: vec!["file-path".into()],
+            template: vec!["file://{path}".into()],
+            mode: Copy,
+            cwd: None,
+        },
+        // -- files (uri-list) --
+        Action {
+            id: "open-first-file".into(),
+            label: "Open first file".into(),
+            categories: vec!["files".into()],
+            template: vec!["xdg-open".into(), "{path}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "reveal-files-dir".into(),
+            label: "Reveal in file manager".into(),
+            categories: vec!["files".into()],
+            template: vec!["xdg-open".into(), "{dir}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "tmux-files-dir".into(),
+            label: "tmux session here".into(),
+            categories: vec!["files".into()],
+            template: vec![
+                "sh".into(),
+                "-c".into(),
+                "exec tmux new-session -A -s \"$1\" -c \"$2\"".into(),
+                "tmux-files-dir".into(),
+                "{basename}".into(),
+                "{dir}".into(),
+            ],
+            mode: Terminal,
+            cwd: None,
+        },
+        // -- image --
+        Action {
+            id: "open-image".into(),
+            label: "Open in viewer".into(),
+            categories: vec!["image".into()],
+            template: vec!["xdg-open".into(), "{path}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "reveal-image".into(),
+            label: "Reveal in file manager".into(),
+            categories: vec!["image".into()],
+            template: vec!["xdg-open".into(), "{dir}".into()],
+            mode: Exec,
+            cwd: None,
+        },
+    ]
+}
+
+/// Built-ins with user config actions merged in (by id: override if present,
+/// otherwise appended), preserving built-in order for stable menu ordering.
+pub fn merged_actions(user: &[Action]) -> Vec<Action> {
+    let mut actions = builtin_actions();
+    for u in user {
+        if let Some(existing) = actions.iter_mut().find(|a| a.id == u.id) {
+            *existing = u.clone();
+        } else {
+            actions.push(u.clone());
+        }
+    }
+    actions
+}
+
+/// Actions whose `categories` match this entry's category, in menu order.
+pub fn applicable<'a>(actions: &'a [Action], entry: &Entry) -> Vec<&'a Action> {
+    actions
+        .iter()
+        .filter(|a| a.matches(&entry.category))
+        .collect()
+}
+
+fn strip_file_uri(s: &str) -> &str {
+    s.strip_prefix("file://").unwrap_or(s)
+}
+
+fn expand_tilde(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    s.to_string()
+}
+
+/// Best-effort filesystem path for an entry: the image file, the first
+/// uri-list entry, the file-path content itself, or nvim-hook metadata.
+fn entry_path(e: &Entry) -> Option<String> {
+    match e.category.as_str() {
+        "image" => e.image_path.clone(),
+        "files" => e
+            .content
+            .as_deref()?
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|l| strip_file_uri(l.trim()).to_string()),
+        "file-path" => e
+            .content
+            .as_deref()
+            .map(|c| expand_tilde(strip_file_uri(c.trim()))),
+        _ => e.file_path.clone(),
+    }
+}
+
+fn entry_dir(e: &Entry) -> String {
+    entry_path(e)
+        .and_then(|p| {
+            Path::new(&p)
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+        })
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| ".".into())
+}
+
+fn entry_basename(dir: &str) -> String {
+    Path::new(dir)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session".into())
+}
+
+fn render_one(template: &str, e: &Entry) -> String {
+    let content = e.content.clone().unwrap_or_default();
+    let path = entry_path(e).unwrap_or_default();
+    let dir = entry_dir(e);
+    let basename = entry_basename(&dir);
+    template
+        .replace("{content}", &content)
+        .replace("{url}", &content)
+        .replace("{path}", &path)
+        .replace("{dir}", &dir)
+        .replace("{basename}", &basename)
+        .replace("{id}", &e.id.to_string())
+        .replace("{first_line}", &e.preview)
+}
+
+fn render(template: &[String], e: &Entry) -> Vec<String> {
+    template.iter().map(|t| render_one(t, e)).collect()
+}
+
+pub fn run(action: &Action, entry: &Entry) -> Result<()> {
+    let args = render(&action.template, entry);
+    match action.mode {
+        ActionMode::Copy => {
+            let text = args.join(" ");
+            copyback::copy_text(&text)
+        }
+        ActionMode::Exec => spawn_detached(&args, action.cwd.as_deref(), entry),
+        ActionMode::Terminal => {
+            let terminal = std::env::var("TERMINAL").unwrap_or_else(|_| "ghostty".into());
+            let mut full = vec![terminal, "-e".into()];
+            full.extend(args);
+            spawn_detached(&full, action.cwd.as_deref(), entry)
+        }
+    }
+}
+
+fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<()> {
+    let Some((program, rest)) = args.split_first() else {
+        bail!("action has an empty template");
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(cwd) = cwd {
+        cmd.current_dir(expand_tilde(&render_one(cwd, entry)));
+    }
+    cmd.spawn().with_context(|| format!("spawning {program}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(category: &str, content: Option<&str>) -> Entry {
+        Entry {
+            id: 1,
+            hash: "h".into(),
+            kind: "text".into(),
+            category: category.into(),
+            content: content.map(String::from),
+            preview: content.unwrap_or_default().into(),
+            image_path: None,
+            image_mime: None,
+            app_class: "".into(),
+            window_title: "".into(),
+            source: "clipboard".into(),
+            file_path: None,
+            filetype: None,
+            line_range: None,
+            register: None,
+            pinned: false,
+            created_at: 0,
+            modified_at: 0,
+            last_used_at: 0,
+            use_count: 0,
+        }
+    }
+
+    #[test]
+    fn category_filters() {
+        let actions = builtin_actions();
+        let url_entry = entry("url", Some("https://example.com"));
+        let apps: Vec<&str> = applicable(&actions, &url_entry)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert!(apps.contains(&"open-browser"));
+        assert!(!apps.contains(&"open-file"));
+    }
+
+    #[test]
+    fn placeholder_rendering() {
+        let e = entry("file-path", Some("/tmp/sub/file.txt"));
+        let rendered = render_one("{path} in {dir} ({basename})", &e);
+        assert_eq!(rendered, "/tmp/sub/file.txt in /tmp/sub (sub)");
+    }
+
+    #[test]
+    fn tilde_expansion() {
+        let e = entry("file-path", Some("~/notes.md"));
+        let path = entry_path(&e).unwrap();
+        assert!(path.starts_with('/'));
+        assert!(path.ends_with("/notes.md"));
+    }
+
+    #[test]
+    fn files_uses_first_uri() {
+        let e = entry("files", Some("file:///tmp/a.txt\nfile:///tmp/b.txt"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/a.txt");
+        assert_eq!(entry_dir(&e), "/tmp");
+    }
+
+    #[test]
+    fn user_override_replaces_builtin() {
+        let user = vec![Action {
+            id: "open-browser".into(),
+            label: "Open (custom)".into(),
+            categories: vec!["url".into()],
+            template: vec!["custom-opener".into(), "{content}".into()],
+            mode: ActionMode::Exec,
+            cwd: None,
+        }];
+        let merged = merged_actions(&user);
+        let a = merged.iter().find(|a| a.id == "open-browser").unwrap();
+        assert_eq!(a.label, "Open (custom)");
+        // built-in count unchanged (override, not append)
+        assert_eq!(merged.len(), builtin_actions().len());
+    }
+
+    #[test]
+    fn user_new_action_appended() {
+        let user = vec![Action {
+            id: "my-thing".into(),
+            label: "Custom".into(),
+            categories: vec![],
+            template: vec!["true".into()],
+            mode: ActionMode::Exec,
+            cwd: None,
+        }];
+        let merged = merged_actions(&user);
+        assert_eq!(merged.len(), builtin_actions().len() + 1);
+    }
+}
