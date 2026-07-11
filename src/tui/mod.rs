@@ -62,6 +62,21 @@ enum Mode {
         entries: Vec<(String, String)>,
         selected: usize,
     },
+    /// LLM prompt picker (`i`), filtered to prompts matching the entry's category.
+    LlmPicker {
+        prompts: Vec<crate::llm::Prompt>,
+        selected: usize,
+    },
+    /// A harness run in flight on a worker thread. The worker only runs the
+    /// process (DB writes stay on this thread — `rusqlite::Connection` isn't
+    /// `Sync`); the 250ms event-loop tick polls `rx` and routes the result.
+    LlmRunning {
+        label: String,
+        rx: std::sync::mpsc::Receiver<anyhow::Result<String>>,
+        /// Setting this makes the worker kill the child within ~50ms.
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        started: std::time::Instant,
+    },
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -139,6 +154,7 @@ struct App {
     filter: ListFilter,
     status: String,
     all_actions: Vec<Action>,
+    llm: crate::llm::LlmConfig,
     focus: Pane,
     detail_scroll: u16,
     /// Inner height of the detail pane, refreshed every draw. Drives page sizes for
@@ -492,6 +508,7 @@ fn run_app(
             "j/k move  t tree  Tab detail (^d/^u page)  /search  f filter  Enter copy  p/s/u pin  e edit  d delete  D bulk-delete  q quit"
                 .into(),
         all_actions: config.all_actions(),
+        llm: config.llm.clone(),
         focus: Pane::List,
         detail_scroll: 0,
         detail_view_height: 0,
@@ -504,6 +521,38 @@ fn run_app(
     app.reload(conn)?;
 
     loop {
+        // A finished llm run comes back via the channel, not a key event — check it
+        // every tick. Two-step (peek, then handle) because routing the result needs
+        // `app.mode` reassigned, which can't happen while `rx` is still borrowed.
+        let llm_result = if let Mode::LlmRunning { rx, .. } = &app.mode {
+            match rx.try_recv() {
+                Ok(r) => Some(Some(r)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(result) = llm_result {
+            app.mode = Mode::Normal;
+            match result {
+                Some(Ok(output)) => match crate::llm::route_result(conn, config, &output) {
+                    Ok(outcome) => {
+                        app.status = match outcome.entry_id {
+                            Some(id) if outcome.copied => format!("llm: #{id} inserted (copied)"),
+                            Some(id) => format!("llm: #{id} inserted"),
+                            None if outcome.copied => "llm: copied".into(),
+                            None => "llm: empty output".into(),
+                        };
+                        app.reload(conn)?;
+                    }
+                    Err(e) => app.status = format!("llm result failed: {e:#}"),
+                },
+                Some(Err(e)) => app.status = format!("llm failed: {e:#}"),
+                None => app.status = "llm worker disconnected".into(),
+            }
+        }
+
         app.ensure_preview();
         terminal.draw(|f| draw(f, &mut app))?;
 
@@ -644,6 +693,23 @@ fn run_app(
                         } else {
                             app.mode = Mode::ActionPicker {
                                 actions: acts,
+                                selected: 0,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Char('i') if app.focus == Pane::List => {
+                    if let Some(e) = app.selected_entry() {
+                        let prompts: Vec<crate::llm::Prompt> =
+                            app.llm.prompts_for(e).into_iter().cloned().collect();
+                        if prompts.is_empty() {
+                            app.status = format!(
+                                "no llm prompts for category {:?} (add [[llm.prompts]] to config)",
+                                e.category
+                            );
+                        } else {
+                            app.mode = Mode::LlmPicker {
+                                prompts,
                                 selected: 0,
                             };
                         }
@@ -860,6 +926,39 @@ fn run_app(
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
             },
+            Mode::LlmPicker { prompts, selected } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    *selected = (*selected + 1).min(prompts.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                }
+                // Enter runs; `e` forces an edit-before-send hop even when the
+                // prompt doesn't ask for one.
+                KeyCode::Enter | KeyCode::Char('e') => {
+                    let force_edit = matches!(key.code, KeyCode::Char('e'));
+                    let prompt = prompts[*selected].clone();
+                    app.mode = Mode::Normal;
+                    start_llm_run(terminal, &mut app, prompt, force_edit)?;
+                }
+                KeyCode::Esc => app.mode = Mode::Normal,
+                _ => {}
+            },
+            Mode::LlmRunning { cancel, .. } => match key.code {
+                KeyCode::Esc => {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    app.mode = Mode::Normal;
+                    app.status = "llm run cancelled".into();
+                }
+                KeyCode::Char('q') => {
+                    // Give the worker's 50ms poll a beat to kill the child so we
+                    // don't orphan a harness process on quit.
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(120));
+                    return Ok(());
+                }
+                _ => {}
+            },
             Mode::BulkDelete => {
                 if app.bulk.editing_filter {
                     match key.code {
@@ -960,6 +1059,73 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str) {
     }
 }
 
+/// Compose the prompt (with an optional `$EDITOR` hop), resolve the harness, and
+/// kick off the worker thread. Setup errors land in the status line; the run
+/// itself reports back through the `LlmRunning` channel.
+fn start_llm_run(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    prompt: crate::llm::Prompt,
+    force_edit: bool,
+) -> Result<()> {
+    let Some(entry) = app.selected_entry().cloned() else {
+        return Ok(());
+    };
+    let harness_id = prompt
+        .harness
+        .clone()
+        .unwrap_or_else(|| app.llm.default_harness.clone());
+    let harness = match app.llm.harness(&harness_id) {
+        Ok(h) => h,
+        Err(e) => {
+            app.status = format!("llm: {e:#}");
+            return Ok(());
+        }
+    };
+    let mut composed = match crate::llm::compose_for(&prompt, &entry) {
+        Ok(c) => c,
+        Err(e) => {
+            app.status = format!("llm: {e:#}");
+            return Ok(());
+        }
+    };
+    if force_edit || prompt.edit_before_send {
+        disable_raw_mode()?;
+        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+        let edited = editing::edit_in_editor(&composed);
+        enable_raw_mode()?;
+        execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+        terminal.clear()?;
+        match edited {
+            Ok(c) => composed = c,
+            Err(e) => {
+                app.status = format!("llm: edit aborted: {e:#}");
+                return Ok(());
+            }
+        }
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let argv = harness.argv.clone();
+    let timeout = Duration::from_secs(app.llm.timeout_secs);
+    let worker_cancel = cancel.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::llm::run_harness(
+            &argv,
+            &composed,
+            timeout,
+            &worker_cancel,
+        ));
+    });
+    app.mode = Mode::LlmRunning {
+        label: prompt.label,
+        rx,
+        cancel,
+        started: std::time::Instant::now(),
+    };
+    Ok(())
+}
+
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let area = f.area();
     let chunks = Layout::default()
@@ -986,6 +1152,9 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     }
     if let Mode::Registers { entries, selected } = &app.mode {
         draw_registers(f, area, entries, *selected, &app.theme);
+    }
+    if let Mode::LlmPicker { prompts, selected } = &app.mode {
+        draw_llm_picker(f, area, prompts, *selected, &app.theme);
     }
 }
 
@@ -1064,6 +1233,43 @@ fn draw_action_picker(
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
             .title(" actions (j/k, Enter, Esc) "),
+    );
+    f.render_widget(list, popup);
+}
+
+fn draw_llm_picker(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    prompts: &[crate::llm::Prompt],
+    selected: usize,
+    theme: &Theme,
+) {
+    let width = 50.min(area.width.saturating_sub(4));
+    let height = (prompts.len() as u16 + 2).min(area.height.saturating_sub(4));
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let items: Vec<ListItem> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let style = if i == selected {
+                Style::default().bg(theme.accent).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            ListItem::new(Line::from(Span::styled(p.label.clone(), style)))
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
+            .title(" llm prompts (j/k, Enter run, e edit+run, Esc) "),
     );
     f.render_widget(list, popup);
 }
@@ -1317,6 +1523,12 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         }
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
+        Mode::LlmPicker { .. } => "select an llm prompt".into(),
+        Mode::LlmRunning { label, started, .. } => {
+            const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
+            let i = (started.elapsed().as_millis() / 150) as usize % FRAMES.len();
+            format!("{} llm: {label} running… (Esc cancels)", FRAMES[i])
+        }
         Mode::BulkDelete if app.bulk.editing_filter => {
             format!(
                 "filter (app:X cat:X kind:X pin:X expiring:24h): {}",
@@ -1339,7 +1551,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
 fn draw_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     f.render_widget(
         Paragraph::new(
-            "hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit  d/D delete  q quit",
+            "hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit  i llm  d/D delete  q quit",
         )
         .style(Style::default().fg(theme.subtext)),
         area,

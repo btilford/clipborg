@@ -24,6 +24,10 @@ replacement with richer metadata and management tooling.
   delete (by id/app/category/kind/age/regex/query), prune.
 - `clipvault insert` for external sources (nvim `TextYankPost` hook) with
   filetype/register/line-range metadata.
+- LLM prompt actions: pipe an entry through a configurable harness (claude
+  CLI, opencode, any argv template) with per-category prompt files; the
+  output becomes a new entry and/or clipboard content. CLI (`clipvault llm`),
+  TUI (`i`), and IPC (`llm`/`llm_prompts` ops).
 
 ## Install
 
@@ -103,11 +107,25 @@ printf '%s' "$content" | clipvault insert --source nvim \
   --file-path "$file" --filetype "$ft" --line-range "$start-$end" --register '"'
 ```
 
+Run an LLM prompt against an entry (see `[llm]` config below). The captured
+output becomes a new entry (`source = "llm"`) and lands on the clipboard:
+
+```sh
+clipvault llm <id> --list                # prompts applicable to this entry
+clipvault llm <id> --prompt summarize
+clipvault llm <id> --prompt summarize --harness opencode
+clipvault llm <id> --prompt summarize --edit      # tweak the composed prompt in $EDITOR first
+clipvault llm <id> --prompt summarize --stdout    # print instead of insert/copy
+```
+
 Launch the TUI:
 
 ```sh
 clipvault tui
 ```
+
+In the TUI, `i` opens the LLM prompt picker for the selected entry; a spinner
+runs in the status line while the harness works and `Esc` cancels it.
 
 ## Config
 
@@ -129,6 +147,32 @@ dedup_window_secs = 5
 apps          = []   # app_id/class blocklist, e.g. ["org.keepassxc.KeePassXC"]
 content_regex = []   # e.g. ["(?i)api[_-]?key", "-----BEGIN .*PRIVATE KEY"]
 title_regex   = []   # e.g. ["(?i)incognito"]
+
+[llm]
+default_harness = "claude"
+copy_result     = true    # copy the output to the clipboard
+insert_result   = true    # insert the output as a new entry (source = "llm")
+timeout_secs    = 120
+
+# Harnesses are argv templates — adding one is config-only. Without a
+# {prompt} placeholder the composed prompt is piped to stdin (keeps
+# clipboard content out of `ps`); with one it's substituted per-element.
+# "claude" (claude -p) and "opencode" (opencode run {prompt}) are built in;
+# same-id entries override them.
+#[[llm.harnesses]]
+#id = "hermes"
+#argv = ["hermes", "--prompt", "{prompt}"]
+
+# Prompt files are markdown; a {content} placeholder is substituted in
+# place, otherwise the entry content is appended after a `---` separator.
+# `file` is absolute, ~-prefixed, or relative to ~/.config/clipvault/.
+#[[llm.prompts]]
+#id = "summarize"
+#label = "Summarize"
+#file = "prompts/summarize.md"
+#categories = ["text", "code"]   # empty/omitted = all categories
+#harness = "claude"              # optional override
+#edit_before_send = false        # open composed prompt in $EDITOR first
 ```
 
 Database: `~/.local/share/clipvault/db.sqlite3`. Images:

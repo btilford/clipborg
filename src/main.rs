@@ -9,6 +9,7 @@ mod editing;
 mod highlight;
 mod imagepreview;
 mod ipc;
+mod llm;
 mod registers;
 mod theme;
 mod tui;

@@ -134,6 +134,27 @@ enum Command {
         #[arg(long)]
         register: Option<String>,
     },
+    /// Run an LLM prompt against an entry, capturing the output
+    Llm {
+        id: i64,
+        /// Prompt id from `[[llm.prompts]]` in config.toml
+        #[arg(long, short)]
+        prompt: Option<String>,
+        /// Harness override (default: prompt's harness, then default_harness)
+        #[arg(long)]
+        harness: Option<String>,
+        /// Open the composed prompt in $EDITOR before sending
+        #[arg(long)]
+        edit: bool,
+        /// Print the output instead of inserting/copying it
+        #[arg(long)]
+        stdout: bool,
+        /// List prompts applicable to this entry instead of running one
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Apply retention caps now
     Prune,
     /// Interactive TUI
@@ -368,6 +389,65 @@ pub fn run() -> Result<()> {
             };
             db::insert_or_merge(&conn, &entry, config.capture.dedup_window_secs)?;
             unlink_images(&db::prune(&conn, &config.retention)?);
+        }
+        Command::Llm {
+            id,
+            prompt,
+            harness,
+            edit,
+            stdout,
+            list,
+            json,
+        } => {
+            let e = db::get(&conn, id)?;
+            if list {
+                let prompts = config.llm.prompts_for(&e);
+                if json {
+                    let out: Vec<_> = prompts
+                        .iter()
+                        .map(|p| serde_json::json!({"id": p.id, "label": p.label}))
+                        .collect();
+                    println!("{}", serde_json::to_string(&out)?);
+                } else if prompts.is_empty() {
+                    eprintln!("no llm prompts for category {:?}", e.category);
+                } else {
+                    for p in &prompts {
+                        println!("{:<20} {}", p.id, p.label);
+                    }
+                }
+                return Ok(());
+            }
+            let prompt_id = prompt.context("--prompt is required (or use --list)")?;
+            let p = config.llm.prompt(&prompt_id)?;
+            let harness_id = harness
+                .as_deref()
+                .or(p.harness.as_deref())
+                .unwrap_or(&config.llm.default_harness);
+            let h = config.llm.harness(harness_id)?;
+            let mut composed = crate::llm::compose_for(p, &e)?;
+            if edit || p.edit_before_send {
+                composed = crate::editing::edit_in_editor(&composed)?;
+            }
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let output = crate::llm::run_harness(
+                &h.argv,
+                &composed,
+                std::time::Duration::from_secs(config.llm.timeout_secs),
+                &cancel,
+            )?;
+            if stdout {
+                print!("{output}");
+            } else {
+                let outcome = crate::llm::route_result(&conn, &config, &output)?;
+                match outcome.entry_id {
+                    Some(id) => eprintln!(
+                        "llm: inserted #{id}{}",
+                        if outcome.copied { " (copied)" } else { "" }
+                    ),
+                    None if outcome.copied => eprintln!("llm: copied"),
+                    None => eprintln!("llm: empty output, nothing to do"),
+                }
+            }
         }
         Command::Prune => {
             unlink_images(&db::prune(&conn, &config.retention)?);

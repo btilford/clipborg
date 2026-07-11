@@ -43,9 +43,14 @@ pub struct Action {
     pub cwd: Option<String>,
 }
 
+/// Empty `categories` = universal; shared by actions and llm prompts.
+pub(crate) fn category_matches(categories: &[String], category: &str) -> bool {
+    categories.is_empty() || categories.iter().any(|c| c == category)
+}
+
 impl Action {
     fn matches(&self, category: &str) -> bool {
-        self.categories.is_empty() || self.categories.iter().any(|c| c == category)
+        category_matches(&self.categories, category)
     }
 }
 
@@ -286,7 +291,7 @@ fn entry_basename(dir: &str) -> String {
         .unwrap_or_else(|| "session".into())
 }
 
-fn render_one(template: &str, e: &Entry) -> String {
+pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let content = e.content.clone().unwrap_or_default();
     let path = entry_path(e).unwrap_or_default();
     let dir = entry_dir(e);

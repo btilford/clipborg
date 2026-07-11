@@ -149,6 +149,14 @@ struct EntryReq {
     expires_at: Option<i64>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LlmReq {
+    id: Option<i64>,
+    prompt: Option<String>,
+    harness: Option<String>,
+}
+
 /// Bulk-delete request, mirroring `cli::Command::Delete`'s filter shape. `dry_run`
 /// lets a UI (the QS bulk-delete screen) ask "how many would this delete" before
 /// showing a confirm step, without actually deleting anything.
@@ -321,6 +329,53 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     (json!({"ok": true, "deleted": n}), n > 0)
                 }
                 Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "llm_prompts" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            match db::get(&conn, id) {
+                Ok(e) => {
+                    let out: Vec<Value> = config
+                        .llm
+                        .prompts_for(&e)
+                        .iter()
+                        .map(|p| json!({"id": p.id, "label": p.label}))
+                        .collect();
+                    (json!({"prompts": out}), false)
+                }
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        // Runs synchronously in this connection's thread (each connection gets its
+        // own), so a slow harness blocks only this client. No edit-before-send over
+        // IPC — editing is TUI/CLI-only.
+        "llm" => {
+            let r: LlmReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            let (Some(id), Some(prompt)) = (r.id, r.prompt) else {
+                return (json!({"error": "missing id/prompt"}), false);
+            };
+            let entry = match db::get(&conn, id) {
+                Ok(e) => e,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            match crate::llm::run_prompt_blocking(
+                &conn,
+                config,
+                &entry,
+                &prompt,
+                r.harness.as_deref(),
+            ) {
+                Ok(outcome) => (
+                    json!({"ok": true, "entry_id": outcome.entry_id, "copied": outcome.copied}),
+                    outcome.entry_id.is_some(),
+                ),
+                Err(e) => (json!({"error": format!("{e:#}")}), false),
             }
         }
         other => {

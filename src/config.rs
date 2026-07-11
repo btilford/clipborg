@@ -14,6 +14,7 @@ pub struct Config {
     pub filters: Filters,
     pub actions: Vec<Action>,
     pub theme: ThemeConfig,
+    pub llm: crate::llm::LlmConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
