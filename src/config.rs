@@ -13,6 +13,7 @@ pub struct Config {
     pub capture: Capture,
     pub filters: Filters,
     pub actions: Vec<Action>,
+    pub theme: ThemeConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +62,24 @@ impl Default for Capture {
     fn default() -> Self {
         Self {
             dedup_window_secs: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeConfig {
+    /// Keep the warm ghostty bg/surface regardless of wallpaper (mirrors Theme.qml's warmBase).
+    pub warm_base: bool,
+    /// Pin the brand orange accent regardless of palette (mirrors Theme.qml's pinAccent).
+    pub pin_accent: bool,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            warm_base: true,
+            pin_accent: true,
         }
     }
 }

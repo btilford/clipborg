@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::path::Path;
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -30,11 +30,63 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version < 1 {
         conn.execute_batch(SCHEMA)?;
     }
+    if version < 2 && version >= 1 {
+        conn.execute_batch(
+            "ALTER TABLE entries ADD COLUMN pin_mode TEXT NOT NULL DEFAULT 'none';
+             ALTER TABLE entries ADD COLUMN expires_at INTEGER;
+             UPDATE entries SET pin_mode = 'forever' WHERE pinned = 1;
+             DROP INDEX IF EXISTS idx_entries_pinned;
+             ALTER TABLE entries DROP COLUMN pinned;
+             CREATE INDEX idx_entries_pin_mode ON entries(pin_mode);",
+        )?;
+    }
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
 }
+
+/// Pin protection level. `Until` expires at a specific timestamp and rejoins
+/// normal prune/delete eligibility once passed (swept in `prune`); `Session`
+/// is reset to `None` once at daemon startup (see `daemon::run`); `Forever`
+/// is a true favorite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinMode {
+    None,
+    Session,
+    Until,
+    Forever,
+}
+
+impl PinMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PinMode::None => "none",
+            PinMode::Session => "session",
+            PinMode::Until => "until",
+            PinMode::Forever => "forever",
+        }
+    }
+}
+
+impl std::str::FromStr for PinMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "none" => Ok(PinMode::None),
+            "session" => Ok(PinMode::Session),
+            "until" => Ok(PinMode::Until),
+            "forever" => Ok(PinMode::Forever),
+            other => bail!("invalid pin mode: {other} (expected none|session|until|forever)"),
+        }
+    }
+}
+
+/// SQL predicate (bind `:now` as the last positional arg after it) selecting
+/// rows that are currently protected from prune/bulk-delete: favorites,
+/// session-pins, and not-yet-expired `until`-pins.
+const PROTECTED_SQL: &str =
+    "(pin_mode = 'forever' OR pin_mode = 'session' OR (pin_mode = 'until' AND (expires_at IS NULL OR expires_at > ?)))";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
@@ -54,16 +106,27 @@ pub struct Entry {
     pub filetype: Option<String>,
     pub line_range: Option<String>,
     pub register: Option<String>,
-    pub pinned: bool,
+    pub pin_mode: String,
+    pub expires_at: Option<i64>,
     pub created_at: i64,
     pub modified_at: i64,
     pub last_used_at: i64,
     pub use_count: i64,
 }
 
+impl Entry {
+    /// True if under any protection level (favorite, session, or a not-yet-expired
+    /// manual pin). Convenience for call sites that only care "is this protected at all",
+    /// not which mode. The one true predicate used for query filtering lives in SQL
+    /// (`PROTECTED_SQL`) since expiry depends on "now" at query time, not read time.
+    pub fn is_pinned(&self) -> bool {
+        self.pin_mode != "none"
+    }
+}
+
 const COLS: &str = "id, hash, kind, category, content, preview, image_path, image_mime, \
      app_class, window_title, source, file_path, filetype, line_range, register, \
-     pinned, created_at, modified_at, last_used_at, use_count";
+     pin_mode, expires_at, created_at, modified_at, last_used_at, use_count";
 
 fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
     Ok(Entry {
@@ -82,11 +145,12 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
         filetype: row.get(12)?,
         line_range: row.get(13)?,
         register: row.get(14)?,
-        pinned: row.get::<_, i64>(15)? != 0,
-        created_at: row.get(16)?,
-        modified_at: row.get(17)?,
-        last_used_at: row.get(18)?,
-        use_count: row.get(19)?,
+        pin_mode: row.get(15)?,
+        expires_at: row.get(16)?,
+        created_at: row.get(17)?,
+        modified_at: row.get(18)?,
+        last_used_at: row.get(19)?,
+        use_count: row.get(20)?,
     })
 }
 
@@ -247,10 +311,14 @@ pub struct ListFilter {
     pub app: Option<String>,
     pub category: Option<String>,
     pub kind: Option<String>,
-    pub pinned_only: bool,
+    pub pin_mode: Option<String>,
+    /// Absolute epoch cutoff; matches `until`-pins expiring at or before it.
+    pub expiring_before: Option<i64>,
     pub older_than_secs: Option<i64>,
     pub limit: Option<u64>,
     pub group_by: Option<String>, // "app" | "title"
+    /// "recent" (default, last_used_at) | "created" | "modified" | "use_count"
+    pub sort: Option<String>,
 }
 
 fn build_where(
@@ -274,12 +342,26 @@ fn build_where(
         clauses.push("kind = ?".into());
         args.push(Box::new(kind.clone()));
     }
-    if f.pinned_only {
-        clauses.push("pinned = 1".into());
+    if let Some(mode) = &f.pin_mode {
+        clauses.push("pin_mode = ?".into());
+        args.push(Box::new(mode.clone()));
+    }
+    if let Some(before) = f.expiring_before {
+        clauses.push("pin_mode = 'until' AND expires_at IS NOT NULL AND expires_at <= ?".into());
+        args.push(Box::new(before));
     }
     if let Some(secs) = f.older_than_secs {
         clauses.push("created_at < ?".into());
         args.push(Box::new(now() - secs));
+    }
+}
+
+fn sort_key(sort: Option<&str>) -> &'static str {
+    match sort {
+        Some("created") => "created_at DESC",
+        Some("modified") => "modified_at DESC",
+        Some("use_count") => "use_count DESC",
+        _ => "last_used_at DESC",
     }
 }
 
@@ -302,14 +384,11 @@ pub fn list(conn: &Connection, f: &ListFilter) -> Result<Vec<Entry>> {
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
+    let tie = sort_key(f.sort.as_deref());
     let order = match f.group_by.as_deref() {
-        Some("app") => {
-            "ORDER BY app_class COLLATE NOCASE, window_title COLLATE NOCASE, last_used_at DESC"
-        }
-        Some("title") => {
-            "ORDER BY window_title COLLATE NOCASE, app_class COLLATE NOCASE, last_used_at DESC"
-        }
-        _ => "ORDER BY last_used_at DESC",
+        Some("app") => format!("ORDER BY app_class COLLATE NOCASE, window_title COLLATE NOCASE, {tie}"),
+        Some("title") => format!("ORDER BY window_title COLLATE NOCASE, app_class COLLATE NOCASE, {tie}"),
+        _ => format!("ORDER BY {tie}"),
     };
     let limit_sql = f.limit.map(|n| format!("LIMIT {n}")).unwrap_or_default();
     let sql = format!("SELECT {COLS} FROM entries {where_sql} {order} {limit_sql}");
@@ -338,10 +417,20 @@ pub fn touch(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn set_pinned(conn: &Connection, id: i64, pinned: bool) -> Result<()> {
+/// `expires_at` is required for `PinMode::Until` and cleared (`NULL`) for every other mode.
+pub fn set_pin_mode(
+    conn: &Connection,
+    id: i64,
+    mode: PinMode,
+    expires_at: Option<i64>,
+) -> Result<()> {
+    if mode == PinMode::Until && expires_at.is_none() {
+        bail!("pin mode 'until' requires an expires_at timestamp");
+    }
+    let expires_at = if mode == PinMode::Until { expires_at } else { None };
     let n = conn.execute(
-        "UPDATE entries SET pinned=?2 WHERE id=?1",
-        params![id, pinned as i64],
+        "UPDATE entries SET pin_mode=?2, expires_at=?3 WHERE id=?1",
+        params![id, mode.as_str(), expires_at],
     )?;
     if n == 0 {
         bail!("no entry with id {id}");
@@ -386,13 +475,15 @@ impl DeleteFilter {
             && self.list.app.is_none()
             && self.list.category.is_none()
             && self.list.kind.is_none()
+            && self.list.pin_mode.is_none()
+            && self.list.expiring_before.is_none()
             && self.list.older_than_secs.is_none()
     }
 }
 
 /// Select candidate rows for deletion. Regex `pattern` is applied in Rust
-/// (no REGEXP function in bundled sqlite). Pinned rows are excluded unless
-/// `include_pinned`.
+/// (no REGEXP function in bundled sqlite). Protected rows (favorites, session
+/// pins, not-yet-expired manual pins) are excluded unless `include_pinned`.
 pub fn delete_candidates(conn: &Connection, f: &DeleteFilter) -> Result<Vec<Entry>> {
     if f.is_unconstrained() && !f.all {
         bail!("refusing unconstrained delete; pass --all to delete everything");
@@ -408,7 +499,8 @@ pub fn delete_candidates(conn: &Connection, f: &DeleteFilter) -> Result<Vec<Entr
         }
     }
     if !f.include_pinned {
-        clauses.push("pinned = 0".into());
+        clauses.push(format!("NOT {PROTECTED_SQL}"));
+        args.push(Box::new(now()));
     }
     let where_sql = if clauses.is_empty() {
         String::new()
@@ -449,9 +541,16 @@ pub fn delete_ids(conn: &Connection, entries: &[Entry]) -> Result<Vec<String>> {
     Ok(images)
 }
 
-/// Enforce per-kind caps; pinned rows neither count nor get pruned.
-/// Returns image paths to unlink.
+/// Enforce per-kind caps; protected rows (favorites, session pins, not-yet-expired
+/// manual pins) neither count nor get pruned. Returns image paths to unlink.
 pub fn prune(conn: &Connection, retention: &crate::config::Retention) -> Result<Vec<String>> {
+    // Expired `until` pins rejoin normal eligibility before caps are applied below.
+    conn.execute(
+        "UPDATE entries SET pin_mode='none', expires_at=NULL
+         WHERE pin_mode='until' AND expires_at <= ?1",
+        params![now()],
+    )?;
+
     let mut images = Vec::new();
     for (kinds, cap) in [
         (vec!["text"], retention.max_text_entries),
@@ -459,13 +558,16 @@ pub fn prune(conn: &Connection, retention: &crate::config::Retention) -> Result<
         (vec!["files"], retention.max_file_entries),
     ] {
         let kind = kinds[0];
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT id, image_path FROM entries
-             WHERE kind = ?1 AND pinned = 0
-             ORDER BY last_used_at DESC LIMIT -1 OFFSET ?2",
-        )?;
+             WHERE kind = ? AND NOT {PROTECTED_SQL}
+             ORDER BY last_used_at DESC LIMIT -1 OFFSET ?"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let victims: Vec<(i64, Option<String>)> = stmt
-            .query_map(params![kind, cap as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![kind, now(), cap as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for chunk in victims.chunks(500) {
             let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
@@ -606,7 +708,7 @@ mod tests {
             insert_or_merge(&conn, &text_entry(&format!("entry {i}")), 5).unwrap();
         }
         let id = list(&conn, &ListFilter::default()).unwrap()[4].id;
-        set_pinned(&conn, id, true).unwrap();
+        set_pin_mode(&conn, id, PinMode::Forever, None).unwrap();
         let retention = crate::config::Retention {
             max_text_entries: 2,
             max_image_entries: 0,
@@ -626,13 +728,94 @@ mod tests {
         delete_ids(&conn, &victims).unwrap();
         let left = list(&conn, &ListFilter::default()).unwrap();
         assert_eq!(left.len(), 1);
-        assert!(left[0].pinned);
+        assert!(left[0].is_pinned());
     }
 
     #[test]
     fn unconstrained_delete_refused() {
         let conn = mem();
         assert!(delete_candidates(&conn, &DeleteFilter::default()).is_err());
+    }
+
+    #[test]
+    fn until_pin_expires_and_rejoins_prune() {
+        let conn = mem();
+        for i in 0..3 {
+            insert_or_merge(&conn, &text_entry(&format!("entry {i}")), 5).unwrap();
+        }
+        let id = list(&conn, &ListFilter::default()).unwrap()[2].id;
+        set_pin_mode(&conn, id, PinMode::Until, Some(now() + 3600)).unwrap();
+        // not yet expired: excluded from unprotected delete candidates
+        let df = DeleteFilter {
+            all: true,
+            ..Default::default()
+        };
+        let victims = delete_candidates(&conn, &df).unwrap();
+        assert!(!victims.iter().any(|e| e.id == id));
+
+        // force it into the past, then a prune sweep should flip it back to 'none'
+        conn.execute(
+            "UPDATE entries SET expires_at = ?1 WHERE id = ?2",
+            params![now() - 10, id],
+        )
+        .unwrap();
+        let retention = crate::config::Retention {
+            max_text_entries: 100,
+            max_image_entries: 0,
+            max_file_entries: 0,
+        };
+        prune(&conn, &retention).unwrap();
+        assert_eq!(get(&conn, id).unwrap().pin_mode, "none");
+    }
+
+    #[test]
+    fn session_pin_survives_delete_until_reset() {
+        let conn = mem();
+        insert_or_merge(&conn, &text_entry("keep for session"), 5).unwrap();
+        let id = list(&conn, &ListFilter::default()).unwrap()[0].id;
+        set_pin_mode(&conn, id, PinMode::Session, None).unwrap();
+
+        let df = DeleteFilter {
+            all: true,
+            ..Default::default()
+        };
+        assert!(delete_candidates(&conn, &df).unwrap().is_empty());
+
+        // simulate the daemon-startup reset (daemon::run does this once at boot)
+        conn.execute(
+            "UPDATE entries SET pin_mode='none', expires_at=NULL WHERE pin_mode='session'",
+            [],
+        )
+        .unwrap();
+        let victims = delete_candidates(&conn, &df).unwrap();
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].id, id);
+    }
+
+    #[test]
+    fn pin_mode_filter_and_sort() {
+        let conn = mem();
+        insert_or_merge(&conn, &text_entry("fav"), 5).unwrap();
+        let fav_id = list(&conn, &ListFilter::default()).unwrap()[0].id;
+        set_pin_mode(&conn, fav_id, PinMode::Forever, None).unwrap();
+        insert_or_merge(&conn, &text_entry("plain"), 5).unwrap();
+
+        let f = ListFilter {
+            pin_mode: Some("forever".into()),
+            ..Default::default()
+        };
+        let hits = list(&conn, &f).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, fav_id);
+
+        let f = ListFilter {
+            sort: Some("use_count".into()),
+            ..Default::default()
+        };
+        // both have use_count 1 initially; touch one to bump it to the front
+        touch(&conn, fav_id).unwrap();
+        let hits = list(&conn, &f).unwrap();
+        assert_eq!(hits[0].id, fav_id);
     }
 
     #[test]

@@ -6,7 +6,11 @@ mod copyback;
 mod daemon;
 mod db;
 mod editing;
+mod highlight;
+mod imagepreview;
 mod ipc;
+mod registers;
+mod theme;
 mod tui;
 
 fn main() -> anyhow::Result<()> {

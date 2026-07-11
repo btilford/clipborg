@@ -7,66 +7,444 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::io::Stdout;
+use std::path::PathBuf;
 use std::time::Duration;
+
+use ratatui_image::StatefulImage;
+use ratatui_image::protocol::StatefulProtocol;
 
 use crate::actions::Action;
 use crate::config::Config;
-use crate::db::{self, DeleteFilter, Entry, ListFilter};
+use crate::db::{self, DeleteFilter, Entry, ListFilter, PinMode};
+use crate::highlight::Highlighter;
+use crate::imagepreview::{self, ImagePreview};
+use crate::theme::Theme;
 use crate::{copyback, editing};
 
 enum Mode {
     Normal,
+    /// One-shot `z`-prefix chord (vim-style): next key resolves to za/zR/zM, else cancels.
+    PendingZ,
     Search(String),
     Filter(String),
+    /// Typing a duration (e.g. "24h") to apply as a manual `until` pin on `id`.
+    PinDuration {
+        id: i64,
+        buf: String,
+    },
     ConfirmDelete {
         ids: Vec<i64>,
         label: String,
+    },
+    /// Stronger confirmation for "delete everything matching the current filter":
+    /// requires typing the exact count or "yes", not just y/N.
+    ConfirmDeleteAll {
+        filter: DeleteFilter,
+        count: usize,
+        typed: String,
     },
     ActionPicker {
         actions: Vec<Action>,
         selected: usize,
     },
+    /// Multi-select bulk-delete screen; operates on the same `app.entries`/`app.rows`
+    /// as the main list, layering a selection set + its own filter-edit sub-state.
+    BulkDelete,
+    /// Live Neovim register browser (`R`) — separate from clipboard history entirely,
+    /// queried fresh from a running nvim instance's RPC socket each time it's opened.
+    Registers {
+        entries: Vec<(String, String)>,
+        selected: usize,
+    },
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum View {
+    /// Everything, flat, sorted by recency (default).
+    Flat,
+    /// app -> window -> item, drill-down with fold state.
+    Tree,
+}
+
+/// Which pane has keyboard focus. `Tab` toggles; the list pane owns j/k/h/l navigation as
+/// before, the detail pane repurposes j/k/Up/Down (and Ctrl-d/Ctrl-u) to scroll instead.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Pane {
+    List,
+    Detail,
+}
+
+#[derive(Default)]
+struct TreeState {
+    /// Collapsed node keys: `app_class` for an app node, `app_class\0window_title`
+    /// for a window node.
+    collapsed: HashSet<String>,
+}
+
+#[derive(Default)]
+struct BulkDeleteState {
+    selected: HashSet<i64>,
+    filter_buf: String,
+    editing_filter: bool,
+}
+
+/// A navigable line in the list pane. In `View::Flat` this is always `Item`; in
+/// `View::Tree` headers are real rows too so hjkl can move onto/through them.
+#[derive(Clone)]
+enum Row {
+    AppHeader {
+        key: String,
+        label: String,
+        collapsed: bool,
+    },
+    WindowHeader {
+        key: String,
+        label: String,
+        collapsed: bool,
+    },
+    /// Index into `App.entries`.
+    Item(usize),
+}
+
+/// Detail-pane preview render, cached per selected entry (rebuilding markdown/syntax/image
+/// previews every frame would be wasted work — `run_app`'s loop polls every 250ms).
+enum PreviewCache {
+    Markdown(ratatui::text::Text<'static>),
+    Highlighted(Vec<Line<'static>>),
+    Image(StatefulProtocol),
+    /// Image failed to decode — fall back to the `[path]` text.
+    ImageFailed,
+    /// Entry references a single file on disk (a `files`/`file-path` entry) whose content
+    /// could not be read for preview — fall back to the plain path text.
+    FileUnreadable(String),
+    Plain,
 }
 
 struct App {
     entries: Vec<Entry>,
-    state: ListState,
+    rows: Vec<Row>,
+    cursor: usize,
     mode: Mode,
+    view: View,
+    tree: TreeState,
+    bulk: BulkDeleteState,
     filter: ListFilter,
     status: String,
     all_actions: Vec<Action>,
+    focus: Pane,
+    detail_scroll: u16,
+    theme: Theme,
+    highlighter: Highlighter,
+    image_preview: ImagePreview,
+    /// (entry id, cached render) — `None` or a mismatched id means "needs rebuilding".
+    preview: Option<(i64, PreviewCache)>,
+}
+
+fn window_key(app_class: &str, window_title: &str) -> String {
+    format!("{app_class}\u{0}{window_title}")
+}
+
+/// nvim yanks never populate `app_class`/`window_title` (there's no window to report — the
+/// hook runs headless via `clipvault insert`). Fill in something more useful than
+/// "(unknown app)" for grouping/display: "nvim" as the app, the yanked file's basename as
+/// the title.
+fn display_app_class(e: &Entry) -> String {
+    if e.app_class.is_empty() {
+        if e.source == "nvim" {
+            "nvim".to_string()
+        } else {
+            "(unknown app)".to_string()
+        }
+    } else {
+        e.app_class.clone()
+    }
+}
+
+fn display_window_title(e: &Entry) -> String {
+    if e.window_title.is_empty() {
+        if e.source == "nvim" {
+            e.file_path
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(no file)")
+                .to_string()
+        } else {
+            "(no title)".to_string()
+        }
+    } else {
+        e.window_title.clone()
+    }
 }
 
 impl App {
     fn selected_entry(&self) -> Option<&Entry> {
-        self.state.selected().and_then(|i| self.entries.get(i))
+        match self.rows.get(self.cursor) {
+            Some(Row::Item(i)) => self.entries.get(*i),
+            _ => None,
+        }
+    }
+
+    /// Rebuilds the detail-pane preview cache if the selection changed since last frame.
+    fn ensure_preview(&mut self) {
+        let Some(e) = self.selected_entry() else {
+            self.preview = None;
+            return;
+        };
+        let id = e.id;
+        if matches!(&self.preview, Some((cached_id, _)) if *cached_id == id) {
+            return;
+        }
+        let is_image = e.kind == "image";
+        let is_md = is_markdown(e);
+        let is_code = e.category == "code";
+        let filetype = e.filetype.clone();
+        let image_path = e.image_path.clone();
+        let file_ref = resolve_single_file_path(e);
+        let full_content = e.content.clone().unwrap_or_else(|| e.preview.clone());
+        let (content, truncated) = truncate_for_preview(&full_content, PREVIEW_MAX_BYTES);
+
+        let cache = if is_image {
+            match image_path.and_then(|p| self.image_preview.load(&p)) {
+                Some(proto) => PreviewCache::Image(proto),
+                None => PreviewCache::ImageFailed,
+            }
+        } else if let Some(path) = file_ref {
+            self.build_file_preview(&path)
+        } else if is_md {
+            let mut text = owned_text(tui_markdown::from_str(content));
+            if truncated {
+                text.lines.push(truncated_notice(full_content.len()));
+            }
+            PreviewCache::Markdown(text)
+        } else if is_code {
+            let mut lines = self.highlighter.highlight(content, filetype.as_deref());
+            if truncated {
+                lines.push(truncated_notice(full_content.len()));
+            }
+            PreviewCache::Highlighted(lines)
+        } else {
+            PreviewCache::Plain
+        };
+        self.preview = Some((id, cache));
+        self.detail_scroll = 0;
+    }
+
+    /// Reads a resolved on-disk path (from a `files`/`file-path` clipboard entry) and
+    /// renders it the same way a native text/image entry would — an image path gets
+    /// `ratatui-image`, everything else gets read as text and highlighted by extension.
+    fn build_file_preview(&self, path: &PathBuf) -> PreviewCache {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")) {
+            return match path.to_str().and_then(|p| self.image_preview.load(p)) {
+                Some(proto) => PreviewCache::Image(proto),
+                None => PreviewCache::ImageFailed,
+            };
+        }
+        match std::fs::read_to_string(path) {
+            Ok(full) => {
+                let (content, truncated) = truncate_for_preview(&full, PREVIEW_MAX_BYTES);
+                if matches!(ext.as_deref(), Some("md" | "markdown")) {
+                    let mut text = owned_text(tui_markdown::from_str(content));
+                    if truncated {
+                        text.lines.push(truncated_notice(full.len()));
+                    }
+                    PreviewCache::Markdown(text)
+                } else {
+                    let mut lines = self.highlighter.highlight(content, ext.as_deref());
+                    if truncated {
+                        lines.push(truncated_notice(full.len()));
+                    }
+                    PreviewCache::Highlighted(lines)
+                }
+            }
+            Err(err) => PreviewCache::FileUnreadable(err.to_string()),
+        }
     }
 
     fn reload(&mut self, conn: &Connection) -> Result<()> {
         self.entries = db::list(conn, &self.filter)?;
-        let len = self.entries.len();
-        match self.state.selected() {
-            Some(i) if i >= len && len > 0 => self.state.select(Some(len - 1)),
-            Some(_) if len == 0 => self.state.select(None),
-            None if len > 0 => self.state.select(Some(0)),
-            _ => {}
-        }
+        self.rebuild_rows();
         Ok(())
     }
 
-    fn move_selection(&mut self, delta: i32) {
-        let len = self.entries.len();
-        if len == 0 {
+    fn rebuild_rows(&mut self) {
+        self.rows = match self.view {
+            View::Flat => (0..self.entries.len()).map(Row::Item).collect(),
+            View::Tree => {
+                let mut rows = Vec::with_capacity(self.entries.len());
+                let mut prev_app: Option<String> = None;
+                let mut prev_win: Option<String> = None;
+                for (i, e) in self.entries.iter().enumerate() {
+                    let app = display_app_class(e);
+                    let win = display_window_title(e);
+                    if prev_app.as_deref() != Some(app.as_str()) {
+                        let key = app.clone();
+                        let collapsed = self.tree.collapsed.contains(&key);
+                        rows.push(Row::AppHeader {
+                            key,
+                            label: app.clone(),
+                            collapsed,
+                        });
+                        prev_app = Some(app.clone());
+                        prev_win = None;
+                    }
+                    if self.tree.collapsed.contains(&app) {
+                        continue;
+                    }
+                    if prev_win.as_deref() != Some(win.as_str()) {
+                        let key = window_key(&app, &win);
+                        let collapsed = self.tree.collapsed.contains(&key);
+                        rows.push(Row::WindowHeader {
+                            key,
+                            label: win.clone(),
+                            collapsed,
+                        });
+                        prev_win = Some(win.clone());
+                    }
+                    if !self.tree.collapsed.contains(&window_key(&app, &win)) {
+                        rows.push(Row::Item(i));
+                    }
+                }
+                rows
+            }
+        };
+        if self.cursor >= self.rows.len() {
+            self.cursor = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    fn move_cursor(&mut self, delta: i32) {
+        if self.rows.is_empty() {
             return;
         }
-        let cur = self.state.selected().unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, len as i32 - 1);
-        self.state.select(Some(next as usize));
+        let cur = self.cursor as i32;
+        let next = (cur + delta).clamp(0, self.rows.len() as i32 - 1);
+        self.cursor = next as usize;
+    }
+
+    /// vim `l` / Right: expand a collapsed node at the cursor, or step into its
+    /// first child if already expanded.
+    fn expand_or_into(&mut self) {
+        if self.view != View::Tree {
+            return;
+        }
+        match self.rows.get(self.cursor) {
+            Some(Row::AppHeader {
+                key, collapsed: true, ..
+            })
+            | Some(Row::WindowHeader {
+                key, collapsed: true, ..
+            }) => {
+                let key = key.clone();
+                self.tree.collapsed.remove(&key);
+                self.rebuild_rows();
+            }
+            Some(Row::AppHeader { .. }) | Some(Row::WindowHeader { .. }) => self.move_cursor(1),
+            _ => {}
+        }
+    }
+
+    /// vim `h` / Left: collapse an expanded node at the cursor, or jump up to
+    /// its parent header (an item goes to its window; a collapsed/window header
+    /// goes to its app).
+    fn collapse_or_up(&mut self) {
+        if self.view != View::Tree {
+            return;
+        }
+        match self.rows.get(self.cursor) {
+            Some(Row::AppHeader {
+                key,
+                collapsed: false,
+                ..
+            })
+            | Some(Row::WindowHeader {
+                key,
+                collapsed: false,
+                ..
+            }) => {
+                let key = key.clone();
+                self.tree.collapsed.insert(key);
+                self.rebuild_rows();
+            }
+            Some(Row::WindowHeader { key, .. }) => {
+                // already collapsed: jump to parent app header
+                if let Some(app) = key.split('\u{0}').next() {
+                    if let Some(pos) = self.rows.iter().position(
+                        |r| matches!(r, Row::AppHeader { key, .. } if key == app),
+                    ) {
+                        self.cursor = pos;
+                    }
+                }
+            }
+            Some(Row::Item(i)) => {
+                let e = &self.entries[*i];
+                let wkey = window_key(&e.app_class, &e.window_title);
+                if let Some(pos) = self
+                    .rows
+                    .iter()
+                    .position(|r| matches!(r, Row::WindowHeader { key, .. } if *key == wkey))
+                {
+                    self.cursor = pos;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// vim `za`: toggle the fold at the cursor (no-op on item rows).
+    fn toggle_fold(&mut self) {
+        if self.view != View::Tree {
+            return;
+        }
+        let key = match self.rows.get(self.cursor) {
+            Some(Row::AppHeader { key, .. }) | Some(Row::WindowHeader { key, .. }) => {
+                Some(key.clone())
+            }
+            _ => None,
+        };
+        if let Some(key) = key {
+            if !self.tree.collapsed.remove(&key) {
+                self.tree.collapsed.insert(key);
+            }
+            self.rebuild_rows();
+        }
+    }
+
+    /// vim `zR`: open all folds.
+    fn expand_all(&mut self) {
+        self.tree.collapsed.clear();
+        self.rebuild_rows();
+    }
+
+    /// vim `zM`: close all folds (collapses at the app level; windows/items
+    /// under a collapsed app are already hidden by `rebuild_rows`).
+    fn collapse_all(&mut self) {
+        self.tree.collapsed.clear();
+        for e in &self.entries {
+            self.tree.collapsed.insert(e.app_class.clone());
+        }
+        self.rebuild_rows();
+    }
+
+    fn toggle_view(&mut self) {
+        self.view = match self.view {
+            View::Flat => View::Tree,
+            View::Tree => View::Flat,
+        };
+        self.filter.group_by = match self.view {
+            View::Flat => None,
+            View::Tree => Some("app".into()),
+        };
     }
 }
 
@@ -92,22 +470,32 @@ fn run_app(
 ) -> Result<()> {
     let mut app = App {
         entries: Vec::new(),
-        state: ListState::default(),
+        rows: Vec::new(),
+        cursor: 0,
         mode: Mode::Normal,
+        view: View::Flat,
+        tree: TreeState::default(),
+        bulk: BulkDeleteState::default(),
         filter: ListFilter {
-            group_by: Some("app".into()),
             limit: Some(500),
             ..Default::default()
         },
         status:
-            "j/k move  /search  f filter  Enter copy  a actions  p pin  e edit  d delete  D delete-all  q quit"
+            "j/k move  t tree  /search  f filter  Enter copy  p/s/u pin  e edit  d delete  D bulk-delete  q quit"
                 .into(),
         all_actions: config.all_actions(),
+        focus: Pane::List,
+        detail_scroll: 0,
+        theme: Theme::load(&config.theme),
+        highlighter: Highlighter::load(),
+        image_preview: ImagePreview::new(),
+        preview: None,
     };
     app.reload(conn)?;
 
     loop {
-        terminal.draw(|f| draw(f, &app))?;
+        app.ensure_preview();
+        terminal.draw(|f| draw(f, &mut app))?;
 
         if !event::poll(Duration::from_millis(250))? {
             continue;
@@ -124,25 +512,50 @@ fn run_app(
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Esc => {
                     app.filter = ListFilter {
-                        group_by: Some("app".into()),
+                        group_by: app.filter.group_by.clone(),
                         limit: Some(500),
                         ..Default::default()
                     };
                     app.reload(conn)?;
                     app.status = "filters cleared".into();
                 }
-                KeyCode::Char('j') | KeyCode::Down => app.move_selection(1),
-                KeyCode::Char('k') | KeyCode::Up => app.move_selection(-1),
-                KeyCode::Char('g') => app.state.select(if app.entries.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                }),
-                KeyCode::Char('G') => {
-                    if !app.entries.is_empty() {
-                        app.state.select(Some(app.entries.len() - 1));
-                    }
+                KeyCode::Tab => {
+                    app.focus = match app.focus {
+                        Pane::List => Pane::Detail,
+                        Pane::Detail => Pane::List,
+                    };
                 }
+                KeyCode::Char('j') | KeyCode::Down => match app.focus {
+                    Pane::List => app.move_cursor(1),
+                    Pane::Detail => app.detail_scroll = app.detail_scroll.saturating_add(1),
+                },
+                KeyCode::Char('k') | KeyCode::Up => match app.focus {
+                    Pane::List => app.move_cursor(-1),
+                    Pane::Detail => app.detail_scroll = app.detail_scroll.saturating_sub(1),
+                },
+                KeyCode::Char('h') | KeyCode::Left if app.focus == Pane::List => {
+                    app.collapse_or_up();
+                }
+                KeyCode::Char('l') | KeyCode::Right if app.focus == Pane::List => {
+                    app.expand_or_into();
+                }
+                KeyCode::Char('t') if app.focus == Pane::List => {
+                    app.toggle_view();
+                    app.reload(conn)?;
+                }
+                KeyCode::Char('z') if app.focus == Pane::List => app.mode = Mode::PendingZ,
+                KeyCode::Char('g') => match app.focus {
+                    Pane::List => app.cursor = 0,
+                    Pane::Detail => app.detail_scroll = 0,
+                },
+                KeyCode::Char('G') => match app.focus {
+                    Pane::List => {
+                        if !app.rows.is_empty() {
+                            app.cursor = app.rows.len() - 1;
+                        }
+                    }
+                    Pane::Detail => app.detail_scroll = app.detail_scroll.saturating_add(1000),
+                },
                 KeyCode::Enter => {
                     if let Some(e) = app.selected_entry() {
                         let id = e.id;
@@ -151,17 +564,41 @@ fn run_app(
                         return Ok(());
                     }
                 }
+                // p: toggle favorite (forever). s: toggle session pin. u: prompt
+                // for an `until` duration. Three simple keys instead of a modal
+                // picker, matching the four pin modes without extra ceremony.
                 KeyCode::Char('p') => {
                     if let Some(e) = app.selected_entry() {
                         let id = e.id;
-                        let new_pinned = !e.pinned;
-                        db::set_pinned(conn, id, new_pinned)?;
-                        app.status = if new_pinned {
-                            format!("pinned #{id}")
+                        let mode = if e.pin_mode == "forever" {
+                            PinMode::None
                         } else {
-                            format!("unpinned #{id}")
+                            PinMode::Forever
                         };
+                        db::set_pin_mode(conn, id, mode, None)?;
+                        app.status = format!("#{id} pin mode -> {}", mode.as_str());
                         app.reload(conn)?;
+                    }
+                }
+                KeyCode::Char('s') => {
+                    if let Some(e) = app.selected_entry() {
+                        let id = e.id;
+                        let mode = if e.pin_mode == "session" {
+                            PinMode::None
+                        } else {
+                            PinMode::Session
+                        };
+                        db::set_pin_mode(conn, id, mode, None)?;
+                        app.status = format!("#{id} pin mode -> {}", mode.as_str());
+                        app.reload(conn)?;
+                    }
+                }
+                KeyCode::Char('u') => {
+                    if let Some(e) = app.selected_entry() {
+                        app.mode = Mode::PinDuration {
+                            id: e.id,
+                            buf: String::new(),
+                        };
                     }
                 }
                 KeyCode::Char('a') => {
@@ -213,24 +650,8 @@ fn run_app(
                     }
                 }
                 KeyCode::Char('D') => {
-                    let df = DeleteFilter {
-                        list: app.filter.clone(),
-                        all: true,
-                        ..Default::default()
-                    };
-                    let victims = db::delete_candidates(conn, &df)?;
-                    if victims.is_empty() {
-                        app.status = "nothing matches current filter".into();
-                    } else {
-                        let ids: Vec<i64> = victims.iter().map(|e| e.id).collect();
-                        app.mode = Mode::ConfirmDelete {
-                            ids,
-                            label: format!(
-                                "delete {} entries matching current filter?",
-                                victims.len()
-                            ),
-                        };
-                    }
+                    app.bulk = BulkDeleteState::default();
+                    app.mode = Mode::BulkDelete;
                 }
                 KeyCode::Char('/') => {
                     app.mode = Mode::Search(app.filter.query.clone().unwrap_or_default());
@@ -242,8 +663,47 @@ fn run_app(
                     app.reload(conn)?;
                     app.status = "reloaded".into();
                 }
+                KeyCode::Char('R') => {
+                    let entries = crate::registers::query_live_registers_with_timeout();
+                    if entries.is_empty() {
+                        app.status = "no live nvim registers found (is nvim running?)".into();
+                    } else {
+                        app.mode = Mode::Registers {
+                            entries,
+                            selected: 0,
+                        };
+                    }
+                }
                 _ => {}
             },
+            Mode::Registers { entries, selected } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Normal,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if *selected + 1 < entries.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    if let Some((name, content)) = entries.get(*selected) {
+                        copyback::copy_text(content)?;
+                        app.status = format!("copied register {name:?} to clipboard");
+                    }
+                    app.mode = Mode::Normal;
+                }
+                _ => {}
+            },
+            Mode::PendingZ => {
+                match key.code {
+                    KeyCode::Char('a') => app.toggle_fold(),
+                    KeyCode::Char('R') => app.expand_all(),
+                    KeyCode::Char('M') => app.collapse_all(),
+                    _ => {}
+                }
+                app.mode = Mode::Normal;
+            }
             Mode::Search(buf) => match key.code {
                 KeyCode::Enter => {
                     app.filter.query = if buf.trim().is_empty() {
@@ -279,6 +739,26 @@ fn run_app(
                 KeyCode::Char(c) => buf.push(c),
                 _ => {}
             },
+            Mode::PinDuration { id, buf } => match key.code {
+                KeyCode::Enter => {
+                    let id = *id;
+                    match crate::cli::parse_duration(buf) {
+                        Ok(secs) => {
+                            db::set_pin_mode(conn, id, PinMode::Until, Some(db::now() + secs))?;
+                            app.status = format!("#{id} pinned until +{buf}");
+                            app.mode = Mode::Normal;
+                            app.reload(conn)?;
+                        }
+                        Err(e) => app.status = format!("invalid duration: {e:#}"),
+                    }
+                }
+                KeyCode::Esc => app.mode = Mode::Normal,
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) => buf.push(c),
+                _ => {}
+            },
             Mode::ConfirmDelete { ids, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     let victims: Vec<Entry> = ids
@@ -295,6 +775,34 @@ fn run_app(
                     app.reload(conn)?;
                 }
                 _ => app.mode = Mode::Normal,
+            },
+            Mode::ConfirmDeleteAll {
+                filter,
+                count,
+                typed,
+            } => match key.code {
+                KeyCode::Enter => {
+                    if typed == &count.to_string() || typed.eq_ignore_ascii_case("yes") {
+                        let victims = db::delete_candidates(conn, filter)?;
+                        let n = victims.len();
+                        let images = db::delete_ids(conn, &victims)?;
+                        for p in images {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        app.status = format!("deleted {n} entries");
+                        app.bulk = BulkDeleteState::default();
+                        app.mode = Mode::Normal;
+                        app.reload(conn)?;
+                    } else {
+                        app.status = "type the exact count or \"yes\" to confirm".into();
+                    }
+                }
+                KeyCode::Esc => app.mode = Mode::BulkDelete,
+                KeyCode::Backspace => {
+                    typed.pop();
+                }
+                KeyCode::Char(c) => typed.push(c),
+                _ => {}
             },
             Mode::ActionPicker { actions, selected } => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => {
@@ -320,30 +828,107 @@ fn run_app(
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
             },
+            Mode::BulkDelete => {
+                if app.bulk.editing_filter {
+                    match key.code {
+                        KeyCode::Enter => {
+                            apply_filter_tokens(&mut app.filter, &app.bulk.filter_buf.clone());
+                            app.bulk.editing_filter = false;
+                            app.reload(conn)?;
+                        }
+                        KeyCode::Esc => app.bulk.editing_filter = false,
+                        KeyCode::Backspace => {
+                            app.bulk.filter_buf.pop();
+                        }
+                        KeyCode::Char(c) => app.bulk.filter_buf.push(c),
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            app.bulk = BulkDeleteState::default();
+                            app.mode = Mode::Normal;
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => app.move_cursor(1),
+                        KeyCode::Char('k') | KeyCode::Up => app.move_cursor(-1),
+                        KeyCode::Char('f') => app.bulk.editing_filter = true,
+                        KeyCode::Char(' ') => {
+                            if let Some(e) = app.selected_entry() {
+                                let id = e.id;
+                                if !app.bulk.selected.remove(&id) {
+                                    app.bulk.selected.insert(id);
+                                }
+                            }
+                        }
+                        KeyCode::Char('a') => {
+                            for row in &app.rows {
+                                if let Row::Item(i) = row {
+                                    app.bulk.selected.insert(app.entries[*i].id);
+                                }
+                            }
+                        }
+                        KeyCode::Char('A') => app.bulk.selected.clear(),
+                        KeyCode::Char('d') | KeyCode::Enter => {
+                            if !app.bulk.selected.is_empty() {
+                                let ids: Vec<i64> = app.bulk.selected.iter().copied().collect();
+                                let n = ids.len();
+                                app.mode = Mode::ConfirmDelete {
+                                    ids,
+                                    label: format!("delete {n} selected entries?"),
+                                };
+                            }
+                        }
+                        KeyCode::Char('D') => {
+                            let filter = DeleteFilter {
+                                list: app.filter.clone(),
+                                all: true,
+                                ..Default::default()
+                            };
+                            let count = db::delete_candidates(conn, &filter)?.len();
+                            if count == 0 {
+                                app.status = "nothing matches current filter".into();
+                            } else {
+                                app.mode = Mode::ConfirmDeleteAll {
+                                    filter,
+                                    count,
+                                    typed: String::new(),
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 }
 
-/// Parse space-separated tokens: `app:X`, `cat:X`, `kind:X`, `pinned`.
+/// Parse space-separated tokens: `app:X`, `cat:X`, `kind:X`,
+/// `pin:none|session|until|forever`, `expiring:<duration>` (e.g. `expiring:24h`).
 fn apply_filter_tokens(filter: &mut ListFilter, buf: &str) {
     filter.app = None;
     filter.category = None;
     filter.kind = None;
-    filter.pinned_only = false;
+    filter.pin_mode = None;
+    filter.expiring_before = None;
     for tok in buf.split_whitespace() {
-        if tok == "pinned" {
-            filter.pinned_only = true;
-        } else if let Some(v) = tok.strip_prefix("app:") {
+        if let Some(v) = tok.strip_prefix("app:") {
             filter.app = Some(v.to_string());
         } else if let Some(v) = tok.strip_prefix("cat:") {
             filter.category = Some(v.to_string());
         } else if let Some(v) = tok.strip_prefix("kind:") {
             filter.kind = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("pin:") {
+            filter.pin_mode = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("expiring:") {
+            if let Ok(secs) = crate::cli::parse_duration(v) {
+                filter.expiring_before = Some(db::now() + secs);
+            }
         }
     }
 }
 
-fn draw(f: &mut ratatui::Frame, app: &App) {
+fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -362,14 +947,65 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     draw_list(f, body[0], app);
     draw_detail(f, body[1], app);
     draw_input_or_status(f, chunks[1], app);
-    draw_help(f, chunks[2]);
+    draw_help(f, chunks[2], &app.theme);
 
     if let Mode::ActionPicker { actions, selected } = &app.mode {
-        draw_action_picker(f, area, actions, *selected);
+        draw_action_picker(f, area, actions, *selected, &app.theme);
+    }
+    if let Mode::Registers { entries, selected } = &app.mode {
+        draw_registers(f, area, entries, *selected, &app.theme);
     }
 }
 
-fn draw_action_picker(f: &mut ratatui::Frame, area: Rect, actions: &[Action], selected: usize) {
+fn draw_registers(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    entries: &[(String, String)],
+    selected: usize,
+    theme: &Theme,
+) {
+    let width = 90.min(area.width.saturating_sub(4));
+    let height = (entries.len() as u16 + 2).min(area.height.saturating_sub(4));
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let items: Vec<ListItem> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (name, content))| {
+            let style = if i == selected {
+                Style::default().bg(theme.accent).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let display = name.replace('"', "\\\"");
+            let preview = truncate(content, width.saturating_sub(8) as usize);
+            ListItem::new(Line::from(Span::styled(
+                format!("\"{display}  {preview}"),
+                style,
+            )))
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
+            .title(" nvim registers (j/k, Enter copy, Esc) "),
+    );
+    f.render_widget(list, popup);
+}
+
+fn draw_action_picker(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    actions: &[Action],
+    selected: usize,
+    theme: &Theme,
+) {
     let width = 50.min(area.width.saturating_sub(4));
     let height = (actions.len() as u16 + 2).min(area.height.saturating_sub(4));
     let popup = Rect {
@@ -384,9 +1020,9 @@ fn draw_action_picker(f: &mut ratatui::Frame, area: Rect, actions: &[Action], se
         .enumerate()
         .map(|(i, a)| {
             let style = if i == selected {
-                Style::default().add_modifier(Modifier::REVERSED)
+                Style::default().bg(theme.accent).fg(theme.bg)
             } else {
-                Style::default()
+                Style::default().fg(theme.fg)
             };
             ListItem::new(Line::from(Span::styled(a.label.clone(), style)))
         })
@@ -394,126 +1030,260 @@ fn draw_action_picker(f: &mut ratatui::Frame, area: Rect, actions: &[Action], se
     let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
             .title(" actions (j/k, Enter, Esc) "),
     );
     f.render_widget(list, popup);
 }
 
+fn pin_glyph(pin_mode: &str) -> &'static str {
+    match pin_mode {
+        "forever" => "📌",
+        "until" => "⏳",
+        "session" => "🕐",
+        _ => "  ",
+    }
+}
+
 fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let mut items = Vec::with_capacity(app.entries.len());
-    let mut prev_app: Option<&str> = None;
-    for e in &app.entries {
-        if app.filter.group_by.is_some() && prev_app != Some(e.app_class.as_str()) {
-            let header = if e.app_class.is_empty() {
-                "(unknown app)".to_string()
-            } else {
-                e.app_class.clone()
-            };
-            items.push(ListItem::new(Line::from(Span::styled(
-                format!("── {header} ──"),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            ))));
-            prev_app = Some(e.app_class.as_str());
+    let theme = &app.theme;
+    let mut items = Vec::with_capacity(app.rows.len());
+    for row in &app.rows {
+        match row {
+            Row::AppHeader { label, collapsed, .. } => {
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                items.push(ListItem::new(Line::from(Span::styled(
+                    format!("{arrow} {label}"),
+                    Style::default()
+                        .fg(theme.subtext)
+                        .add_modifier(Modifier::BOLD),
+                ))));
+            }
+            Row::WindowHeader { label, collapsed, .. } => {
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                items.push(ListItem::new(Line::from(Span::styled(
+                    format!("  {arrow} {label}"),
+                    Style::default().fg(theme.subtext),
+                ))));
+            }
+            Row::Item(i) => {
+                let e = &app.entries[*i];
+                let glyph = category_glyph(&e.category);
+                let pin = pin_glyph(&e.pin_mode);
+                let indent = if app.view == View::Tree { "    " } else { "" };
+                let line = Line::from(vec![
+                    Span::styled(
+                        if app.bulk_active_for(*i) { "[x] " } else if matches!(app.mode, Mode::BulkDelete) { "[ ] " } else { "" },
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(format!("{indent}{pin}{glyph} "), Style::default().fg(theme.fg)),
+                    Span::styled(truncate(&e.preview, 60), Style::default().fg(theme.fg)),
+                    Span::styled(
+                        format!("  (x{})", e.use_count),
+                        Style::default().fg(theme.subtext),
+                    ),
+                ]);
+                items.push(ListItem::new(line));
+            }
         }
-        let glyph = category_glyph(&e.category);
-        let pin = if e.pinned { "📌" } else { "  " };
-        let line = Line::from(vec![
-            Span::raw(format!("{pin}{glyph} ")),
-            Span::raw(truncate(&e.preview, 60)),
-        ]);
-        items.push(ListItem::new(line));
     }
 
-    // map selection (data index) to rendered index, accounting for header rows
     let mut render_state = ListState::default();
-    if let Some(sel) = app.state.selected() {
-        let mut data_idx = 0usize;
-        let mut render_idx = 0usize;
-        let mut prev: Option<&str> = None;
-        for (i, e) in app.entries.iter().enumerate() {
-            if app.filter.group_by.is_some() && prev != Some(e.app_class.as_str()) {
-                render_idx += 1;
-                prev = Some(e.app_class.as_str());
-            }
-            if i == sel {
-                data_idx = render_idx;
-                break;
-            }
-            render_idx += 1;
-        }
-        render_state.select(Some(data_idx));
+    if !app.rows.is_empty() {
+        render_state.select(Some(app.cursor));
     }
 
-    let title = format!(" clipvault — {} entries ", app.entries.len());
+    let title = format!(
+        " clipvault — {} entries ({}) ",
+        app.entries.len(),
+        if app.view == View::Tree { "tree" } else { "all" }
+    );
+    let border_color = if app.focus == Pane::List { theme.accent } else { theme.border };
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color))
+                .title(title),
+        )
+        .highlight_style(Style::default().bg(theme.accent).fg(theme.bg));
     f.render_stateful_widget(list, area, &mut render_state);
 }
 
-fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let block = Block::default().borders(Borders::ALL).title(" detail ");
-    let text = if let Some(e) = app.selected_entry() {
-        let mut lines = vec![
-            Line::from(format!(
-                "id: {}  kind: {}  category: {}",
-                e.id, e.kind, e.category
-            )),
-            Line::from(format!("app: {}", e.app_class)),
-            Line::from(format!("title: {}", e.window_title)),
-            Line::from(format!("source: {}  pinned: {}", e.source, e.pinned)),
-            Line::from(format!(
-                "created: {}  modified: {}  used: {} (x{})",
-                fmt_ts(e.created_at),
-                fmt_ts(e.modified_at),
-                fmt_ts(e.last_used_at),
-                e.use_count
-            )),
-        ];
-        if let Some(ft) = &e.filetype {
-            lines.push(Line::from(format!("filetype: {ft}")));
-        }
-        if let Some(fp) = &e.file_path {
-            lines.push(Line::from(format!("file: {fp}")));
-        }
-        if let Some(lr) = &e.line_range {
-            lines.push(Line::from(format!("lines: {lr}")));
-        }
-        lines.push(Line::from(""));
-        match e.kind.as_str() {
-            "image" => lines.push(Line::from(format!(
-                "[{}]",
-                e.image_path.clone().unwrap_or_default()
-            ))),
-            _ => lines.push(Line::from(e.preview.clone())),
-        }
-        lines
+impl App {
+    fn bulk_active_for(&self, entry_idx: usize) -> bool {
+        matches!(self.mode, Mode::BulkDelete) && self.bulk.selected.contains(&self.entries[entry_idx].id)
+    }
+}
+
+fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let border_color = if app.focus == Pane::Detail {
+        app.theme.accent
     } else {
-        vec![Line::from("(no entry selected)")]
+        app.theme.border
     };
-    let p = Paragraph::new(text).block(block).wrap(Wrap { trim: false });
-    f.render_widget(p, area);
+    let title = if app.focus == Pane::Detail {
+        " detail (Tab to list, j/k scroll) "
+    } else {
+        " detail "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let fg = app.theme.fg;
+    let scroll = app.detail_scroll;
+
+    let Some(e) = app.selected_entry() else {
+        f.render_widget(
+            Paragraph::new("(no entry selected)").style(Style::default().fg(fg)),
+            inner,
+        );
+        return;
+    };
+
+    // Clone everything needed out of `e` before touching `app.preview` mutably below —
+    // `e` borrows `app` immutably via `selected_entry()`.
+    let id = e.id;
+    let kind = e.kind.clone();
+    let category = e.category.clone();
+    let image_path = e.image_path.clone();
+    let preview_text = e.preview.clone();
+    let pin_desc = match e.pin_mode.as_str() {
+        "until" => format!(
+            "until ({})",
+            e.expires_at
+                .map(|t| fmt_ts(t))
+                .unwrap_or_else(|| "?".into())
+        ),
+        other => other.to_string(),
+    };
+    let mut lines = vec![
+        Line::from(format!("id: {}  kind: {}  category: {}", e.id, kind, category)),
+        Line::from(format!("app: {}", display_app_class(e))),
+        Line::from(format!("title: {}", display_window_title(e))),
+        Line::from(format!("source: {}  pin: {}", e.source, pin_desc)),
+        Line::from(format!(
+            "created: {}  modified: {}  used: {} (x{})",
+            fmt_ts(e.created_at),
+            fmt_ts(e.modified_at),
+            fmt_ts(e.last_used_at),
+            e.use_count
+        )),
+    ];
+    if let Some(ft) = &e.filetype {
+        lines.push(Line::from(format!("filetype: {ft}")));
+    }
+    if let Some(fp) = &e.file_path {
+        lines.push(Line::from(format!("file: {fp}")));
+    }
+    if let Some(lr) = &e.line_range {
+        lines.push(Line::from(format!("lines: {lr}")));
+    }
+    if let Some(reg) = &e.register {
+        lines.push(Line::from(format!("register: {reg}")));
+    }
+    lines.push(Line::from(""));
+
+    let is_image_preview = matches!(&app.preview, Some((pid, PreviewCache::Image(_))) if *pid == id);
+    let image_failed = matches!(
+        &app.preview,
+        Some((pid, PreviewCache::ImageFailed)) if *pid == id
+    );
+
+    if is_image_preview || image_failed {
+        let header_height = lines.len() as u16;
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(header_height), Constraint::Min(0)])
+            .split(inner);
+        f.render_widget(Paragraph::new(lines).style(Style::default().fg(fg)), chunks[0]);
+
+        match &mut app.preview {
+            Some((pid, PreviewCache::Image(proto))) if *pid == id => {
+                let widget = StatefulImage::default().resize(imagepreview::RESIZE);
+                f.render_stateful_widget(widget, chunks[1], proto);
+            }
+            _ => {
+                let path = image_path.unwrap_or(preview_text);
+                f.render_widget(
+                    Paragraph::new(format!("[{path}]")).style(Style::default().fg(fg)),
+                    chunks[1],
+                );
+            }
+        }
+        return;
+    }
+
+    match &app.preview {
+        Some((pid, PreviewCache::Markdown(text))) if *pid == id => {
+            lines.extend(text.lines.iter().cloned());
+        }
+        Some((pid, PreviewCache::Highlighted(highlighted))) if *pid == id => {
+            lines.extend(highlighted.iter().cloned());
+        }
+        Some((pid, PreviewCache::FileUnreadable(err))) if *pid == id => {
+            lines.push(Line::styled(
+                format!("(cannot preview: {err})"),
+                Style::default().add_modifier(Modifier::ITALIC),
+            ));
+            lines.push(Line::from(preview_text));
+        }
+        _ => lines.push(Line::from(preview_text)),
+    }
+
+    let p = Paragraph::new(lines)
+        .style(Style::default().fg(fg))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    f.render_widget(p, inner);
 }
 
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
+    let urgent = matches!(
+        app.mode,
+        Mode::ConfirmDelete { .. } | Mode::ConfirmDeleteAll { .. }
+    );
     let line = match &app.mode {
+        Mode::PendingZ => "z…  a=toggle fold  R=open all  M=close all".into(),
         Mode::Search(buf) => format!("search: {buf}"),
-        Mode::Filter(buf) => format!("filter (app:X cat:X kind:X pinned): {buf}"),
+        Mode::Filter(buf) => {
+            format!("filter (app:X cat:X kind:X pin:X expiring:24h): {buf}")
+        }
+        Mode::PinDuration { buf, .. } => format!("pin until (e.g. 24h, 30m): {buf}"),
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
+        Mode::ConfirmDeleteAll { count, typed, .. } => {
+            format!("type {count} or \"yes\" to delete {count} entries: {typed}")
+        }
         Mode::ActionPicker { .. } => "select an action".into(),
+        Mode::Registers { .. } => "select a register".into(),
+        Mode::BulkDelete if app.bulk.editing_filter => {
+            format!(
+                "filter (app:X cat:X kind:X pin:X expiring:24h): {}",
+                app.bulk.filter_buf
+            )
+        }
+        Mode::BulkDelete => format!(
+            "bulk delete: {} selected  Space toggle  a all  A none  f filter  d delete  D delete-all  Esc exit",
+            app.bulk.selected.len()
+        ),
         Mode::Normal => app.status.clone(),
     };
-    f.render_widget(Paragraph::new(line), area);
+    let fg = if urgent { app.theme.urgent } else { app.theme.fg };
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().fg(fg)),
+        area,
+    );
 }
 
-fn draw_help(f: &mut ratatui::Frame, area: Rect) {
+fn draw_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     f.render_widget(
         Paragraph::new(
-            "j/k move  /search  f filter  Esc clear  Enter copy  p pin  e edit  d/D delete  q quit",
+            "hjkl/za/zR/zM tree  t view  Tab focus detail  R registers  /search  f filter  Enter copy  p/s/u pin  e edit  d/D delete  q quit",
         )
-        .style(Style::default().fg(Color::DarkGray)),
+        .style(Style::default().fg(theme.subtext)),
         area,
     );
 }
@@ -528,6 +1298,121 @@ fn category_glyph(cat: &str) -> &'static str {
         "files" => "🗂 ",
         "image" => "🖼 ",
         _ => "📝",
+    }
+}
+
+/// If `e` is a `files` entry referencing exactly one item, or a `text`/`file-path` entry
+/// that is itself a path, resolves it to an existing file on disk. Multi-file selections
+/// (Dolphin/Nautilus cut of several files) are left unpreviewed — there's no single file to
+/// show.
+fn resolve_single_file_path(e: &Entry) -> Option<PathBuf> {
+    let raw = match e.kind.as_str() {
+        "files" => {
+            let content = e.content.as_deref().unwrap_or(&e.preview);
+            let mut lines = content.lines().filter(|l| !l.trim().is_empty());
+            let first = lines.next()?;
+            if lines.next().is_some() {
+                return None;
+            }
+            first
+        }
+        "text" if e.category == "file-path" => {
+            e.content.as_deref().unwrap_or(&e.preview)
+        }
+        _ => return None,
+    };
+    file_uri_to_path(raw.trim())
+}
+
+fn file_uri_to_path(s: &str) -> Option<PathBuf> {
+    let s = s.strip_prefix("file://").unwrap_or(s);
+    let decoded = percent_decode(s);
+    let path = if let Some(rest) = decoded.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else {
+        PathBuf::from(decoded)
+    };
+    path.is_file().then_some(path)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_markdown(e: &Entry) -> bool {
+    matches!(e.filetype.as_deref(), Some("markdown") | Some("md"))
+}
+
+/// Cap on how much content gets markdown-parsed / syntax-highlighted for the detail-pane
+/// preview. Generous (most entries are far smaller), but large pastes/files would otherwise
+/// mean re-parsing hundreds of KB of text on every selection change.
+const PREVIEW_MAX_BYTES: usize = 200_000;
+
+/// Truncates `s` to at most `max_bytes` (at a char boundary). Returns the possibly-truncated
+/// slice and whether truncation happened.
+fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+fn truncated_notice(total_bytes: usize) -> Line<'static> {
+    Line::styled(
+        format!("… preview truncated ({} total)", humanize_bytes(total_bytes)),
+        Style::default().add_modifier(Modifier::ITALIC),
+    )
+}
+
+fn humanize_bytes(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes}B")
+    } else if b < KB * KB {
+        format!("{:.1}KB", b / KB)
+    } else {
+        format!("{:.1}MB", b / (KB * KB))
+    }
+}
+
+/// Clones every span's borrowed content into an owned `String` so the resulting `Text`
+/// outlives the source string it was parsed from — needed to stash it in `App.preview`.
+fn owned_text(text: ratatui::text::Text<'_>) -> ratatui::text::Text<'static> {
+    ratatui::text::Text {
+        lines: text
+            .lines
+            .into_iter()
+            .map(|line| ratatui::text::Line {
+                style: line.style,
+                alignment: line.alignment,
+                spans: line
+                    .spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content.into_owned(), span.style))
+                    .collect(),
+            })
+            .collect(),
+        style: text.style,
+        alignment: text.alignment,
     }
 }
 
