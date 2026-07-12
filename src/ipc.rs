@@ -156,6 +156,7 @@ struct LlmReq {
     prompt: Option<String>,
     harness: Option<String>,
     /// "capture" | "tmux"; unset = config default. A prompt's pinned mode wins.
+    /// "foreground" is rejected here — exec-replace needs a real terminal.
     mode: Option<String>,
 }
 
@@ -370,9 +371,15 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 None => None,
                 Some("capture") => Some(crate::llm::LlmMode::Capture),
                 Some("tmux") => Some(crate::llm::LlmMode::Tmux),
+                Some("foreground") => {
+                    return (
+                        json!({"error": "foreground mode requires a terminal (use the CLI or TUI)"}),
+                        false,
+                    );
+                }
                 Some(other) => {
                     return (
-                        json!({"error": format!("invalid mode: {other} (capture|tmux)")}),
+                        json!({"error": format!("invalid mode: {other} (capture|tmux|foreground)")}),
                         false,
                     );
                 }
@@ -391,7 +398,45 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                         "entry_id": outcome.entry_id,
                         "copied": outcome.copied,
                         "tmux_session": outcome.tmux_session,
+                        "output": outcome.output,
                     }),
+                    outcome.entry_id.is_some(),
+                ),
+                Err(e) => (json!({"error": format!("{e:#}")}), false),
+            }
+        }
+        // Harnesses a run could use, with the one this prompt would resolve to
+        // marked — lets a GUI offer the same per-run override as the TUI's `h`
+        // key. `prompt` is optional; without it `default_id` is the `[llm]`
+        // default_harness.
+        "llm_harnesses" => {
+            let r: LlmReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let default_id = match r.prompt.as_deref() {
+                Some(id) => match config.llm.prompt(id) {
+                    Ok(p) => p.harness.clone().unwrap_or_else(|| config.llm.default_harness.clone()),
+                    Err(e) => return (json!({"error": e.to_string()}), false),
+                },
+                None => config.llm.default_harness.clone(),
+            };
+            let out: Vec<Value> = config
+                .llm
+                .all_harnesses()
+                .iter()
+                .map(|h| json!({"id": h.id, "label": h.label.clone().unwrap_or_else(|| h.id.clone())}))
+                .collect();
+            (json!({"harnesses": out, "default_id": default_id}), false)
+        }
+        // Store an already-displayed llm result. The TUI's result dialog does this
+        // with its `i` key; over IPC a GUI needs the same after-the-fact insert,
+        // since `insert_result` defaults to false and the output only ever lived
+        // in the `llm` response.
+        "llm_insert" => {
+            let Some(text) = req.get("text").and_then(Value::as_str) else {
+                return (json!({"error": "missing text"}), false);
+            };
+            match crate::llm::route_result(&conn, config, text, true, false) {
+                Ok(outcome) => (
+                    json!({"ok": true, "entry_id": outcome.entry_id}),
                     outcome.entry_id.is_some(),
                 ),
                 Err(e) => (json!({"error": format!("{e:#}")}), false),

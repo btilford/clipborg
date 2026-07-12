@@ -31,6 +31,10 @@ pub enum LlmMode {
     Capture,
     /// Interactive detached tmux session; no capture, routing flags ignored.
     Tmux,
+    /// Exec-replace: the current process becomes the harness (no capture, no
+    /// routing). Requires an actual terminal — CLI execs directly; TUI hands
+    /// the terminal over after teardown; IPC/`run_prompt_blocking` refuse it.
+    Foreground,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,7 +59,10 @@ impl Default for LlmConfig {
         Self {
             default_harness: "claude".into(),
             copy_result: true,
-            insert_result: true,
+            // Auto-insert defaults to off: capture-mode output is shown in the
+            // TUI result dialog for the user to review before it lands in the
+            // db. `insert_result = true` in config remains the opt-in.
+            insert_result: false,
             mode: LlmMode::Capture,
             timeout_secs: 120,
             harnesses: Vec::new(),
@@ -68,11 +75,8 @@ impl Default for LlmConfig {
 #[serde(deny_unknown_fields)]
 pub struct Harness {
     pub id: String,
-    /// Display name; accepted in config for future harness pickers even though
-    /// nothing renders it yet (removing it would break configs that set it,
-    /// via deny_unknown_fields).
+    /// Display name shown in the harness picker; falls back to `id` when unset.
     #[serde(default)]
-    #[allow(dead_code)]
     pub label: Option<String>,
     /// argv template. An element containing `{prompt}` switches delivery from
     /// stdin to argv substitution.
@@ -174,6 +178,15 @@ impl LlmConfig {
     /// (used by UIs to explain why a toggle was ignored).
     pub fn mode_pinned_against(&self, prompt: &Prompt, requested: LlmMode) -> bool {
         prompt.mode.is_some_and(|m| m != requested)
+    }
+
+    /// Resolve the harness a run should use: explicit override > prompt's
+    /// configured harness > `default_harness`.
+    pub fn effective_harness(&self, prompt: &Prompt, override_id: Option<&str>) -> Result<Harness> {
+        let id = override_id
+            .or(prompt.harness.as_deref())
+            .unwrap_or(&self.default_harness);
+        self.harness(id)
     }
 
     pub fn effective_copy(&self, prompt: &Prompt) -> bool {
@@ -322,39 +335,106 @@ fn interactive_argv(argv: &[String], prompt: &str) -> Vec<String> {
     }
 }
 
+/// Render the argv for a foreground (exec-replace) run: same interactive
+/// rendering as tmux mode, since both hand a live terminal to the harness.
+pub fn foreground_argv(harness: &Harness, prompt: &str) -> Vec<String> {
+    let argv = harness.argv_tmux.as_deref().unwrap_or(&harness.argv);
+    interactive_argv(argv, prompt)
+}
+
+/// Sanitize a string for use in a tmux session name: tmux forbids `.` and
+/// `:`, and a user-supplied harness id shouldn't be trusted to avoid them.
+fn sanitize_session_part(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
+        .collect()
+}
+
 /// Start the harness interactively in a new detached tmux session and return
 /// the session name. No output capture / routing — the conversation lives in
 /// the session. Each argv element is single-quoted before tmux joins them
 /// into a shell command, so clipboard content can't break out of the argv.
 /// (The prompt does appear in the session's command line, unlike the
 /// stdin-delivery capture path.)
+///
+/// Launch is two-step: `new-session` with the default shell (survives the
+/// harness failing to start), then `send-keys` to actually run the harness.
+/// A one-shot `new-session -d -s name <cmd>` returns 0 and destroys the
+/// session immediately if `<cmd>` fails to spawn (e.g. not on PATH) or exits
+/// fast — `tmux ls` then shows nothing and the failure is invisible.
 pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<String> {
     let argv = harness.argv_tmux.as_deref().unwrap_or(&harness.argv);
     let rendered = interactive_argv(argv, prompt);
     if rendered.is_empty() {
         bail!("llm harness has an empty argv");
     }
-    let name = format!(
-        "llm-{}-{}-{}",
-        harness.id,
-        entry_id,
-        crate::db::now() % 86400 // disambiguate re-runs within the day
-    );
     let cmdline = rendered
         .iter()
         .map(|a| crate::editing::shell_quote(a))
         .collect::<Vec<_>>()
         .join(" ");
-    let status = Command::new("tmux")
-        .args(["new-session", "-d", "-s", &name, &cmdline])
+
+    let base_name = format!(
+        "llm-{}-{}-{}",
+        sanitize_session_part(&harness.id),
+        entry_id,
+        crate::db::now()
+    );
+    let mut name = base_name.clone();
+    let mut attempt = 1;
+    loop {
+        let new_session = Command::new("tmux")
+            .args(["new-session", "-d", "-s", &name])
+            .env_remove("TMUX")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("spawning tmux (is it installed?)")?;
+        if new_session.status.success() {
+            break;
+        }
+        let stderr = String::from_utf8_lossy(&new_session.stderr);
+        if stderr.contains("duplicate session") && attempt < 5 {
+            attempt += 1;
+            name = format!("{base_name}-{attempt}");
+            continue;
+        }
+        bail!(
+            "tmux new-session exited with {}: {}",
+            new_session.status,
+            excerpt(&stderr)
+        );
+    }
+
+    let send_keys = Command::new("tmux")
+        .args(["send-keys", "-t", &name, &cmdline, "Enter"])
+        .env_remove("TMUX")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("spawning tmux send-keys")?;
+    if !send_keys.status.success() {
+        bail!(
+            "tmux send-keys exited with {}: {}",
+            send_keys.status,
+            excerpt(&String::from_utf8_lossy(&send_keys.stderr))
+        );
+    }
+
+    let has_session = Command::new("tmux")
+        .args(["has-session", "-t", &name])
+        .env_remove("TMUX")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .context("spawning tmux (is it installed?)")?;
-    if !status.success() {
-        bail!("tmux new-session exited with {status}");
+        .context("checking tmux session")?;
+    if !has_session.success() {
+        bail!("tmux session {name} disappeared right after creation");
     }
+
     Ok(name)
 }
 
@@ -376,6 +456,10 @@ pub struct LlmOutcome {
     /// Set when the run was handed to a detached tmux session instead of
     /// captured (entry_id/copied are then always None/false).
     pub tmux_session: Option<String>,
+    /// The trimmed harness output for capture runs. Carried on the outcome so a
+    /// client can display it without a db round-trip — `insert_result` defaults
+    /// to false, so there is usually no entry to fetch.
+    pub output: Option<String>,
 }
 
 /// Route harness output on the caller's thread (DB writes stay off worker
@@ -395,6 +479,7 @@ pub fn route_result(
             entry_id: None,
             copied: false,
             tmux_session: None,
+            output: None,
         });
     }
     if text.len() > config.storage.max_text_bytes {
@@ -429,6 +514,7 @@ pub fn route_result(
         entry_id,
         copied,
         tmux_session: None,
+        output: Some(text.to_string()),
     })
 }
 
@@ -445,18 +531,20 @@ pub fn run_prompt_blocking(
 ) -> Result<LlmOutcome> {
     let llm = &config.llm;
     let prompt = llm.prompt(prompt_id)?;
-    let harness_id = harness_id
-        .or(prompt.harness.as_deref())
-        .unwrap_or(&llm.default_harness);
-    let harness = llm.harness(harness_id)?;
+    let harness = llm.effective_harness(prompt, harness_id)?;
     let composed = compose_for(prompt, entry)?;
-    if llm.effective_mode(prompt, mode) == LlmMode::Tmux {
-        let session = run_in_tmux(&harness, &composed, entry.id)?;
-        return Ok(LlmOutcome {
-            entry_id: None,
-            copied: false,
-            tmux_session: Some(session),
-        });
+    match llm.effective_mode(prompt, mode) {
+        LlmMode::Tmux => {
+            let session = run_in_tmux(&harness, &composed, entry.id)?;
+            return Ok(LlmOutcome {
+                entry_id: None,
+                copied: false,
+                tmux_session: Some(session),
+                output: None,
+            });
+        }
+        LlmMode::Foreground => bail!("foreground mode requires a terminal"),
+        LlmMode::Capture => {}
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let output = run_harness(
@@ -649,6 +737,81 @@ mod tests {
         );
         assert!(cfg.mode_pinned_against(&p, LlmMode::Tmux));
         assert!(!cfg.mode_pinned_against(&p, LlmMode::Capture));
+    }
+
+    #[test]
+    fn sanitize_session_part_strips_forbidden_chars() {
+        assert_eq!(sanitize_session_part("my.harness:id"), "my-harness-id");
+        assert_eq!(sanitize_session_part("claude"), "claude");
+    }
+
+    #[test]
+    fn tmux_session_survives_failing_harness() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return; // tmux not installed; skip like the other process tests
+        }
+        let harness = Harness {
+            id: "test-fail".into(),
+            label: None,
+            argv: vec!["definitely-missing-cmd-xyz".into()],
+            argv_tmux: None,
+        };
+        let name = run_in_tmux(&harness, "prompt", 999999).unwrap();
+        let has = Command::new("tmux")
+            .args(["has-session", "-t", &name])
+            .status()
+            .unwrap();
+        assert!(has.success(), "session should survive a failing harness");
+        let _ = Command::new("tmux").args(["kill-session", "-t", &name]).status();
+    }
+
+    fn prompt_with(harness: Option<&str>) -> Prompt {
+        Prompt {
+            id: "x".into(),
+            label: "X".into(),
+            file: "p.md".into(),
+            categories: vec![],
+            harness: harness.map(String::from),
+            edit_before_send: false,
+            mode: None,
+            copy_result: None,
+            insert_result: None,
+        }
+    }
+
+    #[test]
+    fn effective_harness_precedence() {
+        let cfg = LlmConfig::default();
+        // no override, no prompt harness -> default_harness
+        let p = prompt_with(None);
+        assert_eq!(cfg.effective_harness(&p, None).unwrap().id, "claude");
+        // prompt harness beats default
+        let p = prompt_with(Some("opencode"));
+        assert_eq!(cfg.effective_harness(&p, None).unwrap().id, "opencode");
+        // explicit override beats prompt harness
+        assert_eq!(
+            cfg.effective_harness(&p, Some("claude")).unwrap().id,
+            "claude"
+        );
+        // unknown id errors
+        assert!(cfg.effective_harness(&p, Some("nope")).is_err());
+    }
+
+    #[test]
+    fn effective_copy_insert_prompt_override_beats_default() {
+        let cfg = LlmConfig::default(); // copy_result: true, insert_result: false
+        let mut p = prompt_with(None);
+        assert!(cfg.effective_copy(&p));
+        assert!(!cfg.effective_insert(&p));
+        p.copy_result = Some(false);
+        p.insert_result = Some(true);
+        assert!(!cfg.effective_copy(&p));
+        assert!(cfg.effective_insert(&p));
+    }
+
+    #[test]
+    fn insert_result_defaults_to_false() {
+        assert!(!LlmConfig::default().insert_result);
     }
 
     #[test]

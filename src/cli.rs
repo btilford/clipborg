@@ -134,7 +134,45 @@ enum Command {
         #[arg(long)]
         register: Option<String>,
     },
-    /// Run an LLM prompt against an entry, capturing the output
+    /// Run an LLM prompt against an entry
+    #[command(long_about = "\
+Run one of the `[[llm.prompts]]` from config.toml against entry <ID>, with the
+entry's content substituted into the prompt file ({content}, or appended after
+a `---` separator).
+
+MODES (--mode, or `mode` pinned on the prompt, else `[llm] mode`)
+
+  capture     Run the harness, capture stdout, then route it per the flags:
+              copy_result (default true) copies it to the clipboard;
+              insert_result (default FALSE) stores it as a new entry with
+              source = \"llm\". With --stdout the output is printed instead and
+              neither flag applies. The TUI shows captured output in a result
+              dialog where you decide whether to keep it.
+
+  tmux        Start a detached tmux session (`tmux new-session -d`), send the
+              harness command to it, and print the session name. Interactive
+              and outlives clipvault: `tmux attach -t <session>`. No capture,
+              so copy_result/insert_result are ignored.
+
+  foreground  Exec-replace this process with the harness: it takes over the
+              terminal. No capture. Requires a terminal, so it is rejected over
+              the IPC socket (`{\"op\":\"llm\",\"mode\":\"foreground\"}` errors).
+
+A prompt that pins a `mode` in config refuses the other modes rather than
+silently downgrading.
+
+HARNESS  precedence: --harness > the prompt's `harness` > `[llm] default_harness`.
+A harness is an argv template. Without a {prompt} placeholder the composed
+prompt is piped to the harness's stdin (keeping clipboard content out of `ps`);
+with one it is substituted per-element. `argv_tmux` gives interactive modes
+(tmux/foreground) a different argv — the builtin `claude` uses `claude -p` for
+capture and bare `claude` interactively.
+
+EXAMPLES
+  clipvault llm 42 --list                  # prompts that match entry 42
+  clipvault llm 42 -p summarize --stdout   # print the answer, touch nothing
+  clipvault llm 42 -p explain --mode tmux  # background session to attach to
+  clipvault llm 42 -p refactor --edit --harness opencode --mode foreground")]
     Llm {
         id: i64,
         /// Prompt id from `[[llm.prompts]]` in config.toml
@@ -146,8 +184,9 @@ enum Command {
         /// Open the composed prompt in $EDITOR before sending
         #[arg(long)]
         edit: bool,
-        /// Execution mode: capture (grab output) or tmux (interactive
-        /// detached session). A prompt with a pinned `mode` in config wins.
+        /// Execution mode: capture (grab output), tmux (interactive detached
+        /// session), or foreground (exec-replace, takes over this terminal).
+        /// A prompt with a pinned `mode` in config wins.
         #[arg(long, value_enum)]
         mode: Option<crate::llm::LlmMode>,
         /// Print the output instead of inserting/copying it
@@ -424,11 +463,7 @@ pub fn run() -> Result<()> {
             }
             let prompt_id = prompt.context("--prompt is required (or use --list)")?;
             let p = config.llm.prompt(&prompt_id)?;
-            let harness_id = harness
-                .as_deref()
-                .or(p.harness.as_deref())
-                .unwrap_or(&config.llm.default_harness);
-            let h = config.llm.harness(harness_id)?;
+            let h = config.llm.effective_harness(p, harness.as_deref())?;
             let mut composed = crate::llm::compose_for(p, &e)?;
             if edit || p.edit_before_send {
                 composed = crate::editing::edit_in_editor(&composed)?;
@@ -444,6 +479,15 @@ pub fn run() -> Result<()> {
                 let session = crate::llm::run_in_tmux(&h, &composed, e.id)?;
                 eprintln!("llm: started tmux session {session} (tmux attach -t {session})");
                 return Ok(());
+            }
+            if effective == crate::llm::LlmMode::Foreground {
+                use std::os::unix::process::CommandExt;
+                let argv = crate::llm::foreground_argv(&h, &composed);
+                let Some((program, rest)) = argv.split_first() else {
+                    bail!("llm harness has an empty argv");
+                };
+                let err = std::process::Command::new(program).args(rest).exec();
+                bail!("exec failed for foreground harness {program}: {err}");
             }
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let output = crate::llm::run_harness(
@@ -467,7 +511,9 @@ pub fn run() -> Result<()> {
                         "llm: inserted #{id}{}",
                         if outcome.copied { " (copied)" } else { "" }
                     ),
-                    None if outcome.copied => eprintln!("llm: copied"),
+                    None if outcome.copied => eprintln!(
+                        "llm: copied to the clipboard (not stored — insert_result = true stores it, --stdout prints it)"
+                    ),
                     None if !config.llm.effective_insert(p) && !config.llm.effective_copy(p) => {
                         eprintln!("llm: done (insert/copy disabled — use --stdout to see output)")
                     }

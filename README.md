@@ -28,9 +28,12 @@ replacement with richer metadata and management tooling.
 - `clipvault insert` for external sources (nvim `TextYankPost` hook) with
   filetype/register/line-range metadata.
 - LLM prompt actions: pipe an entry through a configurable harness (claude
-  CLI, opencode, any argv template) with per-category prompt files; the
-  output becomes a new entry and/or clipboard content. CLI (`clipvault llm`),
-  TUI (`i`), and IPC (`llm`/`llm_prompts` ops).
+  CLI, opencode, any argv template) with per-category prompt files. Run it
+  captured (the answer comes back for you to copy/store), in a background tmux
+  session, or in the foreground with the harness taking over the terminal.
+  CLI (`clipvault llm`), TUI (`i`), and IPC (`llm`, `llm_prompts`,
+  `llm_harnesses`, `llm_insert` ops — the `llm` reply carries the harness
+  `output`, so a GUI can show the answer without it being stored).
 
 ## Install
 
@@ -161,10 +164,14 @@ title_regex   = []   # e.g. ["(?i)incognito"]
 
 [llm]
 default_harness = "claude"
-mode            = "capture" # capture: grab stdout, route per the flags below
-                            # tmux: interactive detached session, no capture
+mode            = "capture" # capture:    grab stdout, route per the flags below
+                            # tmux:       interactive detached session, no capture
+                            # foreground: the harness takes over the terminal, no capture
 copy_result     = true    # capture mode: copy the output to the clipboard
-insert_result   = true    # capture mode: insert output as a new entry (source = "llm")
+insert_result   = false   # capture mode: also store the output as a new entry
+                          # (source = "llm"). Off by default — the TUI shows
+                          # captured output in a result dialog where `i` stores it
+                          # on demand, so nothing lands in the db unless you say so.
 timeout_secs    = 120
 
 # Harnesses are argv templates — adding one is config-only. Without a
@@ -187,7 +194,8 @@ timeout_secs    = 120
 #label = "Summarize"
 #file = "prompts/summarize.md"
 #categories = ["text", "code"]   # empty/omitted = all categories
-#harness = "claude"              # optional override
+#harness = "claude"              # default harness for this prompt; the TUI's `h`
+                                 # key (and --harness) still override it per run
 #edit_before_send = false        # open composed prompt in $EDITOR first
 #mode = "capture"                # pin this prompt's mode — a capture-pinned
                                  # prompt never runs in a background tmux
@@ -197,10 +205,30 @@ timeout_secs    = 120
 #insert_result = true            # per-prompt override of the [llm] default
 ```
 
-In tmux mode the composed prompt is substituted into the argv (`{prompt}`) or
-appended as the final argument — an interactive session has no stdin pipe.
-Elements are shell-quoted so clipboard content can't inject commands, but the
-prompt is visible in the session's command line.
+### Modes
+
+| Mode | What happens | Output |
+|------|--------------|--------|
+| `capture` | clipvault runs the harness and captures stdout | Result dialog in the TUI (`c` copy, `i` store, Esc discard); `copy_result`/`insert_result` route it for CLI/IPC callers |
+| `tmux` | `tmux new-session -d`, then the harness command is sent to it | Lives in the session — `tmux attach -t <session>`. Interactive, survives clipvault exiting |
+| `foreground` | clipvault exec-replaces itself with the harness | The harness owns the terminal. Inside a `tmux display-popup` the popup *becomes* the harness. Rejected over IPC (needs a terminal) |
+
+A prompt that pins `mode` in config refuses the other modes rather than silently
+downgrading. Harness precedence: `--harness` / the TUI's `h` key > the prompt's
+`harness` > `[llm] default_harness`.
+
+In tmux and foreground modes the composed prompt is substituted into the argv
+(`{prompt}`) or appended as the final argument — an interactive session has no
+stdin pipe. Elements are shell-quoted so clipboard content can't inject commands,
+but the prompt is visible in the session's command line.
+
+### TUI keys
+
+`i` opens the prompts matching the selected entry. In that picker: `Enter` runs it
+in its configured mode, `e` edits the composed prompt in `$EDITOR` first (then asks
+how to run it), `t` forces a background tmux session, `T` a foreground run, and `h`
+picks a different harness for this run only. `?` anywhere in the TUI opens the help
+screen, which documents all of this.
 
 Database: `~/.local/share/clipvault/db.sqlite3`. Images:
 `~/.local/share/clipvault/images/`.

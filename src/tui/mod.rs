@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -67,6 +67,29 @@ enum Mode {
         prompts: Vec<crate::llm::Prompt>,
         selected: usize,
     },
+    /// Per-invocation harness override (`h` from `LlmPicker`) — nested menu
+    /// listing all configured harnesses with the prompt's resolved default
+    /// marked, so a one-off run can use a different harness without editing
+    /// config.
+    LlmHarnessPicker {
+        prompt: crate::llm::Prompt,
+        harnesses: Vec<crate::llm::Harness>,
+        selected: usize,
+        force_edit: bool,
+        requested: Option<crate::llm::LlmMode>,
+        default_id: String,
+    },
+    /// Shown after an edit-before-send hop (explicit `e` or a pinned
+    /// `edit_before_send` prompt) instead of dispatching immediately — the
+    /// point of editing is often to change what you're about to run.
+    /// `options` is pre-filtered to the prompt's pinned mode when it has one.
+    LlmDispatch {
+        prompt: crate::llm::Prompt,
+        harness: crate::llm::Harness,
+        composed: String,
+        options: Vec<crate::llm::LlmMode>,
+        selected: usize,
+    },
     /// A harness run in flight on a worker thread. The worker only runs the
     /// process (DB writes stay on this thread — `rusqlite::Connection` isn't
     /// `Sync`); the 250ms event-loop tick polls `rx` and routes the result.
@@ -80,6 +103,22 @@ enum Mode {
         /// resolved at launch — the prompt itself isn't kept around.
         insert_result: bool,
         copy_result: bool,
+    },
+    /// A finished capture-mode run's output, shown for the user to
+    /// dismiss/copy/insert instead of silently landing in the db. `inserted`
+    /// is set once (either by an `insert_result = true` auto-insert or by the
+    /// `i` key) and then guards against a duplicate insert.
+    LlmResult {
+        title: String,
+        text: String,
+        scroll: u16,
+        inserted: Option<i64>,
+        copied: bool,
+    },
+    /// `?` — the keymap plus the parts that aren't guessable from it (llm modes,
+    /// content types, where the db lives).
+    Help {
+        scroll: u16,
     },
 }
 
@@ -488,14 +527,30 @@ pub fn run(conn: &Connection, config: &Config) -> Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-    result
+
+    // Foreground llm mode: hand the (already-restored) terminal over to the
+    // harness via exec-replace instead of spawning a child — inside a
+    // `display-popup` this makes the popup pty *become* the harness, closing
+    // when it exits; in a plain terminal the harness simply takes over.
+    match result {
+        Ok(Some(argv)) => {
+            use std::os::unix::process::CommandExt;
+            let Some((program, rest)) = argv.split_first() else {
+                anyhow::bail!("foreground llm harness has an empty argv");
+            };
+            let err = std::process::Command::new(program).args(rest).exec();
+            Err(err).with_context(|| format!("exec failed for foreground harness {program}"))
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     conn: &Connection,
     config: &Config,
-) -> Result<()> {
+) -> Result<Option<Vec<String>>> {
     let mut app = App {
         entries: Vec::new(),
         rows: Vec::new(),
@@ -532,10 +587,11 @@ fn run_app(
             rx,
             insert_result,
             copy_result,
+            label,
             ..
         } = &app.mode
         {
-            let flags = (*insert_result, *copy_result);
+            let flags = (*insert_result, *copy_result, label.clone());
             match rx.try_recv() {
                 Ok(r) => Some((Some(r), flags)),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((None, flags)),
@@ -544,22 +600,29 @@ fn run_app(
         } else {
             None
         };
-        if let Some((result, (insert, copy))) = llm_result {
+        if let Some((result, (insert, copy, label))) = llm_result {
             app.mode = Mode::Normal;
             match result {
-                Some(Ok(output)) => match crate::llm::route_result(conn, config, &output, insert, copy) {
-                    Ok(outcome) => {
-                        app.status = match outcome.entry_id {
-                            Some(id) if outcome.copied => format!("llm: #{id} inserted (copied)"),
-                            Some(id) => format!("llm: #{id} inserted"),
-                            None if outcome.copied => "llm: copied".into(),
-                            None if !insert && !copy => "llm: done (insert/copy disabled)".into(),
-                            None => "llm: empty output".into(),
-                        };
-                        app.reload(conn)?;
+                Some(Ok(output)) => {
+                    let text = output.trim().to_string();
+                    if text.is_empty() {
+                        app.status = "llm: empty output".into();
+                    } else {
+                        match crate::llm::route_result(conn, config, &output, insert, copy) {
+                            Ok(outcome) => {
+                                app.reload(conn)?;
+                                app.mode = Mode::LlmResult {
+                                    title: label,
+                                    text,
+                                    scroll: 0,
+                                    inserted: outcome.entry_id,
+                                    copied: outcome.copied,
+                                };
+                            }
+                            Err(e) => app.status = format!("llm result failed: {e:#}"),
+                        }
                     }
-                    Err(e) => app.status = format!("llm result failed: {e:#}"),
-                },
+                }
                 Some(Err(e)) => app.status = format!("llm failed: {e:#}"),
                 None => app.status = "llm worker disconnected".into(),
             }
@@ -580,7 +643,7 @@ fn run_app(
 
         match &mut app.mode {
             Mode::Normal => match key.code {
-                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Char('q') => return Ok(None),
                 KeyCode::Esc => {
                     app.filter = ListFilter {
                         group_by: app.filter.group_by.clone(),
@@ -654,7 +717,7 @@ fn run_app(
                         let id = e.id;
                         copyback::copy(e)?;
                         db::touch(conn, id)?;
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
                 // p: toggle favorite (forever). s: toggle session pin. u: prompt
@@ -791,6 +854,19 @@ fn run_app(
                         };
                     }
                 }
+                KeyCode::Char('?') => app.mode = Mode::Help { scroll: 0 },
+                _ => {}
+            },
+            Mode::Help { scroll } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    *scroll = scroll.saturating_add(10)
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    *scroll = scroll.saturating_sub(10)
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => app.mode = Mode::Normal,
                 _ => {}
             },
             Mode::Registers { entries, selected } => match key.code {
@@ -954,14 +1030,15 @@ fn run_app(
                 }
                 // Enter runs in the prompt's resolved mode; `e` adds an
                 // edit-before-send hop; `t` requests an interactive tmux
-                // session — refused (not silently downgraded) when the prompt
-                // pins `mode = "capture"` in config.
-                KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('t') => {
+                // session, `T` a foreground (terminal takeover) run — both
+                // refused (not silently downgraded) when the prompt pins a
+                // different `mode` in config.
+                KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('t') | KeyCode::Char('T') => {
                     let force_edit = matches!(key.code, KeyCode::Char('e'));
-                    let requested = if matches!(key.code, KeyCode::Char('t')) {
-                        Some(crate::llm::LlmMode::Tmux)
-                    } else {
-                        None
+                    let requested = match key.code {
+                        KeyCode::Char('t') => Some(crate::llm::LlmMode::Tmux),
+                        KeyCode::Char('T') => Some(crate::llm::LlmMode::Foreground),
+                        _ => None,
                     };
                     let prompt = prompts[*selected].clone();
                     app.mode = Mode::Normal;
@@ -969,14 +1046,144 @@ fn run_app(
                         && app.llm.mode_pinned_against(&prompt, req)
                     {
                         app.status = format!(
-                            "llm: prompt '{}' pins mode = capture; Enter to run it",
+                            "llm: prompt '{}' pins a different mode; Enter to run it",
                             prompt.id
                         );
-                    } else {
-                        start_llm_run(terminal, &mut app, prompt, force_edit, requested)?;
+                    } else if let Some(argv) =
+                        start_llm_run(terminal, &mut app, prompt, force_edit, requested, None)?
+                    {
+                        return Ok(Some(argv));
+                    }
+                }
+                KeyCode::Char('h') => {
+                    let prompt = prompts[*selected].clone();
+                    let harnesses = app.llm.all_harnesses();
+                    let default_id = app
+                        .llm
+                        .effective_harness(&prompt, None)
+                        .map(|h| h.id)
+                        .unwrap_or_default();
+                    let sel = harnesses
+                        .iter()
+                        .position(|h| h.id == default_id)
+                        .unwrap_or(0);
+                    app.mode = Mode::LlmHarnessPicker {
+                        prompt,
+                        harnesses,
+                        selected: sel,
+                        force_edit: false,
+                        requested: None,
+                        default_id,
+                    };
+                }
+                KeyCode::Esc => app.mode = Mode::Normal,
+                _ => {}
+            },
+            Mode::LlmHarnessPicker {
+                harnesses,
+                selected,
+                ..
+            } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    *selected = (*selected + 1).min(harnesses.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    let Mode::LlmHarnessPicker {
+                        prompt,
+                        harnesses,
+                        selected,
+                        force_edit,
+                        requested,
+                        ..
+                    } = std::mem::replace(&mut app.mode, Mode::Normal)
+                    else {
+                        unreachable!()
+                    };
+                    let harness_id = harnesses[selected].id.clone();
+                    if let Some(argv) = start_llm_run(
+                        terminal,
+                        &mut app,
+                        prompt,
+                        force_edit,
+                        requested,
+                        Some(&harness_id),
+                    )? {
+                        return Ok(Some(argv));
                     }
                 }
                 KeyCode::Esc => app.mode = Mode::Normal,
+                _ => {}
+            },
+            Mode::LlmDispatch { options, selected, .. } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    *selected = (*selected + 1).min(options.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    let Mode::LlmDispatch {
+                        prompt,
+                        harness,
+                        composed,
+                        options,
+                        selected,
+                    } = std::mem::replace(&mut app.mode, Mode::Normal)
+                    else {
+                        unreachable!()
+                    };
+                    let Some(entry_id) = app.selected_entry().map(|e| e.id) else {
+                        continue;
+                    };
+                    let mode = options[selected];
+                    if let Some(argv) =
+                        dispatch_llm_run(&mut app, prompt, harness, composed, mode, entry_id)?
+                    {
+                        return Ok(Some(argv));
+                    }
+                }
+                KeyCode::Esc => app.mode = Mode::Normal,
+                _ => {}
+            },
+            Mode::LlmResult {
+                text,
+                scroll,
+                inserted,
+                copied,
+                ..
+            } => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Char('d')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    *scroll = scroll.saturating_add(10)
+                }
+                KeyCode::Char('u')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    *scroll = scroll.saturating_sub(10)
+                }
+                KeyCode::Char('c') | KeyCode::Char('y') => {
+                    copyback::copy_text(text)?;
+                    *copied = true;
+                    app.status = "llm: copied".into();
+                }
+                KeyCode::Char('i') => {
+                    if inserted.is_none() {
+                        match crate::llm::route_result(conn, config, text, true, false) {
+                            Ok(outcome) => {
+                                *inserted = outcome.entry_id;
+                                app.reload(conn)?;
+                            }
+                            Err(e) => app.status = format!("llm insert failed: {e:#}"),
+                        }
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Normal,
                 _ => {}
             },
             Mode::LlmRunning { cancel, .. } => match key.code {
@@ -990,7 +1197,7 @@ fn run_app(
                     // don't orphan a harness process on quit.
                     cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(120));
-                    return Ok(());
+                    return Ok(None);
                 }
                 _ => {}
             },
@@ -1128,35 +1335,35 @@ fn edit_entry_content(
     Ok(())
 }
 
-/// Compose the prompt (with an optional `$EDITOR` hop), resolve the harness, and
-/// kick off the worker thread. Setup errors land in the status line; the run
-/// itself reports back through the `LlmRunning` channel.
+/// Compose the prompt (with an optional `$EDITOR` hop) and resolve the
+/// harness. When editing happens (explicit `e` or a pinned
+/// `edit_before_send` prompt) control goes to the `LlmDispatch` popup instead
+/// of dispatching immediately, since editing is often the moment you decide
+/// *how* to run it. Direct keys with no edit hop dispatch straight away —
+/// one-keystroke ergonomics preserved.
 fn start_llm_run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
     prompt: crate::llm::Prompt,
     force_edit: bool,
     requested_mode: Option<crate::llm::LlmMode>,
-) -> Result<()> {
+    harness_override: Option<&str>,
+) -> Result<Option<Vec<String>>> {
     let Some(entry) = app.selected_entry().cloned() else {
-        return Ok(());
+        return Ok(None);
     };
-    let harness_id = prompt
-        .harness
-        .clone()
-        .unwrap_or_else(|| app.llm.default_harness.clone());
-    let harness = match app.llm.harness(&harness_id) {
+    let harness = match app.llm.effective_harness(&prompt, harness_override) {
         Ok(h) => h,
         Err(e) => {
             app.status = format!("llm: {e:#}");
-            return Ok(());
+            return Ok(None);
         }
     };
     let mut composed = match crate::llm::compose_for(&prompt, &entry) {
         Ok(c) => c,
         Err(e) => {
             app.status = format!("llm: {e:#}");
-            return Ok(());
+            return Ok(None);
         }
     };
     if force_edit || prompt.edit_before_send {
@@ -1170,18 +1377,60 @@ fn start_llm_run(
             Ok(c) => composed = c,
             Err(e) => {
                 app.status = format!("llm: edit aborted: {e:#}");
-                return Ok(());
+                return Ok(None);
             }
         }
+        let options = match prompt.mode {
+            Some(pinned) => vec![pinned],
+            None => vec![
+                crate::llm::LlmMode::Capture,
+                crate::llm::LlmMode::Tmux,
+                crate::llm::LlmMode::Foreground,
+            ],
+        };
+        let selected = options
+            .iter()
+            .position(|m| *m == app.llm.mode)
+            .unwrap_or(0);
+        app.mode = Mode::LlmDispatch {
+            prompt,
+            harness,
+            composed,
+            options,
+            selected,
+        };
+        return Ok(None);
     }
-    if app.llm.effective_mode(&prompt, requested_mode) == crate::llm::LlmMode::Tmux {
-        match crate::llm::run_in_tmux(&harness, &composed, entry.id) {
-            Ok(session) => {
-                app.status = format!("llm: tmux session {session} (tmux attach -t {session})");
+    let mode = app.llm.effective_mode(&prompt, requested_mode);
+    dispatch_llm_run(app, prompt, harness, composed, mode, entry.id)
+}
+
+/// Actually run a composed prompt in the given mode: `Capture` spawns the
+/// worker thread and enters `LlmRunning`; `Tmux` starts the detached session;
+/// `Foreground` hands back the argv for `run_app`/`run` to exec-replace into.
+fn dispatch_llm_run(
+    app: &mut App,
+    prompt: crate::llm::Prompt,
+    harness: crate::llm::Harness,
+    composed: String,
+    mode: crate::llm::LlmMode,
+    entry_id: i64,
+) -> Result<Option<Vec<String>>> {
+    match mode {
+        crate::llm::LlmMode::Tmux => {
+            match crate::llm::run_in_tmux(&harness, &composed, entry_id) {
+                Ok(session) => {
+                    app.status =
+                        format!("llm: tmux session {session} (tmux attach -t {session})");
+                }
+                Err(e) => app.status = format!("llm: {e:#}"),
             }
-            Err(e) => app.status = format!("llm: {e:#}"),
+            return Ok(None);
         }
-        return Ok(());
+        crate::llm::LlmMode::Foreground => {
+            return Ok(Some(crate::llm::foreground_argv(&harness, &composed)));
+        }
+        crate::llm::LlmMode::Capture => {}
     }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1204,7 +1453,7 @@ fn start_llm_run(
         insert_result: app.llm.effective_insert(&prompt),
         copy_result: app.llm.effective_copy(&prompt),
     };
-    Ok(())
+    Ok(None)
 }
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
@@ -1236,6 +1485,37 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     }
     if let Mode::LlmPicker { prompts, selected } = &app.mode {
         draw_llm_picker(f, area, prompts, *selected, &app.theme);
+    }
+    if let Mode::LlmHarnessPicker {
+        harnesses,
+        selected,
+        default_id,
+        ..
+    } = &app.mode
+    {
+        draw_llm_harness_picker(f, area, harnesses, *selected, default_id, &app.theme);
+    }
+    if let Mode::LlmDispatch {
+        prompt,
+        options,
+        selected,
+        ..
+    } = &app.mode
+    {
+        draw_llm_dispatch(f, area, prompt, options, *selected, &app.theme);
+    }
+    if let Mode::LlmResult {
+        title,
+        text,
+        scroll,
+        inserted,
+        copied,
+    } = &mut app.mode
+    {
+        draw_llm_result(f, area, title, text, scroll, *inserted, *copied, &app.theme);
+    }
+    if let Mode::Help { scroll } = &mut app.mode {
+        draw_help_dialog(f, area, scroll, &app.theme);
     }
 }
 
@@ -1350,9 +1630,238 @@ fn draw_llm_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" llm prompts (j/k, Enter run, e edit+run, t tmux, Esc) "),
+            .title(" llm prompts (Enter run, e edit, t tmux, T foreground, h harness, Esc) "),
     );
     f.render_widget(list, popup);
+}
+
+fn draw_llm_harness_picker(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    harnesses: &[crate::llm::Harness],
+    selected: usize,
+    default_id: &str,
+    theme: &Theme,
+) {
+    let width = 50.min(area.width.saturating_sub(4));
+    let height = (harnesses.len() as u16 + 2).min(area.height.saturating_sub(4));
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let items: Vec<ListItem> = harnesses
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let style = if i == selected {
+                Style::default().bg(theme.accent).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let name = h.label.clone().unwrap_or_else(|| h.id.clone());
+            let marker = if h.id == default_id { " (default)" } else { "" };
+            ListItem::new(Line::from(Span::styled(format!("{name}{marker}"), style)))
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
+            .title(" llm harness (j/k, Enter, Esc) "),
+    );
+    f.render_widget(list, popup);
+}
+
+fn llm_mode_label(mode: crate::llm::LlmMode) -> &'static str {
+    match mode {
+        crate::llm::LlmMode::Capture => "capture — run it, show the answer here",
+        crate::llm::LlmMode::Tmux => "tmux — detached session, attach when you like",
+        crate::llm::LlmMode::Foreground => "foreground — harness takes over this terminal",
+    }
+}
+
+fn draw_llm_dispatch(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    prompt: &crate::llm::Prompt,
+    options: &[crate::llm::LlmMode],
+    selected: usize,
+    theme: &Theme,
+) {
+    let width = 50.min(area.width.saturating_sub(4));
+    let height = (options.len() as u16 + 2).min(area.height.saturating_sub(4));
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let items: Vec<ListItem> = options
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let style = if i == selected {
+                Style::default().bg(theme.accent).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            ListItem::new(Line::from(Span::styled(llm_mode_label(*m), style)))
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
+            .title(format!(" {} — how to run? (j/k, Enter, Esc) ", prompt.label)),
+    );
+    f.render_widget(list, popup);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_llm_result(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    title: &str,
+    text: &str,
+    scroll: &mut u16,
+    inserted: Option<i64>,
+    copied: bool,
+    theme: &Theme,
+) {
+    let width = (area.width as f32 * 0.8) as u16;
+    let height = (area.height as f32 * 0.8) as u16;
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let state = match (inserted, copied) {
+        (Some(id), true) => format!("#{id} inserted, copied"),
+        (Some(id), false) => format!("#{id} inserted"),
+        (None, true) => "copied".into(),
+        (None, false) => "not inserted".into(),
+    };
+    let inner = Rect {
+        x: popup.x + 1,
+        y: popup.y + 1,
+        width: popup.width.saturating_sub(2),
+        height: popup.height.saturating_sub(2),
+    };
+    let p = Paragraph::new(text)
+        .style(Style::default().fg(theme.fg))
+        .wrap(Wrap { trim: false });
+    let total = p.line_count(inner.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total.saturating_sub(inner.height);
+    *scroll = (*scroll).min(max_scroll);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .title(format!(" {title} — {state} (c copy, i insert, Esc) "));
+    f.render_widget(block, popup);
+    f.render_widget(p.scroll((*scroll, 0)), inner);
+}
+
+/// The `?` dialog. The footer can only fit the keys; everything here is the part
+/// that isn't guessable from a keymap — what the llm modes actually do, what the
+/// categories mean, where the data lives.
+fn draw_help_dialog(f: &mut ratatui::Frame, area: Rect, scroll: &mut u16, theme: &Theme) {
+    const HELP: &str = "\
+NAVIGATION
+  j/k  ↑/↓          move          g/G            top / bottom
+  t                 flat ⇄ tree   h/l            fold / unfold (tree)
+  za                toggle fold   zR / zM        open all / close all
+  Tab               focus list ⇄ detail pane
+  ^d/^u  ^f/^b      scroll the detail pane
+
+SEARCH + FILTER
+  /                 full-text search (FTS5)     Esc clears it
+  f                 filter: app:X cat:X kind:X pin:X expiring:24h
+  r                 reload from the db
+
+ENTRIES
+  Enter             copy to clipboard and quit
+  p / s / u         pin forever / for the session / until a duration
+  e / E             edit the source file / edit the stored content
+  a                 actions (open, browser, editor, curl, …)
+  R                 live nvim registers
+  d                 delete           D    bulk-delete mode
+  q                 quit
+
+LLM  (i)
+  i opens the prompts whose categories match the selected entry.
+  In that picker:
+    Enter           run in the prompt's configured mode (default: capture)
+    e               open the composed prompt in $EDITOR first, then pick a mode
+    t               run in a detached tmux session (background)
+    T               run in the foreground — the harness takes over this terminal
+    h               pick a different harness for this one run
+
+  Modes:
+    capture         clipvault runs the harness, captures stdout, and shows the
+                    answer in a result dialog. In that dialog: c copies, i
+                    stores it as a new entry (source = \"llm\"), Esc dismisses.
+                    Nothing is written to the db unless you press i — unless
+                    insert_result = true in config, which auto-inserts.
+    tmux            clipvault starts `tmux new-session -d`, sends the harness
+                    command to it, and tells you the session name. The
+                    conversation is interactive and survives clipvault exiting:
+                    `tmux attach -t <session>`. No output capture.
+    foreground      clipvault exec-replaces itself with the harness. Inside a
+                    tmux popup the popup becomes the harness and closes when it
+                    exits. No output capture.
+
+  A prompt with `mode = \"...\"` pinned in config refuses the other modes rather
+  than silently downgrading. Harness precedence: h override > the prompt's
+  `harness` > `[llm] default_harness`.
+
+CATEGORIES
+  🔗 url   🎨 color   ✉ email   📁 file-path   💻 code   📝 text
+  🗂 files (a file-manager copy)   🖼 image
+  Assigned on capture: nvim yanks use their filetype; everything else is
+  sniffed (single-line path/url/color/email, then a code heuristic).
+
+PINS
+  📌 forever (favorite)   🕐 session   ⏳ until a deadline
+  Pinned entries survive prune, bulk-delete, and `delete --all`.
+
+STORAGE
+  db      ~/.local/share/clipvault/db.sqlite3
+  images  ~/.local/share/clipvault/images/   (files on disk, not blobs)
+  config  ~/.config/clipvault/config.toml
+";
+    let width = (area.width as f32 * 0.85) as u16;
+    let height = (area.height as f32 * 0.9) as u16;
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let inner = Rect {
+        x: popup.x + 1,
+        y: popup.y + 1,
+        width: popup.width.saturating_sub(2),
+        height: popup.height.saturating_sub(2),
+    };
+    let p = Paragraph::new(HELP).style(Style::default().fg(theme.fg));
+    let total = p.line_count(inner.width).min(u16::MAX as usize) as u16;
+    *scroll = (*scroll).min(total.saturating_sub(inner.height));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .title(format!(
+            " clipvault {} — help (j/k ^d/^u scroll, Esc) ",
+            env!("CARGO_PKG_VERSION")
+        ));
+    f.render_widget(block, popup);
+    f.render_widget(p.scroll((*scroll, 0)), inner);
 }
 
 fn pin_glyph(pin_mode: &str) -> &'static str {
@@ -1604,7 +2113,19 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         }
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
-        Mode::LlmPicker { .. } => "select an llm prompt".into(),
+        Mode::LlmPicker { .. } => {
+            "llm: Enter run · e edit first · t tmux (background) · T foreground · h harness · ? help"
+                .into()
+        }
+        Mode::LlmHarnessPicker { .. } => {
+            "llm: harness for this run only (config keeps its default)".into()
+        }
+        Mode::LlmDispatch { .. } => "llm: how should the edited prompt run?".into(),
+        Mode::LlmResult { .. } => {
+            "llm result: c copy · i save as an entry · j/k scroll · Esc dismiss (nothing saved)"
+                .into()
+        }
+        Mode::Help { .. } => "help: j/k ^d/^u scroll · Esc close".into(),
         Mode::LlmRunning { label, started, .. } => {
             const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
             let i = (started.elapsed().as_millis() / 150) as usize % FRAMES.len();
@@ -1632,7 +2153,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
 fn draw_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     f.render_widget(
         Paragraph::new(
-            "hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit-src E edit-text  i llm  d/D delete  q quit",
+            "? help  hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit-src E edit-text  i llm  d/D delete  q quit",
         )
         .style(Style::default().fg(theme.subtext)),
         area,
