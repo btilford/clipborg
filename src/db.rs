@@ -88,7 +88,7 @@ impl std::str::FromStr for PinMode {
 const PROTECTED_SQL: &str =
     "(pin_mode = 'forever' OR pin_mode = 'session' OR (pin_mode = 'until' AND (expires_at IS NULL OR expires_at > ?)))";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct Entry {
     pub id: i64,
     pub hash: String,

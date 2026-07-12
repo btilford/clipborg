@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use rusqlite::Connection;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -147,26 +147,42 @@ struct TreeState {
     collapsed: HashSet<String>,
 }
 
+/// Which text field bulk-delete mode is currently editing, if any. Bulk mode narrows the
+/// same `app.filter` the main list uses, so both a token filter and a full-text search are
+/// available here.
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum BulkInput {
+    #[default]
+    None,
+    Filter,
+    Search,
+}
+
 #[derive(Default)]
 struct BulkDeleteState {
     selected: HashSet<i64>,
     filter_buf: String,
-    editing_filter: bool,
+    search_buf: String,
+    editing: BulkInput,
 }
 
 /// A navigable line in the list pane. In `View::Flat` this is always `Item`; in
 /// `View::Tree` headers are real rows too so hjkl can move onto/through them.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     AppHeader {
         key: String,
         label: String,
         collapsed: bool,
+        /// Entries under this app, counted from `entries` rather than emitted rows so a
+        /// collapsed node still reports what it holds.
+        count: usize,
     },
     WindowHeader {
         key: String,
         label: String,
         collapsed: bool,
+        count: usize,
     },
     /// Index into `App.entries`.
     Item(usize),
@@ -211,6 +227,61 @@ struct App {
     image_preview: ImagePreview,
     /// (entry id, cached render) — `None` or a mismatched id means "needs rebuilding".
     preview: Option<(i64, PreviewCache)>,
+}
+
+/// Pure over `entries` (SQL hands them back already grouped contiguously by app/window), so
+/// it can be unit-tested without an `App`.
+fn build_rows(entries: &[Entry], view: View, tree: &TreeState) -> Vec<Row> {
+    if view == View::Flat {
+        return (0..entries.len()).map(Row::Item).collect();
+    }
+
+    // Count first: a collapsed node emits no item rows, but its header still has to say how
+    // many entries are hiding under it.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for e in entries {
+        let app = display_app_class(e);
+        let win = display_window_title(e);
+        *counts.entry(window_key(&app, &win)).or_default() += 1;
+        *counts.entry(app).or_default() += 1;
+    }
+
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut prev_app: Option<String> = None;
+    let mut prev_win: Option<String> = None;
+    for (i, e) in entries.iter().enumerate() {
+        let app = display_app_class(e);
+        let win = display_window_title(e);
+        if prev_app.as_deref() != Some(app.as_str()) {
+            let collapsed = tree.collapsed.contains(&app);
+            rows.push(Row::AppHeader {
+                key: app.clone(),
+                label: app.clone(),
+                collapsed,
+                count: counts.get(&app).copied().unwrap_or(0),
+            });
+            prev_app = Some(app.clone());
+            prev_win = None;
+        }
+        if tree.collapsed.contains(&app) {
+            continue;
+        }
+        let wkey = window_key(&app, &win);
+        if prev_win.as_deref() != Some(win.as_str()) {
+            let collapsed = tree.collapsed.contains(&wkey);
+            rows.push(Row::WindowHeader {
+                key: wkey.clone(),
+                label: win.clone(),
+                collapsed,
+                count: counts.get(&wkey).copied().unwrap_or(0),
+            });
+            prev_win = Some(win.clone());
+        }
+        if !tree.collapsed.contains(&wkey) {
+            rows.push(Row::Item(i));
+        }
+    }
+    rows
 }
 
 fn window_key(app_class: &str, window_title: &str) -> String {
@@ -345,46 +416,7 @@ impl App {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = match self.view {
-            View::Flat => (0..self.entries.len()).map(Row::Item).collect(),
-            View::Tree => {
-                let mut rows = Vec::with_capacity(self.entries.len());
-                let mut prev_app: Option<String> = None;
-                let mut prev_win: Option<String> = None;
-                for (i, e) in self.entries.iter().enumerate() {
-                    let app = display_app_class(e);
-                    let win = display_window_title(e);
-                    if prev_app.as_deref() != Some(app.as_str()) {
-                        let key = app.clone();
-                        let collapsed = self.tree.collapsed.contains(&key);
-                        rows.push(Row::AppHeader {
-                            key,
-                            label: app.clone(),
-                            collapsed,
-                        });
-                        prev_app = Some(app.clone());
-                        prev_win = None;
-                    }
-                    if self.tree.collapsed.contains(&app) {
-                        continue;
-                    }
-                    if prev_win.as_deref() != Some(win.as_str()) {
-                        let key = window_key(&app, &win);
-                        let collapsed = self.tree.collapsed.contains(&key);
-                        rows.push(Row::WindowHeader {
-                            key,
-                            label: win.clone(),
-                            collapsed,
-                        });
-                        prev_win = Some(win.clone());
-                    }
-                    if !self.tree.collapsed.contains(&window_key(&app, &win)) {
-                        rows.push(Row::Item(i));
-                    }
-                }
-                rows
-            }
-        };
+        self.rows = build_rows(&self.entries, self.view, &self.tree);
         if self.cursor >= self.rows.len() {
             self.cursor = self.rows.len().saturating_sub(1);
         }
@@ -563,9 +595,7 @@ fn run_app(
             limit: Some(500),
             ..Default::default()
         },
-        status:
-            "j/k move  t tree  Tab detail (^d/^u page)  /search  f filter  Enter copy  p/s/u pin  e/E edit  d delete  D bulk-delete  q quit"
-                .into(),
+        status: "? for help".into(),
         all_actions: config.all_actions(),
         llm: config.llm.clone(),
         focus: Pane::List,
@@ -1201,22 +1231,44 @@ fn run_app(
                 }
                 _ => {}
             },
-            Mode::BulkDelete => {
-                if app.bulk.editing_filter {
+            Mode::BulkDelete => match app.bulk.editing {
+                BulkInput::Filter => {
                     match key.code {
                         KeyCode::Enter => {
                             apply_filter_tokens(&mut app.filter, &app.bulk.filter_buf.clone());
-                            app.bulk.editing_filter = false;
+                            app.bulk.editing = BulkInput::None;
                             app.reload(conn)?;
                         }
-                        KeyCode::Esc => app.bulk.editing_filter = false,
+                        KeyCode::Esc => app.bulk.editing = BulkInput::None,
                         KeyCode::Backspace => {
                             app.bulk.filter_buf.pop();
                         }
                         KeyCode::Char(c) => app.bulk.filter_buf.push(c),
                         _ => {}
                     }
-                } else {
+                }
+                // Narrows the same `app.filter.query` the main list uses, so `d` (selected ids)
+                // and `D` (everything matching the filter, via `build_where`) both respect it.
+                BulkInput::Search => {
+                    match key.code {
+                        KeyCode::Enter => {
+                            app.filter.query = if app.bulk.search_buf.trim().is_empty() {
+                                None
+                            } else {
+                                Some(app.bulk.search_buf.clone())
+                            };
+                            app.bulk.editing = BulkInput::None;
+                            app.reload(conn)?;
+                        }
+                        KeyCode::Esc => app.bulk.editing = BulkInput::None,
+                        KeyCode::Backspace => {
+                            app.bulk.search_buf.pop();
+                        }
+                        KeyCode::Char(c) => app.bulk.search_buf.push(c),
+                        _ => {}
+                    }
+                }
+                BulkInput::None => {
                     match key.code {
                         KeyCode::Esc => {
                             app.bulk = BulkDeleteState::default();
@@ -1224,7 +1276,12 @@ fn run_app(
                         }
                         KeyCode::Char('j') | KeyCode::Down => app.move_cursor(1),
                         KeyCode::Char('k') | KeyCode::Up => app.move_cursor(-1),
-                        KeyCode::Char('f') => app.bulk.editing_filter = true,
+                        KeyCode::Char('f') => app.bulk.editing = BulkInput::Filter,
+                        KeyCode::Char('/') => {
+                            app.bulk.search_buf =
+                                app.filter.query.clone().unwrap_or_default();
+                            app.bulk.editing = BulkInput::Search;
+                        }
                         KeyCode::Char(' ') => {
                             if let Some(e) = app.selected_entry() {
                                 let id = e.id;
@@ -1273,6 +1330,50 @@ fn run_app(
                 }
             }
         }
+    }
+}
+
+/// One-line rendering of everything currently narrowing the list, in the same syntax the user
+/// typed it in. `None` when nothing is active — which is exactly when `Esc` has nothing to
+/// clear, so callers use it to decide whether to advertise `Esc`. `now` is passed in (rather
+/// than read from the clock) to keep this testable.
+fn active_filter_summary(f: &ListFilter, now: i64) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(q) = &f.query {
+        parts.push(format!("/{q}"));
+    }
+    if let Some(app) = &f.app {
+        parts.push(format!("app:{app}"));
+    }
+    if let Some(cat) = &f.category {
+        parts.push(format!("cat:{cat}"));
+    }
+    if let Some(kind) = &f.kind {
+        parts.push(format!("kind:{kind}"));
+    }
+    if let Some(pin) = &f.pin_mode {
+        parts.push(format!("pin:{pin}"));
+    }
+    if let Some(before) = f.expiring_before {
+        parts.push(format!("expiring:{}", humanize_secs(before - now)));
+    }
+    if let Some(secs) = f.older_than_secs {
+        parts.push(format!("older:{}", humanize_secs(secs)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Coarse duration rendering for the filter summary. The point is that the user recognizes
+/// their own input, so hours run up to two days before rolling over to days — `expiring:24h`
+/// reading back as `1d` is technically right and still looks like something they didn't type.
+fn humanize_secs(secs: i64) -> String {
+    if secs <= 0 {
+        return "now".into();
+    }
+    match secs {
+        s if s < 3600 => format!("{}m", (s + 59) / 60),
+        s if s < 172_800 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
     }
 }
 
@@ -1475,7 +1576,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     draw_list(f, body[0], app);
     draw_detail(f, body[1], app);
     draw_input_or_status(f, chunks[1], app);
-    draw_help(f, chunks[2], &app.theme);
+    draw_help(f, chunks[2], app);
 
     if let Mode::ActionPicker { actions, selected } = &app.mode {
         draw_action_picker(f, area, actions, *selected, &app.theme);
@@ -1773,58 +1874,83 @@ fn draw_llm_result(
 fn draw_help_dialog(f: &mut ratatui::Frame, area: Rect, scroll: &mut u16, theme: &Theme) {
     const HELP: &str = "\
 NAVIGATION
-  j/k  ↑/↓          move          g/G            top / bottom
-  t                 flat ⇄ tree   h/l            fold / unfold (tree)
-  za                toggle fold   zR / zM        open all / close all
+  j/k  ↑/↓          move
+  g / G             top / bottom
+  t                 flat ⇄ tree
+  h / l             fold / unfold (tree)
+  za  zR  zM        toggle fold / open all / close all
   Tab               focus list ⇄ detail pane
   ^d/^u  ^f/^b      scroll the detail pane
 
 SEARCH + FILTER
-  /                 full-text search (FTS5)     Esc clears it
+  /                 full-text search (FTS5)
   f                 filter: app:X cat:X kind:X pin:X expiring:24h
   r                 reload from the db
+  Whatever is active shows in the list title. Esc (in the
+  list) clears search and filters together — there is no way
+  to clear only one of them.
 
 ENTRIES
   Enter             copy to clipboard and quit
-  p / s / u         pin forever / for the session / until a duration
-  e / E             edit the source file / edit the stored content
+  p / s / u         pin forever / session / until a duration
+  e / E             edit the source file / the stored content
   a                 actions (open, browser, editor, curl, …)
   R                 live nvim registers
-  d                 delete           D    bulk-delete mode
+  d / D             delete / bulk-delete mode
   q                 quit
 
+BULK DELETE  (D)
+  Space             toggle the entry under the cursor
+  a / A             select all visible / clear the selection
+  / and f           search and filter, same syntax as above —
+                    they narrow what you select from
+  d                 delete the selection
+  D                 delete everything matching the current
+                    search+filter, not just the selection
+                    (asks you to type the count)
+  Esc               leave bulk mode — the search/filter you
+                    set here stays on
+  Pinned entries are never deleted by either path.
+
 LLM  (i)
-  i opens the prompts whose categories match the selected entry.
+  i opens the prompts whose categories match the entry.
   In that picker:
-    Enter           run in the prompt's configured mode (default: capture)
-    e               open the composed prompt in $EDITOR first, then pick a mode
-    t               run in a detached tmux session (background)
-    T               run in the foreground — the harness takes over this terminal
-    h               pick a different harness for this one run
+    Enter           run in the prompt's configured mode
+    e               edit the composed prompt in $EDITOR
+                    first, then pick a mode
+    t               run in a detached tmux session
+    T               run in the foreground
+    h               use a different harness for this run
 
   Modes:
-    capture         clipvault runs the harness, captures stdout, and shows the
-                    answer in a result dialog. In that dialog: c copies, i
-                    stores it as a new entry (source = \"llm\"), Esc dismisses.
-                    Nothing is written to the db unless you press i — unless
-                    insert_result = true in config, which auto-inserts.
-    tmux            clipvault starts `tmux new-session -d`, sends the harness
-                    command to it, and tells you the session name. The
-                    conversation is interactive and survives clipvault exiting:
-                    `tmux attach -t <session>`. No output capture.
-    foreground      clipvault exec-replaces itself with the harness. Inside a
-                    tmux popup the popup becomes the harness and closes when it
+    capture         clipvault runs the harness, captures
+                    stdout, and shows the answer in a result
+                    dialog: c copies, i stores it as a new
+                    entry (source = \"llm\"), Esc dismisses.
+                    Nothing reaches the db unless you press i
+                    — or insert_result = true in config,
+                    which auto-inserts.
+    tmux            clipvault starts `tmux new-session -d`
+                    and sends the harness command to it. The
+                    conversation is interactive and survives
+                    clipvault exiting: `tmux attach -t
+                    <session>`. No output capture.
+    foreground      clipvault exec-replaces itself with the
+                    harness. In a tmux popup the popup
+                    becomes the harness and closes when it
                     exits. No output capture.
 
-  A prompt with `mode = \"...\"` pinned in config refuses the other modes rather
-  than silently downgrading. Harness precedence: h override > the prompt's
-  `harness` > `[llm] default_harness`.
+  A prompt with `mode = \"...\"` pinned in config refuses the
+  other modes rather than silently downgrading. Harness
+  precedence: h override > the prompt's `harness` >
+  `[llm] default_harness`.
 
 CATEGORIES
   🔗 url   🎨 color   ✉ email   📁 file-path   💻 code   📝 text
   🗂 files (a file-manager copy)   🖼 image
-  Assigned on capture: nvim yanks use their filetype; everything else is
-  sniffed (single-line path/url/color/email, then a code heuristic).
+  Assigned on capture: nvim yanks use their filetype;
+  everything else is sniffed (single-line path/url/color/
+  email, then a code heuristic).
 
 PINS
   📌 forever (favorite)   🕐 session   ⏳ until a deadline
@@ -1832,7 +1958,7 @@ PINS
 
 STORAGE
   db      ~/.local/share/clipvault/db.sqlite3
-  images  ~/.local/share/clipvault/images/   (files on disk, not blobs)
+  images  ~/.local/share/clipvault/images/  (files, not blobs)
   config  ~/.config/clipvault/config.toml
 ";
     let width = (area.width as f32 * 0.85) as u16;
@@ -1850,7 +1976,11 @@ STORAGE
         width: popup.width.saturating_sub(2),
         height: popup.height.saturating_sub(2),
     };
-    let p = Paragraph::new(HELP).style(Style::default().fg(theme.fg));
+    // The text is hand-wrapped to fit an 80-column terminal; `wrap` is the backstop for
+    // narrower ones, where clipping would silently eat the right-hand half of a line.
+    let p = Paragraph::new(HELP)
+        .style(Style::default().fg(theme.fg))
+        .wrap(Wrap { trim: false });
     let total = p.line_count(inner.width).min(u16::MAX as usize) as u16;
     *scroll = (*scroll).min(total.saturating_sub(inner.height));
     let block = Block::default()
@@ -1878,19 +2008,19 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let mut items = Vec::with_capacity(app.rows.len());
     for row in &app.rows {
         match row {
-            Row::AppHeader { label, collapsed, .. } => {
+            Row::AppHeader { label, collapsed, count, .. } => {
                 let arrow = if *collapsed { "▸" } else { "▾" };
                 items.push(ListItem::new(Line::from(Span::styled(
-                    format!("{arrow} {label}"),
+                    format!("{arrow} {label} ({count})"),
                     Style::default()
                         .fg(theme.subtext)
                         .add_modifier(Modifier::BOLD),
                 ))));
             }
-            Row::WindowHeader { label, collapsed, .. } => {
+            Row::WindowHeader { label, collapsed, count, .. } => {
                 let arrow = if *collapsed { "▸" } else { "▾" };
                 items.push(ListItem::new(Line::from(Span::styled(
-                    format!("  {arrow} {label}"),
+                    format!("  {arrow} {label} ({count})"),
                     Style::default().fg(theme.subtext),
                 ))));
             }
@@ -1921,11 +2051,21 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
         render_state.select(Some(app.cursor));
     }
 
-    let title = format!(
-        " clipvault — {} entries ({}) ",
-        app.entries.len(),
+    // A full row count would need a second COUNT query; instead, a list that came back exactly
+    // at the `limit` is reported as "500+" — it was truncated, and by how much doesn't matter.
+    let capped = app.filter.limit == Some(app.entries.len() as u64);
+    let total = format!("{}{}", app.entries.len(), if capped { "+" } else { "" });
+    let mut title = format!(
+        " clipvault — {} entries ({})",
+        total,
         if app.view == View::Tree { "tree" } else { "all" }
     );
+    // No "(Esc clears)" here — the title is only ~half the screen wide and a long summary
+    // would push it off the end. The footer advertises `Esc clear` whenever this is `Some`.
+    if let Some(summary) = active_filter_summary(&app.filter, db::now()) {
+        title.push_str(&format!(" — {summary}"));
+    }
+    title.push(' ');
     let border_color = if app.focus == Pane::List { theme.accent } else { theme.border };
     let list = List::new(items)
         .block(
@@ -2113,34 +2253,30 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         }
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
-        Mode::LlmPicker { .. } => {
-            "llm: Enter run · e edit first · t tmux (background) · T foreground · h harness · ? help"
-                .into()
-        }
+        Mode::LlmPicker { .. } => "llm: pick a prompt".into(),
         Mode::LlmHarnessPicker { .. } => {
             "llm: harness for this run only (config keeps its default)".into()
         }
         Mode::LlmDispatch { .. } => "llm: how should the edited prompt run?".into(),
-        Mode::LlmResult { .. } => {
-            "llm result: c copy · i save as an entry · j/k scroll · Esc dismiss (nothing saved)"
-                .into()
-        }
-        Mode::Help { .. } => "help: j/k ^d/^u scroll · Esc close".into(),
+        Mode::LlmResult { .. } => "llm result — nothing is saved unless you press i".into(),
+        Mode::Help { .. } => "help".into(),
         Mode::LlmRunning { label, started, .. } => {
             const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
             let i = (started.elapsed().as_millis() / 150) as usize % FRAMES.len();
-            format!("{} llm: {label} running… (Esc cancels)", FRAMES[i])
+            format!("{} llm: {label} running…", FRAMES[i])
         }
-        Mode::BulkDelete if app.bulk.editing_filter => {
-            format!(
+        Mode::BulkDelete => match app.bulk.editing {
+            BulkInput::Filter => format!(
                 "filter (app:X cat:X kind:X pin:X expiring:24h): {}",
                 app.bulk.filter_buf
-            )
-        }
-        Mode::BulkDelete => format!(
-            "bulk delete: {} selected  Space toggle  a all  A none  f filter  d delete  D delete-all  Esc exit",
-            app.bulk.selected.len()
-        ),
+            ),
+            BulkInput::Search => format!("search: {}", app.bulk.search_buf),
+            BulkInput::None => format!(
+                "bulk delete: {} of {} selected",
+                app.bulk.selected.len(),
+                app.entries.len()
+            ),
+        },
         Mode::Normal => app.status.clone(),
     };
     let fg = if urgent { app.theme.urgent } else { app.theme.fg };
@@ -2150,12 +2286,57 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
     );
 }
 
-fn draw_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
+/// Single-line, mode- and focus-aware key hints. It is deliberately *not* the full keymap —
+/// that outgrew one line and now lives behind `?`. Hints are ordered most- to least-important
+/// so a narrow terminal clips only what the user can most afford to lose.
+fn footer_hint(app: &App) -> String {
+    match &app.mode {
+        Mode::Normal | Mode::PendingZ if app.focus == Pane::Detail => {
+            "? help · ^d/^u ^f/^b page · g/G top/bottom · j/k scroll · Tab list · q quit".to_string()
+        }
+        Mode::Normal | Mode::PendingZ => {
+            let mut s = String::from("? help");
+            if active_filter_summary(&app.filter, db::now()).is_some() {
+                s.push_str(" · Esc clear");
+            }
+            // Fits 80 columns exactly without `Esc clear`; with it, the tail clips — which is
+            // why the list is ordered by how much the user would miss it.
+            s.push_str(" · Enter copy · / search · f filter · d/D delete · Tab detail · q quit");
+            s
+        }
+        Mode::Search(_) => "Enter search · Esc cancel".into(),
+        Mode::Filter(_) => "Enter apply · ^u clear · Esc cancel".into(),
+        Mode::PinDuration { .. } => "Enter pin · Esc cancel".into(),
+        Mode::ConfirmDelete { .. } => "y delete · any other key cancels".into(),
+        Mode::ConfirmDeleteAll { .. } => "Enter confirm · Esc cancel".into(),
+        Mode::BulkDelete => match app.bulk.editing {
+            BulkInput::Filter => "Enter apply · Esc cancel".into(),
+            BulkInput::Search => "Enter search · Esc cancel".into(),
+            BulkInput::None => {
+                "Space select · a all · A none · / search · f filter · d delete selected · D delete all matching · Esc exit"
+                    .into()
+            }
+        },
+        Mode::ActionPicker { .. } | Mode::Registers { .. } => {
+            "j/k move · Enter select · Esc cancel".into()
+        }
+        Mode::LlmPicker { .. } => {
+            "Enter run · e edit first · t tmux · T foreground · h harness · Esc cancel".into()
+        }
+        Mode::LlmHarnessPicker { .. } | Mode::LlmDispatch { .. } => {
+            "j/k move · Enter select · Esc cancel".into()
+        }
+        Mode::LlmRunning { .. } => "Esc cancel the run".into(),
+        Mode::LlmResult { .. } => {
+            "c copy · i save as entry · j/k ^d/^u scroll · Esc dismiss".into()
+        }
+        Mode::Help { .. } => "j/k ^d/^u scroll · Esc close".into(),
+    }
+}
+
+fn draw_help(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(
-        Paragraph::new(
-            "? help  hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit-src E edit-text  i llm  d/D delete  q quit",
-        )
-        .style(Style::default().fg(theme.subtext)),
+        Paragraph::new(footer_hint(app)).style(Style::default().fg(app.theme.subtext)),
         area,
     );
 }
@@ -2302,4 +2483,109 @@ fn truncate(s: &str, max: usize) -> String {
 
 fn fmt_ts(ts: i64) -> String {
     crate::cli::age(ts) + " ago"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: i64, app: &str, win: &str) -> Entry {
+        Entry {
+            id,
+            app_class: app.into(),
+            window_title: win.into(),
+            ..Default::default()
+        }
+    }
+
+    /// SQL hands entries back grouped, so headers only appear on a group boundary.
+    fn sample() -> Vec<Entry> {
+        vec![
+            entry(1, "firefox", "docs"),
+            entry(2, "firefox", "docs"),
+            entry(3, "firefox", "mail"),
+            entry(4, "ghostty", "nvim"),
+        ]
+    }
+
+    #[test]
+    fn flat_view_is_all_items() {
+        let rows = build_rows(&sample(), View::Flat, &TreeState::default());
+        assert_eq!(
+            rows,
+            vec![Row::Item(0), Row::Item(1), Row::Item(2), Row::Item(3)]
+        );
+    }
+
+    #[test]
+    fn tree_headers_carry_group_counts() {
+        let rows = build_rows(&sample(), View::Tree, &TreeState::default());
+        let counts: Vec<(&str, usize)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::AppHeader { label, count, .. } | Row::WindowHeader { label, count, .. } => {
+                    Some((label.as_str(), *count))
+                }
+                Row::Item(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("firefox", 3),
+                ("docs", 2),
+                ("mail", 1),
+                ("ghostty", 1),
+                ("nvim", 1),
+            ]
+        );
+    }
+
+    /// The count is of entries, not of emitted rows — collapsing a node must not zero it out.
+    #[test]
+    fn counts_survive_collapsed_nodes() {
+        let mut tree = TreeState::default();
+        tree.collapsed.insert("firefox".into());
+        let rows = build_rows(&sample(), View::Tree, &tree);
+        let firefox = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::AppHeader { label, count, .. } if label == "firefox" => Some(*count),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(firefox, 3);
+        // ...and its 3 entries contribute no item rows while collapsed.
+        assert_eq!(
+            rows.iter().filter(|r| matches!(r, Row::Item(_))).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn no_filter_summary_when_nothing_active() {
+        let f = ListFilter {
+            limit: Some(500),
+            group_by: Some("app".into()),
+            sort: Some("recent".into()),
+            ..Default::default()
+        };
+        assert_eq!(active_filter_summary(&f, 1000), None);
+    }
+
+    #[test]
+    fn filter_summary_reads_back_as_typed() {
+        let now = 1_000_000;
+        let f = ListFilter {
+            query: Some("rust".into()),
+            app: Some("firefox".into()),
+            pin_mode: Some("forever".into()),
+            expiring_before: Some(now + 24 * 3600),
+            ..Default::default()
+        };
+        assert_eq!(
+            active_filter_summary(&f, now).as_deref(),
+            Some("/rust app:firefox pin:forever expiring:24h")
+        );
+    }
 }
