@@ -119,7 +119,7 @@ clipvault llm <id> --prompt summarize
 clipvault llm <id> --prompt summarize --harness opencode
 clipvault llm <id> --prompt summarize --edit      # tweak the composed prompt in $EDITOR first
 clipvault llm <id> --prompt summarize --stdout    # print instead of insert/copy
-clipvault llm <id> --prompt summarize --tmux      # interactive: detached tmux session, no capture
+clipvault llm <id> --prompt summarize --mode tmux # interactive: detached tmux session, no capture
 ```
 
 Launch the TUI:
@@ -161,10 +161,10 @@ title_regex   = []   # e.g. ["(?i)incognito"]
 
 [llm]
 default_harness = "claude"
-copy_result     = true    # copy the output to the clipboard
-insert_result   = true    # insert the output as a new entry (source = "llm")
-tmux            = false   # default to interactive runs in a detached tmux
-                          # session (no capture); per-prompt `tmux` overrides
+mode            = "capture" # capture: grab stdout, route per the flags below
+                            # tmux: interactive detached session, no capture
+copy_result     = true    # capture mode: copy the output to the clipboard
+insert_result   = true    # capture mode: insert output as a new entry (source = "llm")
 timeout_secs    = 120
 
 # Harnesses are argv templates — adding one is config-only. Without a
@@ -189,7 +189,10 @@ timeout_secs    = 120
 #categories = ["text", "code"]   # empty/omitted = all categories
 #harness = "claude"              # optional override
 #edit_before_send = false        # open composed prompt in $EDITOR first
-#tmux = false                    # run interactively in a tmux session
+#mode = "capture"                # pin this prompt's mode — a capture-pinned
+                                 # prompt never runs in a background tmux
+                                 # session, regardless of default or the
+                                 # TUI `t` key (and vice versa)
 #copy_result = true              # per-prompt override of the [llm] default
 #insert_result = true            # per-prompt override of the [llm] default
 ```

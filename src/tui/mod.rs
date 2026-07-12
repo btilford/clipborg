@@ -952,15 +952,29 @@ fn run_app(
                 KeyCode::Char('k') | KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
                 }
-                // Enter runs; `e` forces an edit-before-send hop even when the
-                // prompt doesn't ask for one; `t` forces an interactive tmux
-                // session even when neither the prompt nor config default to one.
+                // Enter runs in the prompt's resolved mode; `e` adds an
+                // edit-before-send hop; `t` requests an interactive tmux
+                // session — refused (not silently downgraded) when the prompt
+                // pins `mode = "capture"` in config.
                 KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('t') => {
                     let force_edit = matches!(key.code, KeyCode::Char('e'));
-                    let force_tmux = matches!(key.code, KeyCode::Char('t'));
+                    let requested = if matches!(key.code, KeyCode::Char('t')) {
+                        Some(crate::llm::LlmMode::Tmux)
+                    } else {
+                        None
+                    };
                     let prompt = prompts[*selected].clone();
                     app.mode = Mode::Normal;
-                    start_llm_run(terminal, &mut app, prompt, force_edit, force_tmux)?;
+                    if let Some(req) = requested
+                        && app.llm.mode_pinned_against(&prompt, req)
+                    {
+                        app.status = format!(
+                            "llm: prompt '{}' pins mode = capture; Enter to run it",
+                            prompt.id
+                        );
+                    } else {
+                        start_llm_run(terminal, &mut app, prompt, force_edit, requested)?;
+                    }
                 }
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
@@ -1122,7 +1136,7 @@ fn start_llm_run(
     app: &mut App,
     prompt: crate::llm::Prompt,
     force_edit: bool,
-    force_tmux: bool,
+    requested_mode: Option<crate::llm::LlmMode>,
 ) -> Result<()> {
     let Some(entry) = app.selected_entry().cloned() else {
         return Ok(());
@@ -1160,7 +1174,7 @@ fn start_llm_run(
             }
         }
     }
-    if force_tmux || app.llm.wants_tmux(&prompt) {
+    if app.llm.effective_mode(&prompt, requested_mode) == crate::llm::LlmMode::Tmux {
         match crate::llm::run_in_tmux(&harness, &composed, entry.id) {
             Ok(session) => {
                 app.status = format!("llm: tmux session {session} (tmux attach -t {session})");

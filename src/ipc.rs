@@ -155,8 +155,8 @@ struct LlmReq {
     id: Option<i64>,
     prompt: Option<String>,
     harness: Option<String>,
-    /// Run interactively in a detached tmux session; unset = config default.
-    tmux: Option<bool>,
+    /// "capture" | "tmux"; unset = config default. A prompt's pinned mode wins.
+    mode: Option<String>,
 }
 
 /// Bulk-delete request, mirroring `cli::Command::Delete`'s filter shape. `dry_run`
@@ -366,13 +366,24 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(e) => e,
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
+            let mode = match r.mode.as_deref() {
+                None => None,
+                Some("capture") => Some(crate::llm::LlmMode::Capture),
+                Some("tmux") => Some(crate::llm::LlmMode::Tmux),
+                Some(other) => {
+                    return (
+                        json!({"error": format!("invalid mode: {other} (capture|tmux)")}),
+                        false,
+                    );
+                }
+            };
             match crate::llm::run_prompt_blocking(
                 &conn,
                 config,
                 &entry,
                 &prompt,
                 r.harness.as_deref(),
-                r.tmux,
+                mode,
             ) {
                 Ok(outcome) => (
                     json!({

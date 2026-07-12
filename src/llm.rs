@@ -19,18 +19,32 @@ use std::time::{Duration, Instant};
 
 use crate::db::Entry;
 
+/// How a prompt run executes. One value instead of interacting booleans, so a
+/// prompt pinned to `capture` can never silently end up in a background tmux
+/// session (and vice versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmMode {
+    /// Run the harness to completion, capture stdout, route the output per
+    /// `copy_result` / `insert_result`.
+    #[default]
+    Capture,
+    /// Interactive detached tmux session; no capture, routing flags ignored.
+    Tmux,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
     /// Harness used when a prompt doesn't name one.
     pub default_harness: String,
-    /// Copy the harness output back to the clipboard.
+    /// Copy the harness output back to the clipboard (capture mode).
     pub copy_result: bool,
-    /// Insert the harness output as a new entry (source = "llm").
+    /// Insert the harness output as a new entry, source = "llm" (capture mode).
     pub insert_result: bool,
-    /// Default to running harnesses interactively in a detached tmux session
-    /// instead of capturing their output. Per-prompt `tmux` overrides this.
-    pub tmux: bool,
+    /// Default execution mode. Per-prompt `mode` pins a prompt regardless of
+    /// this default.
+    pub mode: LlmMode,
     pub timeout_secs: u64,
     pub harnesses: Vec<Harness>,
     pub prompts: Vec<Prompt>,
@@ -42,7 +56,7 @@ impl Default for LlmConfig {
             default_harness: "claude".into(),
             copy_result: true,
             insert_result: true,
-            tmux: false,
+            mode: LlmMode::Capture,
             timeout_secs: 120,
             harnesses: Vec::new(),
             prompts: Vec::new(),
@@ -88,10 +102,11 @@ pub struct Prompt {
     /// Always open the composed prompt in `$EDITOR` before sending.
     #[serde(default)]
     pub edit_before_send: bool,
-    /// Run interactively in a detached tmux session instead of capturing
-    /// output. Unset = the `[llm]` `tmux` default.
+    /// Pin this prompt's execution mode. Unset = the `[llm]` `mode` default.
+    /// A pinned mode wins over runtime toggles (a `capture` prompt never runs
+    /// in a background tmux session).
     #[serde(default)]
-    pub tmux: Option<bool>,
+    pub mode: Option<LlmMode>,
     /// Per-prompt override of the `[llm]` `copy_result` default.
     #[serde(default)]
     pub copy_result: Option<bool>,
@@ -148,9 +163,17 @@ impl LlmConfig {
             .with_context(|| format!("no such llm prompt: {id}"))
     }
 
-    /// Whether this prompt should run in a tmux session by default.
-    pub fn wants_tmux(&self, prompt: &Prompt) -> bool {
-        prompt.tmux.unwrap_or(self.tmux)
+    /// Resolve the mode a run should use: an explicit prompt pin wins over
+    /// both the runtime `requested` override and the global default; the
+    /// runtime override wins over the default.
+    pub fn effective_mode(&self, prompt: &Prompt, requested: Option<LlmMode>) -> LlmMode {
+        prompt.mode.or(requested).unwrap_or(self.mode)
+    }
+
+    /// True when a runtime request conflicts with a prompt's pinned mode
+    /// (used by UIs to explain why a toggle was ignored).
+    pub fn mode_pinned_against(&self, prompt: &Prompt, requested: LlmMode) -> bool {
+        prompt.mode.is_some_and(|m| m != requested)
     }
 
     pub fn effective_copy(&self, prompt: &Prompt) -> bool {
@@ -418,7 +441,7 @@ pub fn run_prompt_blocking(
     entry: &Entry,
     prompt_id: &str,
     harness_id: Option<&str>,
-    tmux: Option<bool>,
+    mode: Option<LlmMode>,
 ) -> Result<LlmOutcome> {
     let llm = &config.llm;
     let prompt = llm.prompt(prompt_id)?;
@@ -427,7 +450,7 @@ pub fn run_prompt_blocking(
         .unwrap_or(&llm.default_harness);
     let harness = llm.harness(harness_id)?;
     let composed = compose_for(prompt, entry)?;
-    if tmux.unwrap_or_else(|| llm.wants_tmux(prompt)) {
+    if llm.effective_mode(prompt, mode) == LlmMode::Tmux {
         let session = run_in_tmux(&harness, &composed, entry.id)?;
         return Ok(LlmOutcome {
             entry_id: None,
@@ -561,7 +584,7 @@ mod tests {
                     categories: vec![],
                     harness: None,
                     edit_before_send: false,
-                    tmux: None,
+                    mode: None,
                     copy_result: None,
                     insert_result: None,
                 },
@@ -572,7 +595,7 @@ mod tests {
                     categories: vec!["code".into()],
                     harness: None,
                     edit_before_send: false,
-                    tmux: None,
+                    mode: None,
                     copy_result: None,
                     insert_result: None,
                 },
@@ -596,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn tmux_default_and_prompt_override() {
+    fn mode_resolution_pin_beats_request_beats_default() {
         let mut cfg = LlmConfig::default();
         let mut p = Prompt {
             id: "x".into(),
@@ -605,15 +628,27 @@ mod tests {
             categories: vec![],
             harness: None,
             edit_before_send: false,
-            tmux: None,
+            mode: None,
             copy_result: None,
             insert_result: None,
         };
-        assert!(!cfg.wants_tmux(&p));
-        cfg.tmux = true;
-        assert!(cfg.wants_tmux(&p));
-        p.tmux = Some(false);
-        assert!(!cfg.wants_tmux(&p));
+        // default
+        assert_eq!(cfg.effective_mode(&p, None), LlmMode::Capture);
+        cfg.mode = LlmMode::Tmux;
+        assert_eq!(cfg.effective_mode(&p, None), LlmMode::Tmux);
+        // runtime request beats default
+        assert_eq!(
+            cfg.effective_mode(&p, Some(LlmMode::Capture)),
+            LlmMode::Capture
+        );
+        // prompt pin beats both — a capture-pinned prompt can't go tmux
+        p.mode = Some(LlmMode::Capture);
+        assert_eq!(
+            cfg.effective_mode(&p, Some(LlmMode::Tmux)),
+            LlmMode::Capture
+        );
+        assert!(cfg.mode_pinned_against(&p, LlmMode::Tmux));
+        assert!(!cfg.mode_pinned_against(&p, LlmMode::Capture));
     }
 
     #[test]

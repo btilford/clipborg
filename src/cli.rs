@@ -146,10 +146,10 @@ enum Command {
         /// Open the composed prompt in $EDITOR before sending
         #[arg(long)]
         edit: bool,
-        /// Run the harness interactively in a new detached tmux session
-        /// (no output capture; overrides config)
-        #[arg(long)]
-        tmux: bool,
+        /// Execution mode: capture (grab output) or tmux (interactive
+        /// detached session). A prompt with a pinned `mode` in config wins.
+        #[arg(long, value_enum)]
+        mode: Option<crate::llm::LlmMode>,
         /// Print the output instead of inserting/copying it
         #[arg(long)]
         stdout: bool,
@@ -399,7 +399,7 @@ pub fn run() -> Result<()> {
             prompt,
             harness,
             edit,
-            tmux,
+            mode,
             stdout,
             list,
             json,
@@ -433,7 +433,14 @@ pub fn run() -> Result<()> {
             if edit || p.edit_before_send {
                 composed = crate::editing::edit_in_editor(&composed)?;
             }
-            if tmux || (!stdout && config.llm.wants_tmux(p)) {
+            // --stdout always captures (printing is the point); otherwise the
+            // prompt pin > --mode > [llm] default resolution applies.
+            let effective = if stdout {
+                crate::llm::LlmMode::Capture
+            } else {
+                config.llm.effective_mode(p, mode)
+            };
+            if effective == crate::llm::LlmMode::Tmux {
                 let session = crate::llm::run_in_tmux(&h, &composed, e.id)?;
                 eprintln!("llm: started tmux session {session} (tmux attach -t {session})");
                 return Ok(());
