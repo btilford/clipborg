@@ -175,6 +175,9 @@ timeout_secs    = 120
 #[[llm.harnesses]]
 #id = "hermes"
 #argv = ["hermes", "--prompt", "{prompt}"]
+#argv_tmux = ["hermes"]         # alternate argv for interactive tmux runs;
+                                # builtin claude uses `claude` (interactive)
+                                # instead of `claude -p` (print-and-exit)
 
 # Prompt files are markdown; a {content} placeholder is substituted in
 # place, otherwise the entry content is appended after a `---` separator.
@@ -187,6 +190,8 @@ timeout_secs    = 120
 #harness = "claude"              # optional override
 #edit_before_send = false        # open composed prompt in $EDITOR first
 #tmux = false                    # run interactively in a tmux session
+#copy_result = true              # per-prompt override of the [llm] default
+#insert_result = true            # per-prompt override of the [llm] default
 ```
 
 In tmux mode the composed prompt is substituted into the argv (`{prompt}`) or

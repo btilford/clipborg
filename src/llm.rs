@@ -63,6 +63,11 @@ pub struct Harness {
     /// argv template. An element containing `{prompt}` switches delivery from
     /// stdin to argv substitution.
     pub argv: Vec<String>,
+    /// argv used for interactive tmux runs, when the capture argv is wrong for
+    /// a live session (e.g. `claude -p` prints and exits — tmux mode wants
+    /// plain `claude` so the session stays interactive). Unset = `argv`.
+    #[serde(default)]
+    pub argv_tmux: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,6 +92,12 @@ pub struct Prompt {
     /// output. Unset = the `[llm]` `tmux` default.
     #[serde(default)]
     pub tmux: Option<bool>,
+    /// Per-prompt override of the `[llm]` `copy_result` default.
+    #[serde(default)]
+    pub copy_result: Option<bool>,
+    /// Per-prompt override of the `[llm]` `insert_result` default.
+    #[serde(default)]
+    pub insert_result: Option<bool>,
 }
 
 fn builtin_harnesses() -> Vec<Harness> {
@@ -95,11 +106,15 @@ fn builtin_harnesses() -> Vec<Harness> {
             id: "claude".into(),
             label: Some("Claude CLI".into()),
             argv: vec!["claude".into(), "-p".into()],
+            // `claude "<prompt>"` opens an interactive session seeded with the
+            // prompt; `claude -p` would print once and kill the tmux session.
+            argv_tmux: Some(vec!["claude".into()]),
         },
         Harness {
             id: "opencode".into(),
             label: Some("opencode".into()),
             argv: vec!["opencode".into(), "run".into(), "{prompt}".into()],
+            argv_tmux: None,
         },
     ]
 }
@@ -138,6 +153,14 @@ impl LlmConfig {
         prompt.tmux.unwrap_or(self.tmux)
     }
 
+    pub fn effective_copy(&self, prompt: &Prompt) -> bool {
+        prompt.copy_result.unwrap_or(self.copy_result)
+    }
+
+    pub fn effective_insert(&self, prompt: &Prompt) -> bool {
+        prompt.insert_result.unwrap_or(self.insert_result)
+    }
+
     /// Prompts whose `categories` match this entry's category, in config order.
     pub fn prompts_for(&self, entry: &Entry) -> Vec<&Prompt> {
         self.prompts
@@ -163,15 +186,17 @@ pub fn prompt_path(file: &str) -> Result<PathBuf> {
         .join(p))
 }
 
-/// Compose the final prompt: if the template references `{content}` (or any
-/// other action placeholder), substitute in place; otherwise append the entry
-/// content after a separator so plain prompt files need no placeholders.
+/// Compose the final prompt. All action placeholders ({content}, {path},
+/// {url}, {id}, ...) are substituted; if the template doesn't consume
+/// `{content}` itself, the entry content is appended after a separator so
+/// plain prompt files need no placeholders.
 pub fn compose(template: &str, entry: &Entry) -> String {
+    let rendered = crate::actions::render_one(template, entry);
     if template.contains("{content}") {
-        crate::actions::render_one(template, entry)
+        rendered
     } else {
         let content = entry.content.clone().unwrap_or_else(|| entry.preview.clone());
-        format!("{}\n\n---\n\n{}", template.trim_end(), content)
+        format!("{}\n\n---\n\n{}", rendered.trim_end(), content)
     }
 }
 
@@ -281,7 +306,8 @@ fn interactive_argv(argv: &[String], prompt: &str) -> Vec<String> {
 /// (The prompt does appear in the session's command line, unlike the
 /// stdin-delivery capture path.)
 pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<String> {
-    let rendered = interactive_argv(&harness.argv, prompt);
+    let argv = harness.argv_tmux.as_deref().unwrap_or(&harness.argv);
+    let rendered = interactive_argv(argv, prompt);
     if rendered.is_empty() {
         bail!("llm harness has an empty argv");
     }
@@ -331,10 +357,14 @@ pub struct LlmOutcome {
 
 /// Route harness output on the caller's thread (DB writes stay off worker
 /// threads — `rusqlite::Connection` is not `Sync`). Empty output is a no-op.
+/// `insert`/`copy` are the effective flags (per-prompt override or `[llm]`
+/// default) — resolved by the caller because the prompt isn't in scope here.
 pub fn route_result(
     conn: &rusqlite::Connection,
     config: &crate::config::Config,
     output: &str,
+    insert: bool,
+    copy: bool,
 ) -> Result<LlmOutcome> {
     let text = output.trim();
     if text.is_empty() {
@@ -347,8 +377,7 @@ pub fn route_result(
     if text.len() > config.storage.max_text_bytes {
         bail!("llm output exceeds max_text_bytes");
     }
-    let llm = &config.llm;
-    let entry_id = if llm.insert_result {
+    let entry_id = if insert {
         let entry = crate::db::NewEntry {
             hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
             kind: "text".into(),
@@ -367,7 +396,7 @@ pub fn route_result(
     } else {
         None
     };
-    let copied = if llm.copy_result {
+    let copied = if copy {
         crate::copyback::copy_text(text)?;
         true
     } else {
@@ -413,7 +442,13 @@ pub fn run_prompt_blocking(
         Duration::from_secs(llm.timeout_secs),
         &cancel,
     )?;
-    route_result(conn, config, &output)
+    route_result(
+        conn,
+        config,
+        &output,
+        llm.effective_insert(prompt),
+        llm.effective_copy(prompt),
+    )
 }
 
 #[cfg(test)]
@@ -527,6 +562,8 @@ mod tests {
                     harness: None,
                     edit_before_send: false,
                     tmux: None,
+                    copy_result: None,
+                    insert_result: None,
                 },
                 Prompt {
                     id: "code-only".into(),
@@ -536,6 +573,8 @@ mod tests {
                     harness: None,
                     edit_before_send: false,
                     tmux: None,
+                    copy_result: None,
+                    insert_result: None,
                 },
             ],
             ..Default::default()
@@ -567,6 +606,8 @@ mod tests {
             harness: None,
             edit_before_send: false,
             tmux: None,
+            copy_result: None,
+            insert_result: None,
         };
         assert!(!cfg.wants_tmux(&p));
         cfg.tmux = true;
@@ -582,6 +623,7 @@ mod tests {
                 id: "claude".into(),
                 label: None,
                 argv: vec!["my-claude".into()],
+                argv_tmux: None,
             }],
             ..Default::default()
         };

@@ -448,13 +448,22 @@ pub fn run() -> Result<()> {
             if stdout {
                 print!("{output}");
             } else {
-                let outcome = crate::llm::route_result(&conn, &config, &output)?;
+                let outcome = crate::llm::route_result(
+                    &conn,
+                    &config,
+                    &output,
+                    config.llm.effective_insert(p),
+                    config.llm.effective_copy(p),
+                )?;
                 match outcome.entry_id {
                     Some(id) => eprintln!(
                         "llm: inserted #{id}{}",
                         if outcome.copied { " (copied)" } else { "" }
                     ),
                     None if outcome.copied => eprintln!("llm: copied"),
+                    None if !config.llm.effective_insert(p) && !config.llm.effective_copy(p) => {
+                        eprintln!("llm: done (insert/copy disabled — use --stdout to see output)")
+                    }
                     None => eprintln!("llm: empty output, nothing to do"),
                 }
             }

@@ -76,6 +76,10 @@ enum Mode {
         /// Setting this makes the worker kill the child within ~50ms.
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         started: std::time::Instant,
+        /// Effective routing flags (per-prompt override or `[llm]` default),
+        /// resolved at launch — the prompt itself isn't kept around.
+        insert_result: bool,
+        copy_result: bool,
     },
 }
 
@@ -524,24 +528,32 @@ fn run_app(
         // A finished llm run comes back via the channel, not a key event — check it
         // every tick. Two-step (peek, then handle) because routing the result needs
         // `app.mode` reassigned, which can't happen while `rx` is still borrowed.
-        let llm_result = if let Mode::LlmRunning { rx, .. } = &app.mode {
+        let llm_result = if let Mode::LlmRunning {
+            rx,
+            insert_result,
+            copy_result,
+            ..
+        } = &app.mode
+        {
+            let flags = (*insert_result, *copy_result);
             match rx.try_recv() {
-                Ok(r) => Some(Some(r)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                Ok(r) => Some((Some(r), flags)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((None, flags)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             }
         } else {
             None
         };
-        if let Some(result) = llm_result {
+        if let Some((result, (insert, copy))) = llm_result {
             app.mode = Mode::Normal;
             match result {
-                Some(Ok(output)) => match crate::llm::route_result(conn, config, &output) {
+                Some(Ok(output)) => match crate::llm::route_result(conn, config, &output, insert, copy) {
                     Ok(outcome) => {
                         app.status = match outcome.entry_id {
                             Some(id) if outcome.copied => format!("llm: #{id} inserted (copied)"),
                             Some(id) => format!("llm: #{id} inserted"),
                             None if outcome.copied => "llm: copied".into(),
+                            None if !insert && !copy => "llm: done (insert/copy disabled)".into(),
                             None => "llm: empty output".into(),
                         };
                         app.reload(conn)?;
@@ -1171,10 +1183,12 @@ fn start_llm_run(
         ));
     });
     app.mode = Mode::LlmRunning {
-        label: prompt.label,
+        label: prompt.label.clone(),
         rx,
         cancel,
         started: std::time::Instant::now(),
+        insert_result: app.llm.effective_insert(&prompt),
+        copy_result: app.llm.effective_copy(&prompt),
     };
     Ok(())
 }
