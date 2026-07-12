@@ -199,6 +199,41 @@ pub fn builtin_actions() -> Vec<Action> {
             mode: Terminal,
             cwd: None,
         },
+        // -- text (and code, where noted) --
+        Action {
+            id: "web-search".into(),
+            label: "Web search".into(),
+            categories: vec!["text".into()],
+            template: vec![
+                "xdg-open".into(),
+                "https://duckduckgo.com/?q={content_urlenc}".into(),
+            ],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "save-file".into(),
+            label: "Save to ~/Downloads".into(),
+            categories: vec!["text".into(), "code".into()],
+            template: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '%s' \"$1\" > \"$HOME/Downloads/clipvault-$(date +%Y%m%d-%H%M%S).txt\""
+                    .into(),
+                "save-file".into(),
+                "{content}".into(),
+            ],
+            mode: Exec,
+            cwd: None,
+        },
+        Action {
+            id: "copy-codeblock".into(),
+            label: "Copy as markdown code block".into(),
+            categories: vec!["text".into(), "code".into()],
+            template: vec!["```\n{content}\n```".into()],
+            mode: Copy,
+            cwd: None,
+        },
         // -- image --
         Action {
             id: "open-image".into(),
@@ -256,7 +291,7 @@ fn expand_tilde(s: &str) -> String {
 
 /// Best-effort filesystem path for an entry: the image file, the first
 /// uri-list entry, the file-path content itself, or nvim-hook metadata.
-fn entry_path(e: &Entry) -> Option<String> {
+pub(crate) fn entry_path(e: &Entry) -> Option<String> {
     match e.category.as_str() {
         "image" => e.image_path.clone(),
         "files" => e
@@ -291,12 +326,28 @@ fn entry_basename(dir: &str) -> String {
         .unwrap_or_else(|| "session".into())
 }
 
+/// Percent-encode for safe embedding in a URL query value (RFC 3986
+/// unreserved characters pass through, everything else becomes %XX bytes).
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let content = e.content.clone().unwrap_or_default();
     let path = entry_path(e).unwrap_or_default();
     let dir = entry_dir(e);
     let basename = entry_basename(&dir);
     template
+        .replace("{content_urlenc}", &urlencode(&content))
         .replace("{content}", &content)
         .replace("{url}", &content)
         .replace("{path}", &path)
@@ -405,6 +456,29 @@ mod tests {
         let e = entry("files", Some("file:///tmp/a.txt\nfile:///tmp/b.txt"));
         assert_eq!(entry_path(&e).unwrap(), "/tmp/a.txt");
         assert_eq!(entry_dir(&e), "/tmp");
+    }
+
+    #[test]
+    fn text_entries_have_actions() {
+        let actions = builtin_actions();
+        let e = entry("text", Some("some plain prose"));
+        let ids: Vec<&str> = applicable(&actions, &e)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert!(ids.contains(&"web-search"));
+        assert!(ids.contains(&"save-file"));
+        assert!(ids.contains(&"copy-codeblock"));
+    }
+
+    #[test]
+    fn urlencode_query() {
+        let e = entry("text", Some("rust ratatui & 100% jazz?"));
+        let rendered = render_one("https://duckduckgo.com/?q={content_urlenc}", &e);
+        assert_eq!(
+            rendered,
+            "https://duckduckgo.com/?q=rust%20ratatui%20%26%20100%25%20jazz%3F"
+        );
     }
 
     #[test]

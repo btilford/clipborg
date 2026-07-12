@@ -22,6 +22,9 @@ replacement with richer metadata and management tooling.
   password-manager clipboard offers are always skipped.
 - Full management CLI: list/search/filter, get, copy-back, edit, pin/unpin,
   delete (by id/app/category/kind/age/regex/query), prune.
+- Per-category actions (open in browser, edit file, tmux session, curl,
+  web search, save to file, markdown code block, ...) plus user-defined
+  `[[actions]]` in config — `{content_urlenc}` is available for URL templates.
 - `clipvault insert` for external sources (nvim `TextYankPost` hook) with
   filetype/register/line-range metadata.
 - LLM prompt actions: pipe an entry through a configurable harness (claude
@@ -125,7 +128,12 @@ Launch the TUI:
 clipvault tui
 ```
 
-In the TUI, `i` opens the LLM prompt picker for the selected entry; a spinner
+In the TUI, `e` edits an entry's *source* — the file a file-path/files entry
+points at, or the originating file recorded by the nvim yank hook — while `E`
+edits the stored clipboard content itself (temp file, written back to the
+db). Entries with no on-disk source fall back to content editing on `e`.
+
+`i` opens the LLM prompt picker for the selected entry; a spinner
 runs in the status line while the harness works and `Esc` cancels it. `t` in
 the picker starts the harness interactively in a detached tmux session
 instead (attach with the session name shown in the status line).

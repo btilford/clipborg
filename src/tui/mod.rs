@@ -505,7 +505,7 @@ fn run_app(
             ..Default::default()
         },
         status:
-            "j/k move  t tree  Tab detail (^d/^u page)  /search  f filter  Enter copy  p/s/u pin  e edit  d delete  D bulk-delete  q quit"
+            "j/k move  t tree  Tab detail (^d/^u page)  /search  f filter  Enter copy  p/s/u pin  e/E edit  d delete  D bulk-delete  q quit"
                 .into(),
         all_actions: config.all_actions(),
         llm: config.llm.clone(),
@@ -715,29 +715,36 @@ fn run_app(
                         }
                     }
                 }
+                // e: edit the entry's *source* — the file it points at (file-path
+                // and files entries, nvim-yank file metadata). Entries with no
+                // on-disk source fall back to editing the stored content, which is
+                // what E always does.
                 KeyCode::Char('e') if app.focus == Pane::List => {
-                    if let Some(e) = app.selected_entry() {
-                        if e.kind != "text" && e.kind != "files" {
-                            app.status = format!("cannot edit {} entries", e.kind);
-                        } else {
-                            let id = e.id;
-                            let current = e.content.clone().unwrap_or_default();
+                    let src = app.selected_entry().and_then(|e| {
+                        if e.kind == "image" {
+                            return None; // don't open image bytes in $EDITOR
+                        }
+                        crate::actions::entry_path(e)
+                            .filter(|p| std::path::Path::new(p).exists())
+                    });
+                    match src {
+                        Some(path) => {
                             disable_raw_mode()?;
                             execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                            let edit_result = editing::edit_in_editor(&current);
+                            let res = editing::open_in_editor(&path);
                             enable_raw_mode()?;
                             execute!(terminal.backend_mut(), EnterAlternateScreen)?;
                             terminal.clear()?;
-                            match edit_result {
-                                Ok(new_content) => {
-                                    db::edit_content(conn, id, &new_content)?;
-                                    app.status = format!("edited #{id}");
-                                    app.reload(conn)?;
-                                }
-                                Err(e) => app.status = format!("edit failed: {e:#}"),
+                            match res {
+                                Ok(()) => app.status = format!("edited {path}"),
+                                Err(err) => app.status = format!("edit failed: {err:#}"),
                             }
                         }
+                        None => edit_entry_content(terminal, &mut app, conn)?,
                     }
+                }
+                KeyCode::Char('E') if app.focus == Pane::List => {
+                    edit_entry_content(terminal, &mut app, conn)?;
                 }
                 KeyCode::Char('d') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
@@ -1059,6 +1066,40 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str) {
             }
         }
     }
+}
+
+/// Edit an entry's stored content in `$EDITOR` (temp file + write-back to the
+/// db). The `E` binding, and the fallback for `e` when an entry has no on-disk
+/// source file.
+fn edit_entry_content(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    conn: &Connection,
+) -> Result<()> {
+    let Some(e) = app.selected_entry() else {
+        return Ok(());
+    };
+    if e.kind != "text" && e.kind != "files" {
+        app.status = format!("cannot edit {} entries", e.kind);
+        return Ok(());
+    }
+    let id = e.id;
+    let current = e.content.clone().unwrap_or_default();
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let edit_result = editing::edit_in_editor(&current);
+    enable_raw_mode()?;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    match edit_result {
+        Ok(new_content) => {
+            db::edit_content(conn, id, &new_content)?;
+            app.status = format!("edited #{id}");
+            app.reload(conn)?;
+        }
+        Err(e) => app.status = format!("edit failed: {e:#}"),
+    }
+    Ok(())
 }
 
 /// Compose the prompt (with an optional `$EDITOR` hop), resolve the harness, and
@@ -1563,7 +1604,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
 fn draw_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     f.render_widget(
         Paragraph::new(
-            "hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit  i llm  d/D delete  q quit",
+            "hjkl/za/zR/zM tree  t view  Tab detail (^d/^u ^f/^b g/G page)  R registers  /search  f filter  Enter copy  p/s/u pin  e edit-src E edit-text  i llm  d/D delete  q quit",
         )
         .style(Style::default().fg(theme.subtext)),
         area,
