@@ -387,10 +387,34 @@ fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // setsid: drop the controlling terminal, not just the stdio fds. Without it
+    // an xdg-open handler that is a terminal app (helix, nvim, ...) re-opens
+    // /dev/tty and fights the TUI for the screen — inside a tmux popup it also
+    // holds the popup pty so the popup can never close. Detached, such a
+    // handler fails fast instead, and the grace check below surfaces that.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
     if let Some(cwd) = cwd {
         cmd.current_dir(expand_tilde(&render_one(cwd, entry)));
     }
-    cmd.spawn().with_context(|| format!("spawning {program}"))?;
+    let mut child = cmd.spawn().with_context(|| format!("spawning {program}"))?;
+    // Fire-and-forget, but give it a ~300ms grace window: a handler that dies
+    // immediately (bad path, terminal-only app with no terminal) gets reported
+    // instead of silently doing nothing. Anything still running is fine.
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("{program} exited immediately with {status}");
+            }
+            return Ok(());
+        }
+    }
     Ok(())
 }
 
@@ -456,6 +480,37 @@ mod tests {
         let e = entry("files", Some("file:///tmp/a.txt\nfile:///tmp/b.txt"));
         assert_eq!(entry_path(&e).unwrap(), "/tmp/a.txt");
         assert_eq!(entry_dir(&e), "/tmp");
+    }
+
+    #[test]
+    fn exec_action_reports_immediate_failure() {
+        let a = Action {
+            id: "boom".into(),
+            label: "Boom".into(),
+            categories: vec![],
+            template: vec!["sh".into(), "-c".into(), "exit 3".into()],
+            mode: ActionMode::Exec,
+            cwd: None,
+        };
+        let e = entry("text", Some("x"));
+        let err = run(&a, &e).unwrap_err();
+        assert!(format!("{err:#}").contains("exited immediately"), "{err:#}");
+    }
+
+    #[test]
+    fn exec_action_long_running_is_fire_and_forget() {
+        let a = Action {
+            id: "slowok".into(),
+            label: "Slow".into(),
+            categories: vec![],
+            template: vec!["sleep".into(), "2".into()],
+            mode: ActionMode::Exec,
+            cwd: None,
+        };
+        let e = entry("text", Some("x"));
+        let t = std::time::Instant::now();
+        run(&a, &e).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
