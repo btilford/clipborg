@@ -721,6 +721,14 @@ impl App {
 }
 
 pub fn run(conn: &Connection, config: &Config) -> Result<()> {
+    // Ask any `discover = true` provider for its models while the user is still
+    // reading the list — the backend picker draws from the cache, so it must
+    // never be the thing that waits on a GET.
+    {
+        let llm = config.llm.clone();
+        std::thread::spawn(move || llm.refresh_discovered());
+    }
+
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;

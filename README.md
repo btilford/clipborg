@@ -35,7 +35,8 @@ replacement with richer metadata and management tooling.
   **api** provider (`[[llm.providers]]`, `anthropic` or `openai`-shaped — the
   latter is also what Ollama, llama.cpp and vLLM serve) is one HTTPS request —
   the right shape for a question: the answer streams in token by token instead
-  of arriving all at once at the end. A prompt picks one with `harness = ` or
+  of arriving all at once at the end. A provider either lists its `models` or
+  sets `discover = true` and is asked for them. A prompt picks one with `harness = ` or
   `api = "provider/model"`; `h` overrides it for a single run.
   CLI (`clipborg llm`), TUI (`i`), and IPC (`llm_stream` for the streamed
   answer, `llm` for tmux runs, plus `llm_prompts`, `llm_backends`,

@@ -143,8 +143,20 @@ id = "local"
 kind = "openai"
 base_url = "http://localhost:11434/v1"
 api_key = "not-needed"       # Ollama ignores it, but the field is not optional
-models = ["qwen2.5-coder", "llama3.2"]
-model = "qwen2.5-coder"
+# Ask the provider what it can run (GET .../models) instead of listing it here —
+# which is what you want for Ollama, where the list is "whatever I've pulled" and a
+# hand-maintained copy goes stale the first time you `ollama pull` anything.
+#
+# Mutually exclusive with `models`: a provider either lists its models or asks for
+# them, and setting both is an error at startup. The tradeoff is that a discovered
+# model can't be checked at load, so a typo'd `api = "local/qwen"` shows up as the
+# provider's 404 on the run rather than as a startup error.
+#
+# The list is fetched in the background at startup and cached for the process, so
+# it never sits on the render path. Before the first fetch lands, this provider
+# offers only its pinned `model` (below) — or nothing, if it has none.
+discover = true
+model = "qwen2.5-coder"      # default for this provider; unset = the first discovered
 
 [[llm.prompts]]
 id = "explain"

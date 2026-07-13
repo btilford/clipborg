@@ -51,6 +51,65 @@ fn request_body(target: &ApiTarget, prompt: &str) -> serde_json::Value {
     }
 }
 
+/// Ask a provider which models it can run. Both kinds answer the same shape —
+/// `GET .../models` → `{"data": [{"id": …}]}` — which is also what Ollama and
+/// vLLM serve, so a local provider lists whatever has actually been pulled.
+///
+/// Ids only. A display name is the provider's opinion about presentation, and
+/// the id is the one thing a run needs.
+pub fn fetch_models(provider: &super::Provider, timeout: Duration) -> Result<Vec<String>> {
+    let base = provider.base_url().trim_end_matches('/');
+    let url = match provider.kind {
+        ProviderKind::Anthropic => format!("{base}/v1/models"),
+        ProviderKind::Openai => format!("{base}/models"),
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let request = match provider.kind {
+        ProviderKind::Anthropic => agent
+            .get(&url)
+            .header("x-api-key", &provider.api_key)
+            .header("anthropic-version", "2023-06-01"),
+        ProviderKind::Openai => agent
+            .get(&url)
+            .header("authorization", &format!("Bearer {}", provider.api_key)),
+    };
+    let mut response = request
+        .call()
+        .with_context(|| format!("llm provider {}: listing models", provider.id))?;
+
+    let status = response.status();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .context("reading model list")?;
+    if !status.is_success() {
+        bail!(
+            "llm provider {} returned {} listing models: {}",
+            provider.id,
+            status.as_u16(),
+            super::excerpt(&body)
+        );
+    }
+    let v: serde_json::Value = serde_json::from_str(&body).context("parsing model list")?;
+    let models: Vec<String> = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|m| m.get("id")?.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if models.is_empty() {
+        bail!("llm provider {} listed no models", provider.id);
+    }
+    Ok(models)
+}
+
 fn endpoint(target: &ApiTarget) -> String {
     let base = target.provider.base_url().trim_end_matches('/');
     match target.provider.kind {
@@ -236,6 +295,7 @@ mod tests {
                 kind,
                 base_url: None,
                 api_key: "k".into(),
+                discover: false,
                 models: vec!["m".into()],
                 model: None,
                 max_tokens: 1024,

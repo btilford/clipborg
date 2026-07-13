@@ -83,12 +83,27 @@ pub struct Provider {
     #[serde(default)]
     pub base_url: Option<String>,
     pub api_key: String,
-    /// Model ids the user maintains. clipborg ships no model table: a table
-    /// would be stale within a release, and a wrong id is a clear 404 from the
-    /// provider rather than a silent misroute.
+    /// Model ids the user maintains. clipborg ships no model table of its own: a
+    /// baked-in table would be stale within a release, and a wrong id is a clear
+    /// 404 from the provider rather than a silent misroute.
+    ///
+    /// Mutually exclusive with `discover` — a provider either lists its models
+    /// or asks the provider for them, and a config that does both is ambiguous
+    /// about which one is the truth. Rejected at load, like `api` with `harness`.
     #[serde(default)]
     pub models: Vec<String>,
-    /// Default model for this provider. Unset = the first of `models`.
+    /// Ask the provider what it can run (`GET .../models`) instead of listing it
+    /// here. The answer is cached per process and refreshed in the background at
+    /// startup, so it never sits on the render path — a picker draws from the
+    /// cache or, before the first refresh lands, from `model` alone.
+    ///
+    /// The honest tradeoff: a discovered model can't be checked at load, so a
+    /// typo'd `api = "local/qwen"` surfaces as the provider's 404 at run time
+    /// rather than as a startup error.
+    #[serde(default)]
+    pub discover: bool,
+    /// Default model for this provider. Unset = the first model it lists, or the
+    /// first it discovers.
     #[serde(default)]
     pub model: Option<String>,
     /// Output cap. Required by both wire formats; also the only backstop on a
@@ -101,6 +116,16 @@ fn default_max_tokens() -> u32 {
     4096
 }
 
+/// What `discover = true` providers have told us, this process. Not persisted:
+/// a cache on disk would need invalidating, and the answer is one cheap GET.
+static DISCOVERED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
+    std::sync::OnceLock::new();
+
+fn discovered_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    DISCOVERED.get_or_init(Default::default)
+}
+
 impl Provider {
     pub fn base_url(&self) -> &str {
         self.base_url.as_deref().unwrap_or(match self.kind {
@@ -109,12 +134,48 @@ impl Provider {
         })
     }
 
+    /// The models this provider offers *right now*, without going to the network:
+    /// the configured list, or whatever a discovery refresh has already cached.
+    /// Empty is a real answer — a discover provider nobody has asked yet.
+    pub fn known_models(&self) -> Vec<String> {
+        if !self.discover {
+            return self.models.clone();
+        }
+        discovered_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&self.id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Ask the provider what it can run and cache the answer. Best-effort by
+    /// design: a provider that is down or unreachable must not stop clipborg from
+    /// starting, so the caller logs and moves on.
+    pub fn refresh_models(&self, timeout: Duration) -> Result<Vec<String>> {
+        let models = api::fetch_models(self, timeout)?;
+        if let Ok(mut cache) = discovered_cache().lock() {
+            cache.insert(self.id.clone(), models.clone());
+        }
+        Ok(models)
+    }
+
     /// The model a run uses when the prompt named a provider but not a model.
-    pub fn default_model(&self) -> Result<&str> {
-        self.model
-            .as_deref()
-            .or_else(|| self.models.first().map(String::as_str))
-            .with_context(|| format!("llm provider {} has neither `model` nor `models`", self.id))
+    /// Network-free: a discover provider that has never been refreshed and has no
+    /// `model` pinned has no answer to give yet.
+    pub fn default_model(&self) -> Result<String> {
+        if let Some(m) = &self.model {
+            return Ok(m.clone());
+        }
+        self.known_models().first().cloned().with_context(|| {
+            if self.discover {
+                format!(
+                    "llm provider {} has discovered no models yet and pins no `model`",
+                    self.id
+                )
+            } else {
+                format!("llm provider {} has neither `model` nor `models`", self.id)
+            }
+        })
     }
 }
 
@@ -170,15 +231,15 @@ impl LlmConfig {
             })
             .collect();
         for provider in &self.providers {
-            let models: Vec<String> = if provider.models.is_empty() {
-                provider
-                    .default_model()
-                    .map(String::from)
-                    .into_iter()
-                    .collect()
-            } else {
-                provider.models.clone()
-            };
+            // Network-free: whatever the provider lists in config, or whatever a
+            // discovery refresh has already cached. A discover provider nobody has
+            // reached yet contributes only its pinned `model`, if it has one —
+            // which is the honest answer, not an excuse to block the picker on a
+            // GET while the user waits for it to open.
+            let mut models = provider.known_models();
+            if models.is_empty() {
+                models.extend(provider.default_model().ok());
+            }
             out.extend(models.into_iter().map(|model| BackendRef::Api {
                 provider: provider.id.clone(),
                 model,
@@ -350,6 +411,10 @@ impl LlmConfig {
 
     /// Resolve an `api` spec — `"provider"` or `"provider/model"` — to the
     /// provider and the model to send.
+    ///
+    /// May go to the network, but only in the one case that has no other answer:
+    /// a `discover` provider naming no model, on a run before any refresh has
+    /// landed. Everything else resolves from config or the cache.
     pub fn api_target(&self, spec: &str) -> Result<ApiTarget> {
         let (id, model) = match spec.split_once('/') {
             Some((id, model)) => (id, Some(model)),
@@ -358,17 +423,78 @@ impl LlmConfig {
         let provider = self.provider(id)?;
         let model = match model {
             Some(m) => {
-                if !provider.models.is_empty() && !provider.models.iter().any(|k| k == m) {
+                // A configured list is a closed set — a model that isn't in it is
+                // a typo, and saying so beats a 404. A discovered list is not: it
+                // can be stale or not yet fetched, so let the provider be the one
+                // to reject an id it doesn't have.
+                let known = provider.known_models();
+                if !provider.discover && !known.is_empty() && !known.iter().any(|k| k == m) {
                     bail!("llm provider {id} does not list model {m}");
                 }
                 m.to_string()
             }
-            None => provider.default_model()?.to_string(),
+            None => match provider.default_model() {
+                Ok(m) => m,
+                Err(e) if provider.discover => {
+                    // Nothing cached and no pin: this is the run that has to ask.
+                    provider
+                        .refresh_models(Duration::from_secs(self.timeout_secs))
+                        .with_context(|| format!("llm provider {id}: asking which models it has"))?;
+                    provider.default_model().map_err(|_| e)?
+                }
+                Err(e) => return Err(e),
+            },
         };
         Ok(ApiTarget {
             provider: provider.clone(),
             model,
         })
+    }
+
+    /// What `validate` can say about an `api` spec without a network round trip:
+    /// the provider exists, and — for a provider that lists its own models — the
+    /// spec names one it has. A discovered model can't be checked here, which is
+    /// the price of `discover = true`: that typo waits for the run.
+    fn check_api_spec(&self, spec: &str) -> Result<()> {
+        let (id, model) = match spec.split_once('/') {
+            Some((id, model)) => (id, Some(model)),
+            None => (spec, None),
+        };
+        let provider = self.provider(id)?;
+        if provider.discover {
+            return Ok(());
+        }
+        match model {
+            Some(m) if !provider.models.iter().any(|k| k == m) => {
+                bail!("llm provider {id} does not list model {m}")
+            }
+            Some(_) => Ok(()),
+            None => provider.default_model().map(|_| ()),
+        }
+    }
+
+    /// Ask every `discover` provider what it can run. Best-effort and off the
+    /// hot path: called on a background thread at startup, so a provider that is
+    /// down delays nothing and fails nothing — it just contributes no rows to the
+    /// picker until it answers.
+    pub fn refresh_discovered(&self) {
+        let timeout = Duration::from_secs(self.timeout_secs);
+        for provider in self.providers.iter().filter(|p| p.discover) {
+            match provider.refresh_models(timeout) {
+                // The provider id and the count, never a key and never a model
+                // list the user didn't ask to see.
+                Ok(models) => tracing::debug!(
+                    provider = provider.id,
+                    models = models.len(),
+                    "llm: discovered models"
+                ),
+                Err(e) => tracing::warn!(
+                    provider = provider.id,
+                    error = format!("{e:#}"),
+                    "llm: model discovery failed"
+                ),
+            }
+        }
     }
 
     /// Resolve the backend a run should use. An explicit runtime override wins
@@ -402,7 +528,18 @@ impl LlmConfig {
             if p.api_key.is_empty() {
                 bail!("llm provider {} has an empty api_key", p.id);
             }
-            p.default_model()?;
+            if p.discover && !p.models.is_empty() {
+                bail!(
+                    "llm provider {} sets both `models` and `discover`; it either lists its \
+                     models or asks the provider for them",
+                    p.id
+                );
+            }
+            // A discover provider legitimately knows nothing yet — its models
+            // arrive from the network, and config load must not go there.
+            if !p.discover {
+                p.default_model()?;
+            }
         }
         for prompt in &self.prompts {
             let Some(spec) = &prompt.api else { continue };
@@ -418,7 +555,7 @@ impl LlmConfig {
                     prompt.id
                 );
             }
-            self.api_target(spec)
+            self.check_api_spec(spec)
                 .with_context(|| format!("llm prompt {}", prompt.id))?;
         }
         Ok(())
@@ -1112,6 +1249,7 @@ mod tests {
             kind: ProviderKind::Anthropic,
             base_url: None,
             api_key: "sk-test".into(),
+            discover: false,
             models: vec!["claude-opus-4-8".into(), "claude-haiku-4-5".into()],
             model: None,
             max_tokens: 4096,
@@ -1196,6 +1334,89 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_a_provider_that_both_lists_and_discovers() {
+        let cfg = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                ..provider("local")
+            }],
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("discover"), "{err}");
+    }
+
+    /// A discover provider knows nothing at load — its models come from the
+    /// network, and config load must not go there. So it validates with no
+    /// models, and an unverifiable model in a spec is accepted rather than
+    /// guessed at.
+    #[test]
+    fn a_discover_provider_validates_before_it_has_asked() {
+        let cfg = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                models: vec![],
+                model: None,
+                ..provider("local")
+            }],
+            prompts: vec![api_prompt("local/whatever-it-turns-out-to-have")],
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+    }
+
+    /// The flip side: a provider that lists its own models has a closed set, so a
+    /// model outside it is a typo and load is where to say so.
+    #[test]
+    fn a_listed_provider_still_rejects_an_unlisted_model() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![api_prompt("anthropic/gpt-4")],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    /// Before a refresh lands, a discover provider contributes only what it can
+    /// answer for: a pinned `model`, or nothing at all. It never blocks the
+    /// picker on a network call.
+    #[test]
+    fn backends_of_an_unrefreshed_discover_provider() {
+        let pinned = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                models: vec![],
+                model: Some("qwen2.5-coder".into()),
+                ..provider("local")
+            }],
+            ..Default::default()
+        };
+        let api: Vec<String> = pinned
+            .backends()
+            .iter()
+            .filter(|b| matches!(b, BackendRef::Api { .. }))
+            .map(|b| b.key())
+            .collect();
+        assert_eq!(api, vec!["local/qwen2.5-coder"]);
+
+        let bare = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                models: vec![],
+                model: None,
+                ..provider("local")
+            }],
+            ..Default::default()
+        };
+        assert!(
+            !bare
+                .backends()
+                .iter()
+                .any(|b| matches!(b, BackendRef::Api { .. }))
+        );
     }
 
     #[test]
