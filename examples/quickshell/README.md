@@ -7,28 +7,59 @@ socket — no shared state beyond `$XDG_RUNTIME_DIR/clipvault.sock`.
 
 Tested against **quickshell 0.3.0**.
 
-## Use it
+## Try it
 
-Put this directory on the QML import path, so `import Clipvault` resolves:
+[`example-shell/`](example-shell/) is a complete, runnable quickshell config that
+hosts nothing but this dialog. With the clipvault daemon running:
 
 ```sh
-QML_IMPORT_PATH=/path/to/clipvault/examples/quickshell qs
+QML_IMPORT_PATH=$PWD/examples/quickshell qs -p examples/quickshell/example-shell
+qs -p examples/quickshell/example-shell ipc call clipboard toggle
 ```
 
-(Export it from your compositor's environment instead if the shell is started by
-the session — Hyprland: `env = QML_IMPORT_PATH,/path/to/...`.)
+Four small files, and each one is a thing you'll need in your own shell:
 
-Then instantiate the dialog in your shell. It does not own its own visibility:
-you drive `shown`, and it asks to be dismissed via `closeRequested`.
+| File | What it's for |
+|---|---|
+| [`Clipboard.qml`](example-shell/Clipboard.qml) + [`qmldir`](example-shell/qmldir) | A singleton holding `shown`. The dialog doesn't own its visibility — you do. |
+| [`ClipboardHistory.qml`](example-shell/ClipboardHistory.qml) | **The customization point.** A wrapper that fills in state, screen, theme and decoration. |
+| [`shell.qml`](example-shell/shell.qml) | Loads the wrapper and exposes an `IpcHandler` so a keybind can toggle it. |
+
+## Add it to your own shell
+
+**1. Put this directory on the QML import path**, so `import Clipvault` resolves.
+From your compositor's environment, so any `qs` the session starts inherits it —
+Hyprland:
+
+```
+env = QML_IMPORT_PATH,/path/to/clipvault/examples/quickshell
+```
+
+**2. Wrap the dialog** in a component of your own (copy
+[`ClipboardHistory.qml`](example-shell/ClipboardHistory.qml) and edit). At minimum
+it needs state to be driven by:
 
 ```qml
-import Quickshell
 import Clipvault
 
+ClipboardDialog {
+    shown: Clipboard.shown              // your singleton
+    onCloseRequested: Clipboard.close() // Escape, click-away, action taken
+}
+```
+
+Everything else — `targetScreen`, `theme`, the effect hooks — is optional; see
+[Properties](#properties) below. Keeping your changes *in the wrapper* is the
+point: the dialog's behaviour, keys and IPC then arrive with `git pull` instead
+of being re-diffed by hand against a fork.
+
+**3. Load the wrapper from your shell, through a `LazyLoader`:**
+
+```qml
 ShellRoot {
-    ClipboardDialog {
-        shown: Clipboard.shown            // your own state singleton
-        onCloseRequested: Clipboard.close()
+    LazyLoader {
+        loading: true
+        source: "ClipboardHistory.qml"
     }
 
     IpcHandler {
@@ -38,8 +69,17 @@ ShellRoot {
 }
 ```
 
-`qs ipc call clipboard toggle` now opens the history — bind that to a key
-(Hyprland: `bind = SUPER, V, exec, qs ipc call clipboard toggle`).
+The `LazyLoader` is not ceremony. `import Clipvault` is a hard failure when the
+module isn't on the import path (a machine where you haven't cloned this repo,
+a typo'd env var), and a failed import inside an *inlined* component aborts the
+entire config — your bar, your launcher, everything. Inside a `LazyLoader` it
+costs you the dialog and nothing else.
+
+**4. Bind a key.** Hyprland:
+
+```
+bind = SUPER, V, exec, qs ipc call clipboard toggle
+```
 
 ## Properties
 
@@ -81,25 +121,22 @@ ClipboardDialog {
 }
 ```
 
-## Wrapping this from a dotfiles repo
+## Keeping it in dotfiles
 
-Keep this repo canonical and let your dotfiles hold only host glue — where the
-dialog shows, what drives it, how it's painted. A wrapper component that
-subclasses `ClipboardDialog` and fills in `shown`/`theme`/effects is enough; the
-dialog's behaviour, keys and IPC then arrive with `git pull` instead of being
-re-diffed by hand.
+If your shell is stow-managed dotfiles, the wrapper is the only file that belongs
+there; this repo stays canonical for the dialog itself. Two things learned doing
+exactly that:
 
-Two things that make this survive real machines:
+- **Make the import-path env idempotent.** `hyprctl reload` re-runs the Hyprland
+  config with the env it exported last time already set, so appending to
+  `QML_IMPORT_PATH` unconditionally stacks a duplicate copy on every reload. Check
+  before you append.
+- **Give the clone path an escape hatch** (an env var the session can override), so
+  a machine that keeps the checkout somewhere else — or doesn't have it at all —
+  degrades to "no clipboard dialog" instead of "no shell".
 
-- **Load the wrapper through a `LazyLoader`.** `import Clipvault` is a hard
-  failure if the clone isn't there, and a failed import in an inlined component
-  takes down the entire shell config. Inside a `LazyLoader` it only costs you the
-  dialog.
-- **Point `QML_IMPORT_PATH` at the clone from the session environment**, with an
-  escape hatch for machines that keep the checkout elsewhere.
-
-If something can't be expressed through the seams above, widen the seams here —
-don't fork the dialog back into your dotfiles.
+If something you need can't be expressed through the properties above, widen the
+seams here and send it upstream — don't fork the dialog back into your dotfiles.
 
 ## Keys
 
