@@ -29,6 +29,11 @@ use crate::theme::Theme;
 use appicon::IconMap;
 use crate::{copyback, editing};
 
+/// Wordmark for the list title and the help header. Once there's an app icon, it goes
+/// immediately left of this (a Nerd Font glyph plus a space) — every site that brands
+/// the UI renders `BRAND`, so prefixing it here covers all of them.
+const BRAND: &str = "clipborg";
+
 enum Mode {
     Normal,
     /// One-shot `z`-prefix chord (vim-style): next key resolves to za/zR/zM, else cancels.
@@ -2010,10 +2015,15 @@ STORAGE
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
-        .title(format!(
-            " clipborg {} — help (j/k ^d/^u scroll, Esc) ",
-            env!("CARGO_PKG_VERSION")
-        ));
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(BRAND, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" │ ", Style::default().fg(theme.border)),
+            Span::raw(format!(
+                "{} — help (j/k ^d/^u scroll, Esc) ",
+                env!("CARGO_PKG_VERSION")
+            )),
+        ]));
     f.render_widget(block, popup);
     f.render_widget(p.scroll((*scroll, 0)), inner);
 }
@@ -2098,17 +2108,23 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     // at the `limit` is reported as "500+" — it was truncated, and by how much doesn't matter.
     let capped = app.filter.limit == Some(app.entries.len() as u64);
     let total = format!("{}{}", app.entries.len(), if capped { "+" } else { "" });
-    let mut title = format!(
-        " clipborg — {} entries ({})",
+    let mut status = format!(
+        "{} entries ({})",
         total,
         if app.view == View::Tree { "tree" } else { "all" }
     );
     // No "(Esc clears)" here — the title is only ~half the screen wide and a long summary
     // would push it off the end. The footer advertises `Esc clear` whenever this is `Some`.
     if let Some(summary) = active_filter_summary(&app.filter, db::now()) {
-        title.push_str(&format!(" — {summary}"));
+        status.push_str(&format!(" — {summary}"));
     }
-    title.push(' ');
+    let title = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(BRAND, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(" │ ", Style::default().fg(theme.border)),
+        Span::raw(status),
+        Span::raw(" "),
+    ]);
     let border_color = if app.focus == Pane::List { theme.accent } else { theme.border };
     let list = List::new(items)
         .block(

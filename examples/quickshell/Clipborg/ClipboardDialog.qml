@@ -37,6 +37,9 @@ PanelWindow {
     /// exposing the same keys (bg, surface, surfaceOpacity, fg, subtext, accent,
     /// radius, pad, fontSize, fontUi, fontMono, animMed) to restyle.
     property var theme: Theme
+    /// App icon for the header wordmark, rendered immediately left of the name.
+    /// Left null, the header shows the wordmark alone.
+    property Component brandIcon: null
     /// Optional decoration hooks — each is instantiated with `anchors.fill`
     /// inside the relevant item. Left null, the dialog renders undecorated.
     property Component boxEffect: null      // inside the dialog frame (`boxItem`)
@@ -795,6 +798,42 @@ PanelWindow {
                     color: theme.accent
                 }
 
+                // Wordmark. `brandIcon` is the slot for an app icon once there is one —
+                // pass a component and it renders immediately left of the name; leave it
+                // null and the row simply collapses to the text.
+                Row {
+                    id: brand
+                    anchors.left: parent.left
+                    anchors.leftMargin: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 8
+
+                    Loader {
+                        sourceComponent: root.brandIcon
+                        active: root.brandIcon !== null
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    Text {
+                        text: "clipborg"
+                        color: theme.accent
+                        font.family: theme.fontUi
+                        font.pixelSize: theme.fontSize
+                        font.bold: true
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+
+                Rectangle {
+                    id: brandRule
+                    anchors.left: brand.right
+                    anchors.leftMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 1
+                    height: 18
+                    color: Qt.rgba(theme.subtext.r, theme.subtext.g, theme.subtext.b, 0.5)
+                }
+
                 Text {
                     id: countText
                     anchors.right: parent.right
@@ -808,9 +847,9 @@ PanelWindow {
 
                 TextField {
                     id: input
-                    anchors.left: parent.left
+                    anchors.left: brandRule.right
                     anchors.right: countText.left
-                    anchors.leftMargin: 14
+                    anchors.leftMargin: 12
                     anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     placeholderText: root.treeMode
