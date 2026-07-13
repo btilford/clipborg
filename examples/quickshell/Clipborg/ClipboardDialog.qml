@@ -76,9 +76,48 @@ PanelWindow {
     property string query: ""
     property var results: []
 
+    // ---- content-type tabs (Alt+[ / Alt+] / Alt+1-9, or click) ----
+    //
+    // This table mirrors the TUI's `TABS` (src/tui/mod.rs): same order, same category
+    // lists. The two front-ends are the same tool wearing different clothes, so a tab that
+    // exists in one exists in the other — adding a tab means adding it to both.
+    //
+    // `categories` is a comma-list the daemon's `list` op matches with `category IN (...)`.
+    // Some tabs span several: "images" means a pasted bitmap *and* a path to an image file,
+    // which are different categories but the same thing to a user.
+    //
+    // The registers tab is the odd one out: nvim registers are not clipboard entries and
+    // never will be, so it queries a different op entirely (see runQuery).
+    readonly property var tabs: [
+        { label: "all",         categories: "",                 byHost: false, registers: false },
+        { label: "📝 text",     categories: "text",             byHost: false, registers: false },
+        { label: "💻 code",     categories: "code",             byHost: false, registers: false },
+        { label: "🔗 urls",     categories: "url",              byHost: true,  registers: false },
+        { label: "🖼 images",   categories: "image,image-path", byHost: false, registers: false },
+        { label: "🗂 files",    categories: "files,file-path",  byHost: false, registers: false },
+        { label: "🎨 colors",   categories: "color",            byHost: false, registers: false },
+        { label: "✉ emails",    categories: "email",            byHost: false, registers: false },
+        { label: "⌨ registers", categories: "",                 byHost: false, registers: true }
+    ]
+    property int tabIndex: 0
+    readonly property var tab: root.tabs[root.tabIndex]
+
+    function switchTab(i) {
+        if (i < 0 || i >= root.tabs.length || i === root.tabIndex)
+            return;
+        root.tabIndex = i;
+        root.collapsed = {};
+        root.bulkSelected = {};
+        list.currentIndex = 0;
+        root.runQuery();
+    }
+
     // Tree mode (app -> window -> item, Ctrl+T toggles): server-side group_by:"app"
     // clusters entries so headers are built in one pass; fold state is a plain JS
     // object keyed by app_class ("") or "app_class|||window_title" (window).
+    //
+    // On the urls tab it groups by site instead (group_by:"host"): every url came from the
+    // browser, so grouping them under it says nothing.
     property bool treeMode: false
     property var collapsed: ({})
     // Bulk-delete submode (Ctrl+Shift+X): freezes text input, Space toggles
@@ -164,6 +203,10 @@ PanelWindow {
     // surface never gains keyboard activation (Window.active stays false), which silently killed
     // all key input incl. Escape and, under the Exclusive grab, locked out the whole session.
     property var clipData: []
+    // Live nvim registers, from the `registers` op. Kept apart from clipData because they
+    // are not entries: they have no id, so nothing that acts on an entry (copy, pin,
+    // delete, actions, llm) applies to them.
+    property var registerData: []
     // FIFO of {kind, id?} descriptors — responses arrive in request order, so this
     // correlates them; "get" descriptors carry the requested id for stale-drop below.
     property var reqQueue: []
@@ -225,6 +268,9 @@ PanelWindow {
                 if (desc.kind === "list") {
                     root.clipData = msg.entries || [];
                     root.rebuild();
+                } else if (desc.kind === "registers") {
+                    root.registerData = msg.registers || [];
+                    root.rebuild();
                 } else if (desc.kind === "get") {
                     // late response after selection moved on — drop it
                     if (desc.id !== root.selectedId)
@@ -271,14 +317,25 @@ PanelWindow {
         root.socket.flush();
     }
     function runQuery() {
+        // Registers are queried live from a running nvim, not from the db — no search, no
+        // filters, nothing to group. An empty list just means no nvim is running.
+        if (root.tab.registers) {
+            sendReq({
+                kind: "registers"
+            }, {
+                op: "registers"
+            });
+            return;
+        }
         const q = root.query.trim();
         sendReq({
             kind: "list"
         }, {
             op: "list",
             query: q.length ? q : undefined,
+            category: root.tab.categories.length ? root.tab.categories : undefined,
             limit: 100,
-            group_by: root.treeMode ? "app" : undefined
+            group_by: root.treeMode ? (root.tab.byHost ? "host" : "app") : undefined
         });
     }
     function action(req) {
@@ -294,11 +351,40 @@ PanelWindow {
     property var previewEntry: null
     property int previewForId: -1
     onSelectedIdChanged: previewDebounce.restart()
+    // Register rows all have selectedId === -1, so moving between them never changes it —
+    // without this, the preview would stick on whichever register was selected first.
+    Connections {
+        target: list
+        function onCurrentIndexChanged() {
+            previewDebounce.restart();
+        }
+    }
     Timer {
         id: previewDebounce
         interval: 80
         repeat: false
         onTriggered: {
+            const row = root.results[list.currentIndex];
+            // A register is not an entry — there is nothing to `get`. The row already
+            // carries the full content, so the pane's shape is synthesized from it.
+            if (row && row.kind === "register") {
+                root.previewEntry = {
+                    id: -1,
+                    kind: "text",
+                    category: "register",
+                    content: row.content,
+                    preview: row.label,
+                    app_class: "nvim",
+                    window_title: "register  \"" + row.register,
+                    source: "nvim",
+                    pin_mode: "none",
+                    created_at: 0,
+                    last_used_at: 0,
+                    use_count: 0
+                };
+                root.previewForId = -1; // == selectedId for a register row, so the pane binds
+                return;
+            }
             if (root.selectedId < 0) {
                 root.previewEntry = null;
                 root.previewForId = -1;
@@ -617,10 +703,76 @@ PanelWindow {
             return idx;
         return Math.min(Math.max(idx + dir, 0), root.results.length - 1);
     }
+    // A live nvim register, as a row. No id: it isn't an entry, and Enter copies the text
+    // straight through `copy_text` rather than touching the db.
+    function registerRow(r) {
+        return {
+            kind: "register",
+            key: "reg:" + r.register,
+            label: r.preview,
+            sub: "register  \"" + r.register,
+            register: r.register,
+            content: r.content
+        };
+    }
+
+    // Hostname of a url, for the urls tab's site headers. Mirrors `categorize::host_of` in
+    // the daemon (scheme, userinfo, port and a leading `www.` all dropped) so the two
+    // front-ends agree on what counts as "the same site". Reads the preview, which always
+    // holds the head of the url — `list` payloads carry no content.
+    function hostOf(url) {
+        const at = (url || "").indexOf("://");
+        if (at < 0)
+            return null;
+        let authority = url.slice(at + 3).split(/[\/?#]/)[0];
+        if (!authority.length)
+            return null;
+        const cred = authority.lastIndexOf("@");
+        if (cred >= 0)
+            authority = authority.slice(cred + 1);
+        let host;
+        if (authority.startsWith("[")) {
+            // ipv6 literal: it ends at the bracket, anything after that is the port
+            const close = authority.indexOf("]");
+            host = close < 0 ? authority : authority.slice(0, close + 1);
+        } else {
+            const colon = authority.lastIndexOf(":");
+            const port = colon < 0 ? null : authority.slice(colon + 1);
+            host = (port !== null && /^\d*$/.test(port)) ? authority.slice(0, colon) : authority;
+        }
+        host = host.toLowerCase();
+        if (host.startsWith("www."))
+            host = host.slice(4);
+        return host.length ? host : null;
+    }
+    readonly property string noHost: "(no site)"
+
     function rebuild() {
         const prevItem = root.results[list.currentIndex];
         let out = [];
-        if (root.treeMode) {
+        if (root.tab.registers) {
+            for (const r of root.registerData)
+                out.push(root.registerRow(r));
+        } else if (root.treeMode && root.tab.byHost) {
+            // site -> url. One level, so no window-header equivalent.
+            let prevHost = null;
+            for (const c of root.clipData) {
+                const host = root.hostOf(c.preview) || root.noHost;
+                const key = "host:" + host;
+                if (key !== prevHost) {
+                    out.push({
+                        kind: "header-host",
+                        key: key,
+                        label: host,
+                        collapsed: !!root.collapsed[key]
+                    });
+                    prevHost = key;
+                }
+                if (root.collapsed[key])
+                    continue;
+                out.push(root.itemRow(c));
+            }
+        } else if (root.treeMode) {
             let prevApp = null;
             let prevWin = null;
             for (const c of root.clipData) {
@@ -681,7 +833,7 @@ PanelWindow {
         const item = root.results[list.currentIndex];
         if (!item)
             return;
-        if (item.kind === "header-app" || item.kind === "header-window") {
+        if (root.isHeader(item)) {
             if (!item.collapsed) {
                 root.collapsed[item.key] = true;
                 root.rebuild();
@@ -697,17 +849,23 @@ PanelWindow {
                     list.currentIndex = idx;
             }
         } else if (item.kind === "clip") {
-            const wKey = item.app_class + "|||" + item.window_title;
-            const idx = root.results.findIndex(r => r.kind === "header-window" && r.key === wKey);
+            // jump to the header this row sits under, whichever kind that is
+            const wKey = root.tab.byHost
+                ? "host:" + (root.hostOf(item.label) || root.noHost)
+                : item.app_class + "|||" + item.window_title;
+            const idx = root.results.findIndex(r => root.isHeader(r) && r.key === wKey);
             if (idx >= 0)
                 list.currentIndex = idx;
         }
+    }
+    function isHeader(r) {
+        return !!r && (r.kind === "header-app" || r.kind === "header-window" || r.kind === "header-host");
     }
     function expandOrInto() {
         const item = root.results[list.currentIndex];
         if (!item)
             return;
-        if (item.kind === "header-app" || item.kind === "header-window") {
+        if (root.isHeader(item)) {
             if (item.collapsed) {
                 delete root.collapsed[item.key];
                 root.rebuild();
@@ -725,8 +883,12 @@ PanelWindow {
     }
     function collapseAll() {
         const c = {};
-        for (const e of root.clipData)
-            c[e.app_class || ""] = true;
+        for (const e of root.clipData) {
+            if (root.tab.byHost)
+                c["host:" + (root.hostOf(e.preview) || root.noHost)] = true;
+            else
+                c[e.app_class || ""] = true;
+        }
         root.collapsed = c;
         root.rebuild();
     }
@@ -852,9 +1014,11 @@ PanelWindow {
                     anchors.leftMargin: 12
                     anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
-                    placeholderText: root.treeMode
+                    placeholderText: root.tab.registers
+                        ? "Live nvim registers  ·  Enter copies  ·  Alt+[ / Alt+] switch tab"
+                        : root.treeMode
                         ? "Clipboard (tree)  ·  Alt+H/L fold  ·  Alt+R/M all  ·  Ctrl+T flat  ·  Ctrl+Shift+X bulk delete"
-                        : "Search  ·  Enter copies  ·  Ctrl+A actions  ·  Ctrl+L llm  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin  ·  Tab preview"
+                        : "Search  ·  Enter copies  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+L llm  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin"
                     color: theme.fg
                     font.family: theme.fontMono
                     font.pixelSize: theme.fontSize
@@ -1080,7 +1244,23 @@ PanelWindow {
                                     id: item.id
                                 });
                                 root.closeRequested();
+                            } else if (item && item.kind === "register") {
+                                // no id to copy by — the text goes straight to the clipboard
+                                root.action({
+                                    op: "copy_text",
+                                    text: item.content
+                                });
+                                root.closeRequested();
                             }
+                            e.accepted = true;
+                        } else if ((e.modifiers & Qt.AltModifier) && e.key === Qt.Key_BracketRight) {
+                            root.switchTab((root.tabIndex + 1) % root.tabs.length);
+                            e.accepted = true;
+                        } else if ((e.modifiers & Qt.AltModifier) && e.key === Qt.Key_BracketLeft) {
+                            root.switchTab((root.tabIndex + root.tabs.length - 1) % root.tabs.length);
+                            e.accepted = true;
+                        } else if ((e.modifiers & Qt.AltModifier) && e.key >= Qt.Key_1 && e.key <= Qt.Key_9) {
+                            root.switchTab(e.key - Qt.Key_1);
                             e.accepted = true;
                         } else if (root.treeMode && e.key === Qt.Key_H && (e.modifiers & Qt.AltModifier)) {
                             root.collapseOrUp();
@@ -1143,9 +1323,66 @@ PanelWindow {
                 }
             }
 
+            // Content-type tab bar. Clickable as well as keyed — a tab is the one control
+            // here that a user is likely to reach for with the mouse, since it's the only
+            // one whose target is visible without knowing a shortcut first.
+            Row {
+                id: tabBar
+                width: parent.width
+                height: 26
+                spacing: 4
+
+                Repeater {
+                    model: root.tabs
+
+                    Rectangle {
+                        required property int index
+                        required property var modelData
+                        readonly property bool active: index === root.tabIndex
+
+                        height: tabBar.height
+                        width: tabLabel.implicitWidth + 20
+                        radius: theme.radius
+                        color: active
+                            ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
+                            : (hover.hovered ? Qt.rgba(theme.surface.r, theme.surface.g, theme.surface.b, 0.6) : "transparent")
+
+                        Text {
+                            id: tabLabel
+                            anchors.centerIn: parent
+                            text: parent.modelData.label
+                            color: parent.active ? theme.accent : theme.subtext
+                            font.family: theme.fontUi
+                            font.pixelSize: theme.fontSize - 2
+                            font.bold: parent.active
+                        }
+
+                        // underline the active tab, so it still reads as selected for anyone
+                        // who can't pick the accent tint out of the background
+                        Rectangle {
+                            visible: parent.active
+                            anchors.bottom: parent.bottom
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.margins: 4
+                            height: 2
+                            radius: 1
+                            color: theme.accent
+                        }
+
+                        HoverHandler {
+                            id: hover
+                        }
+                        TapHandler {
+                            onTapped: root.switchTab(parent.index)
+                        }
+                    }
+                }
+            }
+
             Row {
                 width: parent.width
-                height: parent.height - 58
+                height: parent.height - header.height - tabBar.height - 2 * theme.pad
                 spacing: theme.pad
 
                 ListView {
@@ -1193,13 +1430,13 @@ PanelWindow {
                     }
                     delegate: Rectangle {
                         id: del
-                        readonly property bool isHeader: modelData.kind === "header-app" || modelData.kind === "header-window"
+                        readonly property bool isHeader: root.isHeader(modelData)
                         width: list.width
-                        height: isHeader ? (modelData.kind === "header-app" ? 26 : 22) : 44
+                        height: isHeader ? (modelData.kind === "header-window" ? 22 : 26) : 44
                         color: "transparent"
                         radius: 4
 
-                        // app/window tree headers: fold arrow + app icon + label
+                        // app/window/site tree headers: fold arrow + app icon + label
                         Row {
                             id: headerRow
                             visible: del.isHeader
@@ -1234,6 +1471,15 @@ PanelWindow {
                                 smooth: true
                             }
 
+                            // A site header has no app icon to carry — the site glyph stands in
+                            // for one, so the header isn't just a bare hostname.
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: modelData.kind === "header-host"
+                                text: "🔗"
+                                font.pixelSize: theme.fontSize - 3
+                            }
+
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: headerRow.width - 12 - (headerIcon.visible ? 22 : 0)
@@ -1241,7 +1487,7 @@ PanelWindow {
                                 color: theme.subtext
                                 font.family: theme.fontMono
                                 font.pixelSize: theme.fontSize - 3
-                                font.bold: modelData.kind === "header-app"
+                                font.bold: modelData.kind !== "header-window"
                                 elide: Text.ElideRight
                             }
                         }
@@ -1265,12 +1511,13 @@ PanelWindow {
 
                             // Flat mode has no app header, so the row itself carries the
                             // app icon — otherwise nothing on the row says where the clip
-                            // came from (`sub` is pin/category/use-count).
+                            // came from (`sub` is pin/category/use-count). Under a *site*
+                            // header nothing says it either, so the icon stays there too.
                             Image {
                                 id: rowAppIcon
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: source != ""
-                                source: (!root.treeMode && modelData.kind === "clip") ? root.appIconPath(modelData.app_class, root.iconGeneration) : ""
+                                source: (modelData.kind === "clip" && (!root.treeMode || root.tab.byHost)) ? root.appIconPath(modelData.app_class, root.iconGeneration) : ""
                                 width: 16
                                 height: 16
                                 sourceSize.width: 16

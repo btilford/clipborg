@@ -23,7 +23,14 @@ pub fn categorize_text(content: &str, filetype: Option<&str>) -> &'static str {
     let trimmed = content.trim();
     if trimmed.lines().count() == 1 {
         if FILE_PATH.is_match(trimmed) {
-            return "file-path";
+            // A path to an image is still a path, but every consumer wants to treat it as
+            // an image (preview it, offer image actions), so it gets its own category
+            // rather than forcing each one to re-sniff the extension.
+            return if is_image_path(trimmed) {
+                "image-path"
+            } else {
+                "file-path"
+            };
         }
         if URL.is_match(trimmed) {
             return "url";
@@ -57,6 +64,56 @@ fn looks_like_code(s: &str) -> bool {
         .count();
     let density = symbols as f64 / s.len().max(1) as f64;
     indented * 2 >= lines.len() || density > 0.04
+}
+
+/// Extensions the image preview path can actually decode — kept in step with the `image`
+/// crate features enabled in Cargo.toml.
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
+
+/// Case-insensitive test against `IMAGE_EXTS`. Takes a bare extension, no dot.
+pub fn is_image_ext(ext: &str) -> bool {
+    IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// Whether a path-like string names an image file. Query strings and fragments aren't
+/// stripped — this is only ever called on things that already matched `FILE_PATH`.
+fn is_image_path(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, ext)| is_image_ext(ext))
+}
+
+/// Hostname of a URL, for grouping url entries by site. Lowercased, with any userinfo,
+/// port, and leading `www.` stripped so `https://www.Example.com:443/x` and
+/// `http://example.com/y` land in the same group.
+///
+/// Deliberately hand-rolled rather than pulling in a URL crate: this only has to handle
+/// strings that already matched the `URL` regex, and a wrong answer degrades to a
+/// less-useful group header, not a bug.
+pub fn host_of(url: &str) -> Option<String> {
+    let after_scheme = url.trim().split_once("://")?.1;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let host = authority.rsplit('@').next()?; // drop user:pass@
+    let host = if host.starts_with('[') {
+        // An IPv6 literal is bracketed and full of colons; it ends at the bracket, and
+        // anything after that is the port.
+        match host.find(']') {
+            Some(i) => &host[..=i],
+            None => host,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => host,
+        }
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 /// First-line preview, truncated, for list display.
@@ -110,6 +167,23 @@ mod tests {
         assert_eq!(categorize_text("/etc/hostname", None), "file-path");
         assert_eq!(categorize_text("~/dotfiles/CLAUDE.md", None), "file-path");
         assert_eq!(categorize_text("file:///tmp/x", None), "file-path");
+    }
+
+    #[test]
+    fn image_paths_split_out_from_plain_paths() {
+        assert_eq!(categorize_text("~/shots/grab.PNG", None), "image-path");
+        assert_eq!(categorize_text("file:///tmp/a.jpeg", None), "image-path");
+        assert_eq!(categorize_text("/etc/hostname", None), "file-path");
+        // The extension has to belong to the basename, not a parent directory.
+        assert_eq!(categorize_text("/srv/photos.png/index", None), "file-path");
+    }
+
+    #[test]
+    fn hosts() {
+        assert_eq!(host_of("https://www.Example.com/a?b=c").as_deref(), Some("example.com"));
+        assert_eq!(host_of("http://u:p@example.com:8080/x").as_deref(), Some("example.com"));
+        assert_eq!(host_of("https://[::1]:9000/x").as_deref(), Some("[::1]"));
+        assert_eq!(host_of("not a url"), None);
     }
 
     #[test]

@@ -133,9 +133,50 @@ enum Mode {
 enum View {
     /// Everything, flat, sorted by recency (default).
     Flat,
-    /// app -> window -> item, drill-down with fold state.
+    /// Grouped, drill-down with fold state. What it groups *by* depends on the tab —
+    /// see `Grouping`.
     Tree,
 }
+
+/// How the list is actually grouped, once the tab has had its say. `View` is what the user
+/// toggles with `t`; this is what `build_rows` needs.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Grouping {
+    /// Flat list of items, no headers.
+    Flat,
+    /// app -> window -> item.
+    AppWindow,
+    /// site -> item. Only the url tab.
+    Host,
+}
+
+/// A content-type tab: a named, saved category filter. The set is fixed rather than derived
+/// from what's in the db, so the tab bar doesn't reshuffle as entries come and go.
+///
+/// This table is mirrored by the quickshell dialog's tab bar (same order, same category
+/// lists) — the TUI and the GUI are meant to be the same tool wearing different clothes, so
+/// a tab that exists in one exists in the other. Adding a tab means adding it to both.
+struct Tab {
+    label: &'static str,
+    /// Comma-list understood by `ListFilter::category`. Empty = no category filter.
+    /// Some tabs span several categories: "images" means both a pasted bitmap and a path
+    /// to an image file, which are different categories but the same thing to a user.
+    categories: &'static str,
+    /// In tree view, group by site instead of by app. Grouping urls under the browser they
+    /// were copied from says nothing — they all came from the browser.
+    by_host: bool,
+}
+
+const TABS: &[Tab] = &[
+    Tab { label: "all", categories: "", by_host: false },
+    Tab { label: "📝 text", categories: "text", by_host: false },
+    Tab { label: "💻 code", categories: "code", by_host: false },
+    Tab { label: "🔗 urls", categories: "url", by_host: true },
+    Tab { label: "🖼 images", categories: "image,image-path", by_host: false },
+    Tab { label: "🗂 files", categories: "files,file-path", by_host: false },
+    Tab { label: "🎨 colors", categories: "color", by_host: false },
+    Tab { label: "✉ emails", categories: "email", by_host: false },
+];
 
 /// Which pane has keyboard focus. `Tab` toggles; the list pane owns j/k/h/l navigation as
 /// before, the detail pane repurposes j/k/Up/Down plus vim-style paging (Ctrl-d/u half page,
@@ -191,6 +232,15 @@ enum Row {
         collapsed: bool,
         count: usize,
     },
+    /// A single-level group header, used by `Grouping::Host`. Distinct from `AppHeader`
+    /// because that one looks its label up in the app-glyph table, which would hand back a
+    /// generic window glyph for a hostname and imply we know an app we don't.
+    GroupHeader {
+        key: String,
+        label: String,
+        collapsed: bool,
+        count: usize,
+    },
     /// Index into `App.entries`.
     Item(usize),
 }
@@ -217,6 +267,8 @@ struct App {
     cursor: usize,
     mode: Mode,
     view: View,
+    /// Index into `TABS`.
+    tab: usize,
     tree: TreeState,
     bulk: BulkDeleteState,
     filter: ListFilter,
@@ -243,13 +295,45 @@ struct App {
     preview: Option<(i64, PreviewCache)>,
 }
 
-/// Pure over `entries` (SQL hands them back already grouped contiguously by app/window), so
-/// it can be unit-tested without an `App`.
-fn build_rows(entries: &[Entry], view: View, tree: &TreeState) -> Vec<Row> {
-    if view == View::Flat {
-        return (0..entries.len()).map(Row::Item).collect();
+/// Pure over `entries` (`db::list` hands them back already grouped contiguously), so it can
+/// be unit-tested without an `App`.
+fn build_rows(entries: &[Entry], grouping: Grouping, tree: &TreeState) -> Vec<Row> {
+    match grouping {
+        Grouping::Flat => (0..entries.len()).map(Row::Item).collect(),
+        Grouping::Host => build_host_rows(entries, tree),
+        Grouping::AppWindow => build_app_rows(entries, tree),
+    }
+}
+
+/// Site header -> url items. One level, so no `WindowHeader` equivalent.
+fn build_host_rows(entries: &[Entry], tree: &TreeState) -> Vec<Row> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for e in entries {
+        *counts.entry(host_label(e)).or_default() += 1;
     }
 
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut prev: Option<String> = None;
+    for (i, e) in entries.iter().enumerate() {
+        let host = host_label(e);
+        let key = host_key(&host);
+        if prev.as_deref() != Some(host.as_str()) {
+            rows.push(Row::GroupHeader {
+                collapsed: tree.collapsed.contains(&key),
+                count: counts.get(&host).copied().unwrap_or(0),
+                label: host.clone(),
+                key: key.clone(),
+            });
+            prev = Some(host);
+        }
+        if !tree.collapsed.contains(&key) {
+            rows.push(Row::Item(i));
+        }
+    }
+    rows
+}
+
+fn build_app_rows(entries: &[Entry], tree: &TreeState) -> Vec<Row> {
     // Count first: a collapsed node emits no item rows, but its header still has to say how
     // many entries are hiding under it.
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -302,6 +386,21 @@ fn window_key(app_class: &str, window_title: &str) -> String {
     format!("{app_class}\u{0}{window_title}")
 }
 
+/// Fold keys for host groups live in the same `TreeState::collapsed` set as app/window keys,
+/// so they're namespaced — otherwise a site called `zed` would fold the editor's group.
+fn host_key(host: &str) -> String {
+    format!("host\u{0}{host}")
+}
+
+/// The stored preview always holds the head of the url (120 chars, and the host comes
+/// first), so the host is recoverable without the full content — which matters, because
+/// `db::list` payloads over IPC don't carry content at all.
+fn host_label(e: &Entry) -> String {
+    crate::categorize::host_of(&e.preview).unwrap_or_else(|| NO_HOST.to_string())
+}
+
+const NO_HOST: &str = "(no site)";
+
 /// nvim yanks never populate `app_class`/`window_title` (there's no window to report — the
 /// hook runs headless via `clipborg insert`). Fill in something more useful than
 /// "(unknown app)" for grouping/display: "nvim" as the app, the yanked file's basename as
@@ -341,6 +440,43 @@ fn display_window_title(e: &Entry) -> String {
 }
 
 impl App {
+    fn tab(&self) -> &'static Tab {
+        &TABS[self.tab]
+    }
+
+    fn grouping(&self) -> Grouping {
+        match self.view {
+            View::Flat => Grouping::Flat,
+            View::Tree if self.tab().by_host => Grouping::Host,
+            View::Tree => Grouping::AppWindow,
+        }
+    }
+
+    /// The `group_by` the current view+tab needs. `db::list` returns rows already grouped
+    /// contiguously, so this has to be in sync with `grouping()` or `build_rows` emits a
+    /// header every time the key changes — which, on unsorted rows, is most of them.
+    fn group_by(&self) -> Option<String> {
+        match self.grouping() {
+            Grouping::Flat => None,
+            Grouping::AppWindow => Some("app".into()),
+            Grouping::Host => Some("host".into()),
+        }
+    }
+
+    /// Move to `tab`, resetting the category filter to that tab's. An explicit `cat:` token
+    /// typed into `f` still wins — until the tab changes, which is the point at which the
+    /// user has said what they want to see.
+    fn switch_tab(&mut self, tab: usize, conn: &Connection) -> Result<()> {
+        self.tab = tab.min(TABS.len() - 1);
+        let cats = self.tab().categories;
+        self.filter.category = (!cats.is_empty()).then(|| cats.to_string());
+        self.filter.group_by = self.group_by();
+        self.cursor = 0;
+        self.reload(conn)?;
+        self.status = format!("{} ({} entries)", self.tab().label, self.entries.len());
+        Ok(())
+    }
+
     fn selected_entry(&self) -> Option<&Entry> {
         match self.rows.get(self.cursor) {
             Some(Row::Item(i)) => self.entries.get(*i),
@@ -401,7 +537,7 @@ impl App {
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
-        if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")) {
+        if ext.as_deref().is_some_and(crate::categorize::is_image_ext) {
             return match path.to_str() {
                 Some(p) => PreviewCache::Image(p.to_string()),
                 None => PreviewCache::ImageFailed,
@@ -435,7 +571,7 @@ impl App {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = build_rows(&self.entries, self.view, &self.tree);
+        self.rows = build_rows(&self.entries, self.grouping(), &self.tree);
         if self.cursor >= self.rows.len() {
             self.cursor = self.rows.len().saturating_sub(1);
         }
@@ -453,7 +589,7 @@ impl App {
     /// vim `l` / Right: expand a collapsed node at the cursor, or step into its
     /// first child if already expanded.
     fn expand_or_into(&mut self) {
-        if self.view != View::Tree {
+        if self.grouping() == Grouping::Flat {
             return;
         }
         match self.rows.get(self.cursor) {
@@ -462,12 +598,17 @@ impl App {
             })
             | Some(Row::WindowHeader {
                 key, collapsed: true, ..
+            })
+            | Some(Row::GroupHeader {
+                key, collapsed: true, ..
             }) => {
                 let key = key.clone();
                 self.tree.collapsed.remove(&key);
                 self.rebuild_rows();
             }
-            Some(Row::AppHeader { .. }) | Some(Row::WindowHeader { .. }) => self.move_cursor(1),
+            Some(Row::AppHeader { .. })
+            | Some(Row::WindowHeader { .. })
+            | Some(Row::GroupHeader { .. }) => self.move_cursor(1),
             _ => {}
         }
     }
@@ -476,7 +617,7 @@ impl App {
     /// its parent header (an item goes to its window; a collapsed/window header
     /// goes to its app).
     fn collapse_or_up(&mut self) {
-        if self.view != View::Tree {
+        if self.grouping() == Grouping::Flat {
             return;
         }
         match self.rows.get(self.cursor) {
@@ -486,6 +627,11 @@ impl App {
                 ..
             })
             | Some(Row::WindowHeader {
+                key,
+                collapsed: false,
+                ..
+            })
+            | Some(Row::GroupHeader {
                 key,
                 collapsed: false,
                 ..
@@ -506,12 +652,14 @@ impl App {
             }
             Some(Row::Item(i)) => {
                 let e = &self.entries[*i];
-                let wkey = window_key(&e.app_class, &e.window_title);
-                if let Some(pos) = self
-                    .rows
-                    .iter()
-                    .position(|r| matches!(r, Row::WindowHeader { key, .. } if *key == wkey))
-                {
+                // Jump to the header this item sits under, whichever kind that is.
+                let parent = match self.grouping() {
+                    Grouping::Host => host_key(&host_label(e)),
+                    _ => window_key(&e.app_class, &e.window_title),
+                };
+                if let Some(pos) = self.rows.iter().position(|r| {
+                    matches!(r, Row::WindowHeader { key, .. } | Row::GroupHeader { key, .. } if *key == parent)
+                }) {
                     self.cursor = pos;
                 }
             }
@@ -521,13 +669,13 @@ impl App {
 
     /// vim `za`: toggle the fold at the cursor (no-op on item rows).
     fn toggle_fold(&mut self) {
-        if self.view != View::Tree {
+        if self.grouping() == Grouping::Flat {
             return;
         }
         let key = match self.rows.get(self.cursor) {
-            Some(Row::AppHeader { key, .. }) | Some(Row::WindowHeader { key, .. }) => {
-                Some(key.clone())
-            }
+            Some(Row::AppHeader { key, .. })
+            | Some(Row::WindowHeader { key, .. })
+            | Some(Row::GroupHeader { key, .. }) => Some(key.clone()),
             _ => None,
         };
         if let Some(key) = key {
@@ -544,13 +692,15 @@ impl App {
         self.rebuild_rows();
     }
 
-    /// vim `zM`: close all folds (collapses at the app level; windows/items
-    /// under a collapsed app are already hidden by `rebuild_rows`).
+    /// vim `zM`: close all folds (collapses at the top level; anything under a collapsed
+    /// node is already hidden by `rebuild_rows`).
     fn collapse_all(&mut self) {
         self.tree.collapsed.clear();
-        for e in &self.entries {
-            self.tree.collapsed.insert(e.app_class.clone());
-        }
+        let keys: Vec<String> = match self.grouping() {
+            Grouping::Host => self.entries.iter().map(|e| host_key(&host_label(e))).collect(),
+            _ => self.entries.iter().map(|e| e.app_class.clone()).collect(),
+        };
+        self.tree.collapsed.extend(keys);
         self.rebuild_rows();
     }
 
@@ -559,10 +709,7 @@ impl App {
             View::Flat => View::Tree,
             View::Tree => View::Flat,
         };
-        self.filter.group_by = match self.view {
-            View::Flat => None,
-            View::Tree => Some("app".into()),
-        };
+        self.filter.group_by = self.group_by();
     }
 }
 
@@ -608,6 +755,7 @@ fn run_app(
         cursor: 0,
         mode: Mode::Normal,
         view: View::Flat,
+        tab: 0,
         tree: TreeState::default(),
         bulk: BulkDeleteState::default(),
         filter: ListFilter {
@@ -702,14 +850,34 @@ fn run_app(
         match &mut app.mode {
             Mode::Normal => match key.code {
                 KeyCode::Char('q') => return Ok(None),
+                // Esc clears what the user typed (search + filter tokens). The tab is not a
+                // typed filter — it's where you are — so it survives, along with its
+                // category. Leaving the tab but keeping its rows would be a lie.
                 KeyCode::Esc => {
+                    let cats = app.tab().categories;
                     app.filter = ListFilter {
+                        category: (!cats.is_empty()).then(|| cats.to_string()),
                         group_by: app.filter.group_by.clone(),
                         limit: Some(500),
                         ..Default::default()
                     };
                     app.reload(conn)?;
-                    app.status = "filters cleared".into();
+                    app.status = "search and filters cleared".into();
+                }
+                KeyCode::Char(']') => {
+                    let next = (app.tab + 1) % TABS.len();
+                    app.switch_tab(next, conn)?;
+                }
+                KeyCode::Char('[') => {
+                    let prev = (app.tab + TABS.len() - 1) % TABS.len();
+                    app.switch_tab(prev, conn)?;
+                }
+                // 1-8 jump straight to a tab.
+                KeyCode::Char(c @ '1'..='9') => {
+                    let n = c as usize - '1' as usize;
+                    if n < TABS.len() {
+                        app.switch_tab(n, conn)?;
+                    }
                 }
                 KeyCode::Tab => {
                     app.focus = match app.focus {
@@ -974,7 +1142,7 @@ fn run_app(
             },
             Mode::Filter(buf) => match key.code {
                 KeyCode::Enter => {
-                    apply_filter_tokens(&mut app.filter, buf);
+                    apply_filter_tokens(&mut app.filter, buf, TABS[app.tab].categories);
                     app.mode = Mode::Normal;
                     app.reload(conn)?;
                 }
@@ -1264,7 +1432,11 @@ fn run_app(
                 BulkInput::Filter => {
                     match key.code {
                         KeyCode::Enter => {
-                            apply_filter_tokens(&mut app.filter, &app.bulk.filter_buf.clone());
+                            apply_filter_tokens(
+                                &mut app.filter,
+                                &app.bulk.filter_buf.clone(),
+                                TABS[app.tab].categories,
+                            );
                             app.bulk.editing = BulkInput::None;
                             app.reload(conn)?;
                         }
@@ -1366,7 +1538,11 @@ fn run_app(
 /// typed it in. `None` when nothing is active — which is exactly when `Esc` has nothing to
 /// clear, so callers use it to decide whether to advertise `Esc`. `now` is passed in (rather
 /// than read from the clock) to keep this testable.
-fn active_filter_summary(f: &ListFilter, now: i64) -> Option<String> {
+/// What the user has narrowed the list with, for the title bar — and, by being `Some`, what
+/// makes the footer offer `Esc clear`. `tab_categories` is excluded: the tab's own category
+/// filter isn't something Esc clears, and reporting it as an active filter would both
+/// duplicate the tab bar and promise a clear that doesn't happen.
+fn active_filter_summary(f: &ListFilter, now: i64, tab_categories: &str) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(q) = &f.query {
         parts.push(format!("/{q}"));
@@ -1374,7 +1550,7 @@ fn active_filter_summary(f: &ListFilter, now: i64) -> Option<String> {
     if let Some(app) = &f.app {
         parts.push(format!("app:{app}"));
     }
-    if let Some(cat) = &f.category {
+    if let Some(cat) = f.category.as_deref().filter(|c| *c != tab_categories) {
         parts.push(format!("cat:{cat}"));
     }
     if let Some(kind) = &f.kind {
@@ -1408,7 +1584,12 @@ fn humanize_secs(secs: i64) -> String {
 
 /// Parse space-separated tokens: `app:X`, `cat:X`, `kind:X`,
 /// `pin:none|session|until|forever`, `expiring:<duration>` (e.g. `expiring:24h`).
-fn apply_filter_tokens(filter: &mut ListFilter, buf: &str) {
+///
+/// `tab_categories` is the active tab's category filter, applied when the user didn't type
+/// a `cat:` token of their own. Without it, opening the filter prompt on the urls tab and
+/// typing `app:firefox` would silently widen the list back out to every category — the
+/// filter would have cleared a tab the user never left.
+fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str) {
     filter.app = None;
     filter.category = None;
     filter.kind = None;
@@ -1428,6 +1609,9 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str) {
                 filter.expiring_before = Some(db::now() + secs);
             }
         }
+    }
+    if filter.category.is_none() && !tab_categories.is_empty() {
+        filter.category = Some(tab_categories.to_string());
     }
 }
 
@@ -1591,6 +1775,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),
             Constraint::Min(3),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1600,12 +1785,13 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(chunks[0]);
+        .split(chunks[1]);
 
+    draw_tabs(f, chunks[0], app);
     draw_list(f, body[0], app);
     draw_detail(f, body[1], app);
-    draw_input_or_status(f, chunks[1], app);
-    draw_help(f, chunks[2], app);
+    draw_input_or_status(f, chunks[2], app);
+    draw_help(f, chunks[3], app);
 
     if let Mode::ActionPicker { actions, selected } = &app.mode {
         draw_action_picker(f, area, actions, *selected, &app.theme);
@@ -1647,6 +1833,28 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     if let Mode::Help { scroll } = &mut app.mode {
         draw_help_dialog(f, area, scroll, &app.theme);
     }
+}
+
+/// The content-type tab bar. Rendered as a single line above the panes; on a terminal too
+/// narrow to hold every tab, ratatui clips the tail rather than wrapping — the active tab
+/// stays visible because the bar is redrawn from the left and the labels are short.
+fn draw_tabs(f: &mut ratatui::Frame, area: Rect, app: &App) {
+    let theme = &app.theme;
+    let mut spans = vec![Span::raw(" ")];
+    for (i, tab) in TABS.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
+        }
+        let style = if i == app.tab {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(theme.subtext)
+        };
+        spans.push(Span::styled(tab.label, style));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_registers(
@@ -1902,10 +2110,18 @@ fn draw_llm_result(
 /// categories mean, where the data lives.
 fn draw_help_dialog(f: &mut ratatui::Frame, area: Rect, scroll: &mut u16, theme: &Theme) {
     const HELP: &str = "\
+TABS
+  ] / [             next / previous content type
+  1-8               jump straight to a tab
+  A tab is a saved category filter, nothing more: the search,
+  filters and view toggle all still apply inside it. Esc
+  clears the search and filters but keeps the tab.
+  On the urls tab, t groups by site instead of by app.
+
 NAVIGATION
   j/k  ↑/↓          move
   g / G             top / bottom
-  t                 flat ⇄ tree
+  t                 flat ⇄ tree (⇄ by site, on the urls tab)
   h / l             fold / unfold (tree)
   za  zR  zM        toggle fold / open all / close all
   Tab               focus list ⇄ detail pane
@@ -1976,7 +2192,8 @@ LLM  (i)
 
 CATEGORIES
   🔗 url   🎨 color   ✉ email   📁 file-path   💻 code   📝 text
-  🗂 files (a file-manager copy)   🖼 image
+  🗂 files (a file-manager copy)   🖼 image (a pasted bitmap)
+  🖼 image-path (a path that points at an image)
   Assigned on capture: nvim yanks use their filetype;
   everything else is sniffed (single-line path/url/color/
   email, then a code heuristic).
@@ -2066,15 +2283,26 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     Style::default().fg(theme.subtext),
                 ))));
             }
+            Row::GroupHeader { label, collapsed, count, .. } => {
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                items.push(ListItem::new(Line::from(Span::styled(
+                    format!("{arrow} 🔗 {label} ({count})"),
+                    Style::default()
+                        .fg(theme.subtext)
+                        .add_modifier(Modifier::BOLD),
+                ))));
+            }
             Row::Item(i) => {
                 let e = &app.entries[*i];
                 let glyph = category_glyph(&e.category);
                 let pin = pin_glyph(&e.pin_mode);
-                let indent = if app.view == View::Tree { "    " } else { "" };
-                // Flat view has no app header, so the row carries the app glyph itself —
-                // otherwise nothing on the row says which app the clip came from. In tree
-                // view the header above it already does.
-                let src = if app.view == View::Tree {
+                let grouped = app.grouping() != Grouping::Flat;
+                let indent = if grouped { "    " } else { "" };
+                // A flat list has no header above the row, so the row carries the app glyph
+                // itself — otherwise nothing on it says which app the clip came from. Under
+                // an app header, the header already does. Under a *site* header it doesn't,
+                // so the glyph stays.
+                let src = if app.grouping() == Grouping::AppWindow {
                     String::new()
                 } else {
                     match app.icons.glyph(&e.app_class) {
@@ -2108,14 +2336,15 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     // at the `limit` is reported as "500+" — it was truncated, and by how much doesn't matter.
     let capped = app.filter.limit == Some(app.entries.len() as u64);
     let total = format!("{}{}", app.entries.len(), if capped { "+" } else { "" });
-    let mut status = format!(
-        "{} entries ({})",
-        total,
-        if app.view == View::Tree { "tree" } else { "all" }
-    );
+    let shape = match app.grouping() {
+        Grouping::Flat => "flat",
+        Grouping::AppWindow => "tree",
+        Grouping::Host => "by site",
+    };
+    let mut status = format!("{total} entries ({shape})");
     // No "(Esc clears)" here — the title is only ~half the screen wide and a long summary
     // would push it off the end. The footer advertises `Esc clear` whenever this is `Some`.
-    if let Some(summary) = active_filter_summary(&app.filter, db::now()) {
+    if let Some(summary) = active_filter_summary(&app.filter, db::now(), app.tab().categories) {
         status.push_str(&format!(" — {summary}"));
     }
     let title = Line::from(vec![
@@ -2368,8 +2597,8 @@ fn footer_hint(app: &App) -> String {
             "? help · ^d/^u ^f/^b page · g/G top/bottom · j/k scroll · Tab list · q quit".to_string()
         }
         Mode::Normal | Mode::PendingZ => {
-            let mut s = String::from("? help");
-            if active_filter_summary(&app.filter, db::now()).is_some() {
+            let mut s = String::from("? help · [ ] tabs");
+            if active_filter_summary(&app.filter, db::now(), app.tab().categories).is_some() {
                 s.push_str(" · Esc clear");
             }
             // Fits 80 columns exactly without `Esc clear`; with it, the tail clips — which is
@@ -2420,6 +2649,7 @@ fn category_glyph(cat: &str) -> &'static str {
         "color" => "🎨",
         "email" => "✉ ",
         "file-path" => "📁",
+        "image-path" => "🖼 ",
         "code" => "💻",
         "files" => "🗂 ",
         "image" => "🖼 ",
@@ -2442,7 +2672,7 @@ fn resolve_single_file_path(e: &Entry) -> Option<PathBuf> {
             }
             first
         }
-        "text" if e.category == "file-path" => {
+        "text" if e.category == "file-path" || e.category == "image-path" => {
             e.content.as_deref().unwrap_or(&e.preview)
         }
         _ => return None,
@@ -2581,25 +2811,84 @@ mod tests {
         ]
     }
 
+    /// Url entries as `db::list` hands them back on the urls tab: already sorted into
+    /// contiguous host groups, with the host recoverable from the preview alone.
+    fn url_sample() -> Vec<Entry> {
+        let url = |id: i64, u: &str| Entry {
+            id,
+            category: "url".into(),
+            preview: u.into(),
+            ..Default::default()
+        };
+        vec![
+            url(1, "https://example.com/a"),
+            url(2, "https://www.example.com/b"),
+            url(3, "https://rust-lang.org/x"),
+            Entry { id: 4, category: "url".into(), preview: "mailto:nope".into(), ..Default::default() },
+        ]
+    }
+
     #[test]
     fn flat_view_is_all_items() {
-        let rows = build_rows(&sample(), View::Flat, &TreeState::default());
+        let rows = build_rows(&sample(), Grouping::Flat, &TreeState::default());
         assert_eq!(
             rows,
             vec![Row::Item(0), Row::Item(1), Row::Item(2), Row::Item(3)]
         );
     }
 
+    /// `www.` and the scheme are noise: two urls at the same site belong under one header.
+    /// Anything with no parseable host still gets a group rather than vanishing.
+    #[test]
+    fn host_grouping_folds_www_and_keeps_unparseable_urls() {
+        let rows = build_rows(&url_sample(), Grouping::Host, &TreeState::default());
+        let headers: Vec<(&str, usize)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::GroupHeader { label, count, .. } => Some((label.as_str(), *count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec![("example.com", 2), ("rust-lang.org", 1), (NO_HOST, 1)]
+        );
+    }
+
+    /// A site header folds like any other node, and its key can't collide with an app's.
+    #[test]
+    fn host_groups_fold() {
+        let mut tree = TreeState::default();
+        tree.collapsed.insert(host_key("example.com"));
+        let rows = build_rows(&url_sample(), Grouping::Host, &tree);
+        let items = rows.iter().filter(|r| matches!(r, Row::Item(_))).count();
+        assert_eq!(items, 2, "the two example.com items should be hidden");
+    }
+
+    /// The tab's category filter is the floor: a filter token that doesn't mention `cat:`
+    /// narrows within the tab rather than escaping it.
+    #[test]
+    fn filter_tokens_inherit_the_tabs_categories() {
+        let mut f = ListFilter::default();
+        apply_filter_tokens(&mut f, "app:firefox", "image,image-path");
+        assert_eq!(f.category.as_deref(), Some("image,image-path"));
+        assert_eq!(f.app.as_deref(), Some("firefox"));
+
+        // An explicit cat: token is the user overriding the tab on purpose.
+        apply_filter_tokens(&mut f, "cat:url", "image,image-path");
+        assert_eq!(f.category.as_deref(), Some("url"));
+    }
+
     #[test]
     fn tree_headers_carry_group_counts() {
-        let rows = build_rows(&sample(), View::Tree, &TreeState::default());
+        let rows = build_rows(&sample(), Grouping::AppWindow, &TreeState::default());
         let counts: Vec<(&str, usize)> = rows
             .iter()
             .filter_map(|r| match r {
                 Row::AppHeader { label, count, .. } | Row::WindowHeader { label, count, .. } => {
                     Some((label.as_str(), *count))
                 }
-                Row::Item(_) => None,
+                _ => None,
             })
             .collect();
         assert_eq!(
@@ -2619,7 +2908,7 @@ mod tests {
     fn counts_survive_collapsed_nodes() {
         let mut tree = TreeState::default();
         tree.collapsed.insert("firefox".into());
-        let rows = build_rows(&sample(), View::Tree, &tree);
+        let rows = build_rows(&sample(), Grouping::AppWindow, &tree);
         let firefox = rows
             .iter()
             .find_map(|r| match r {
@@ -2643,7 +2932,7 @@ mod tests {
             sort: Some("recent".into()),
             ..Default::default()
         };
-        assert_eq!(active_filter_summary(&f, 1000), None);
+        assert_eq!(active_filter_summary(&f, 1000, ""), None);
     }
 
     #[test]
@@ -2657,7 +2946,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            active_filter_summary(&f, now).as_deref(),
+            active_filter_summary(&f, now, "").as_deref(),
             Some("/rust app:firefox pin:forever expiring:24h")
         );
     }

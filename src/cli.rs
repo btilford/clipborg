@@ -42,7 +42,7 @@ enum Command {
         expiring_before: Option<String>,
         #[arg(long, default_value = "100")]
         limit: u64,
-        /// Order for grouped display: app | title
+        /// Order for grouped display: app | title | host (host groups url entries by site)
         #[arg(long)]
         group_by: Option<String>,
         /// Sort key: recent (default) | created | modified | use_count
