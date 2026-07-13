@@ -17,13 +17,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ratatui_image::StatefulImage;
-use ratatui_image::protocol::StatefulProtocol;
 
 use crate::actions::Action;
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, Entry, ListFilter, PinMode};
 use crate::highlight::Highlighter;
-use crate::imagepreview::{self, ImagePreview};
+use crate::imagepreview::{self, ImagePreview, Preview};
 use crate::theme::Theme;
 use crate::{copyback, editing};
 
@@ -193,8 +192,10 @@ enum Row {
 enum PreviewCache {
     Markdown(ratatui::text::Text<'static>),
     Highlighted(Vec<Line<'static>>),
-    Image(StatefulProtocol),
-    /// Image failed to decode — fall back to the `[path]` text.
+    /// On-disk path of an image entry. The decoded/encoded image itself lives in
+    /// `App::image_preview`, which loads it off-thread and caches it across selections.
+    Image(String),
+    /// Entry is an image but has no usable path — fall back to the `[path]` text.
     ImageFailed,
     /// Entry references a single file on disk (a `files`/`file-path` entry) whose content
     /// could not be read for preview — fall back to the plain path text.
@@ -349,8 +350,8 @@ impl App {
         let (content, truncated) = truncate_for_preview(&full_content, PREVIEW_MAX_BYTES);
 
         let cache = if is_image {
-            match image_path.and_then(|p| self.image_preview.load(&p)) {
-                Some(proto) => PreviewCache::Image(proto),
+            match image_path {
+                Some(path) => PreviewCache::Image(path),
                 None => PreviewCache::ImageFailed,
             }
         } else if let Some(path) = file_ref {
@@ -383,8 +384,8 @@ impl App {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
         if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")) {
-            return match path.to_str().and_then(|p| self.image_preview.load(p)) {
-                Some(proto) => PreviewCache::Image(proto),
+            return match path.to_str() {
+                Some(p) => PreviewCache::Image(p.to_string()),
                 None => PreviewCache::ImageFailed,
             };
         }
@@ -661,7 +662,14 @@ fn run_app(
         app.ensure_preview();
         terminal.draw(|f| draw(f, &mut app))?;
 
-        if !event::poll(Duration::from_millis(250))? {
+        // While an image decode is outstanding, tick fast so the finished image replaces the
+        // "loading…" placeholder promptly instead of waiting out the idle poll.
+        let timeout = if app.image_preview.is_loading() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(250)
+        };
+        if !event::poll(timeout)? {
             continue;
         }
         let Event::Key(key) = event::read()? else {
@@ -2176,13 +2184,16 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     }
     lines.push(Line::from(""));
 
-    let is_image_preview = matches!(&app.preview, Some((pid, PreviewCache::Image(_))) if *pid == id);
+    let preview_image_path = match &app.preview {
+        Some((pid, PreviewCache::Image(path))) if *pid == id => Some(path.clone()),
+        _ => None,
+    };
     let image_failed = matches!(
         &app.preview,
         Some((pid, PreviewCache::ImageFailed)) if *pid == id
     );
 
-    if is_image_preview || image_failed {
+    if preview_image_path.is_some() || image_failed {
         let header_height = lines.len() as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -2190,12 +2201,23 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             .split(inner);
         f.render_widget(Paragraph::new(lines).style(Style::default().fg(fg)), chunks[0]);
 
-        match &mut app.preview {
-            Some((pid, PreviewCache::Image(proto))) if *pid == id => {
+        // The decode runs on a worker thread, so the first frame after selecting an image
+        // shows "loading…" and the image itself lands a frame or two later.
+        let preview = preview_image_path
+            .as_deref()
+            .map(|path| app.image_preview.get(id, path));
+        match preview {
+            Some(Preview::Ready(proto)) => {
                 let widget = StatefulImage::default().resize(imagepreview::RESIZE);
                 f.render_stateful_widget(widget, chunks[1], proto);
             }
-            _ => {
+            Some(Preview::Loading) => {
+                f.render_widget(
+                    Paragraph::new("loading image…").style(Style::default().fg(fg)),
+                    chunks[1],
+                );
+            }
+            Some(Preview::Failed) | None => {
                 let path = image_path.unwrap_or(preview_text);
                 f.render_widget(
                     Paragraph::new(format!("[{path}]")).style(Style::default().fg(fg)),
