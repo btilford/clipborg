@@ -257,7 +257,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     false,
                 );
             };
-            match crate::actions::run(action, &entry) {
+            match crate::actions::run(action, &entry, config.terminal.as_deref()) {
                 Ok(()) => {
                     let _ = db::touch(&conn, id);
                     (json!({"ok": true}), true)
@@ -413,7 +413,10 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             let r: LlmReq = serde_json::from_value(req.clone()).unwrap_or_default();
             let default_id = match r.prompt.as_deref() {
                 Some(id) => match config.llm.prompt(id) {
-                    Ok(p) => p.harness.clone().unwrap_or_else(|| config.llm.default_harness.clone()),
+                    Ok(p) => p
+                        .harness
+                        .clone()
+                        .unwrap_or_else(|| config.llm.default_harness.clone()),
                     Err(e) => return (json!({"error": e.to_string()}), false),
                 },
                 None => config.llm.default_harness.clone(),

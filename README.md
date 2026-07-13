@@ -146,6 +146,13 @@ instead (attach with the session name shown in the status line).
 `~/.config/clipvault/config.toml` (all keys optional, defaults shown):
 
 ```toml
+# Terminal emulator for `terminal`-mode actions. Falls back to $TERMINAL, then
+# ghostty. Note this does NOT govern `open`-mode actions: those go through
+# xdg-open, which picks its own terminal for Terminal=true desktop entries
+# (mimeapps.list / xdg-terminals.list), so an editor handler can still open in
+# a different emulator than this.
+#terminal = "ghostty"
+
 [storage]
 max_text_bytes = 1048576
 
@@ -232,6 +239,28 @@ screen, which documents all of this.
 
 Database: `~/.local/share/clipvault/db.sqlite3`. Images:
 `~/.local/share/clipvault/images/`.
+
+## Integrations
+
+Ready-to-use setups live in [`examples/`](examples/):
+
+- **tmux popup** ([`examples/tmux.conf`](examples/tmux.conf)) — `prefix v` opens the
+  TUI in a floating popup that closes itself on copy:
+
+  ```tmux
+  bind-key v display-popup -E -w 80% -h 75% "clipvault tui"
+  ```
+
+  The file also documents what running inside a popup implies: spawned actions
+  detach (they'd otherwise hold the popup's pty open), LLM `foreground` mode turns
+  the popup itself into the harness, and image previews need
+  `allow-passthrough` for kitty-graphics/sixel.
+
+- **Quickshell GUI** ([`examples/quickshell/`](examples/quickshell/)) — a `Clipvault`
+  QML module with a full clipboard dialog (search, tree, preview, actions, LLM
+  prompts, pin, bulk delete) over the IPC socket. Put it on `QML_IMPORT_PATH`,
+  drive `shown` from your shell, and theme it with your own tokens. Written to be
+  wrapped by a dotfiles shell rather than copied into one — see its README.
 
 ## nvim integration
 

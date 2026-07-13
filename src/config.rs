@@ -8,6 +8,10 @@ use crate::actions::Action;
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Terminal emulator for `terminal`-mode actions. Falls back to `$TERMINAL`,
+    /// then `ghostty`. Does not affect `open`-mode actions — those go through
+    /// xdg-open, which picks a terminal from the mimeapps/xdg-terminals config.
+    pub terminal: Option<String>,
     pub storage: Storage,
     pub retention: Retention,
     pub capture: Capture,

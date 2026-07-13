@@ -26,7 +26,8 @@ pub enum ActionMode {
     Copy,
     /// Render the template, spawn it detached (no TTY needed).
     Exec,
-    /// Render the template, run it inside `$TERMINAL -e` (or `ghostty`).
+    /// Render the template, run it inside the configured terminal
+    /// (`terminal` in config, else `$TERMINAL`, else `ghostty`) with `-e`.
     Terminal,
 }
 
@@ -361,7 +362,9 @@ fn render(template: &[String], e: &Entry) -> Vec<String> {
     template.iter().map(|t| render_one(t, e)).collect()
 }
 
-pub fn run(action: &Action, entry: &Entry) -> Result<()> {
+/// `terminal` is the configured emulator for `Terminal`-mode actions; `None`
+/// falls back to `$TERMINAL`, then `ghostty`.
+pub fn run(action: &Action, entry: &Entry, terminal: Option<&str>) -> Result<()> {
     let args = render(&action.template, entry);
     match action.mode {
         ActionMode::Copy => {
@@ -370,7 +373,9 @@ pub fn run(action: &Action, entry: &Entry) -> Result<()> {
         }
         ActionMode::Exec => spawn_detached(&args, action.cwd.as_deref(), entry),
         ActionMode::Terminal => {
-            let terminal = std::env::var("TERMINAL").unwrap_or_else(|_| "ghostty".into());
+            let terminal = terminal
+                .map(str::to_owned)
+                .unwrap_or_else(|| std::env::var("TERMINAL").unwrap_or_else(|_| "ghostty".into()));
             let mut full = vec![terminal, "-e".into()];
             full.extend(args);
             spawn_detached(&full, action.cwd.as_deref(), entry)
@@ -493,7 +498,7 @@ mod tests {
             cwd: None,
         };
         let e = entry("text", Some("x"));
-        let err = run(&a, &e).unwrap_err();
+        let err = run(&a, &e, None).unwrap_err();
         assert!(format!("{err:#}").contains("exited immediately"), "{err:#}");
     }
 
@@ -509,7 +514,7 @@ mod tests {
         };
         let e = entry("text", Some("x"));
         let t = std::time::Instant::now();
-        run(&a, &e).unwrap();
+        run(&a, &e, None).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 

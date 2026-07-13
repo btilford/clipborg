@@ -325,7 +325,7 @@ pub fn run() -> Result<()> {
                 .iter()
                 .find(|a| a.id == action)
                 .with_context(|| format!("no such action: {action}"))?;
-            crate::actions::run(act, &e)?;
+            crate::actions::run(act, &e, config.terminal.as_deref())?;
             db::touch(&conn, id)?;
         }
         Command::Pin { id, session, until } => {

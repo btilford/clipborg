@@ -215,6 +215,8 @@ struct App {
     status: String,
     all_actions: Vec<Action>,
     llm: crate::llm::LlmConfig,
+    /// Configured terminal for `Terminal`-mode actions; `None` = `$TERMINAL`/ghostty.
+    terminal: Option<String>,
     focus: Pane,
     detail_scroll: u16,
     /// Inner height of the detail pane, refreshed every draw. Drives page sizes for
@@ -599,6 +601,7 @@ fn run_app(
         status: "? for help".into(),
         all_actions: config.all_actions(),
         llm: config.llm.clone(),
+        terminal: config.terminal.clone(),
         focus: Pane::List,
         detail_scroll: 0,
         detail_view_height: 0,
@@ -1045,9 +1048,10 @@ fn run_app(
                 KeyCode::Enter => {
                     let action = actions[*selected].clone();
                     app.mode = Mode::Normal;
+                    let terminal = app.terminal.clone();
                     if let Some(e) = app.selected_entry() {
                         let id = e.id;
-                        match crate::actions::run(&action, e) {
+                        match crate::actions::run(&action, e, terminal.as_deref()) {
                             Ok(()) => {
                                 db::touch(conn, id)?;
                                 app.status = format!("ran {}", action.label);
