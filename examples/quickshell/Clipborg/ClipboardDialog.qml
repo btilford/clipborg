@@ -187,7 +187,7 @@ PanelWindow {
         pinDurationOpen = false;
         actionsOpen = false;
         llmOpen = false;
-        closeLlmHarness();
+        closeLlmBackend();
         closeLlmResult();
         previewFocused = false;
         input.forceActiveFocus();
@@ -1110,7 +1110,7 @@ PanelWindow {
                         if (root.llmBackendOpen) {
                             // harness override sub-list — Enter fires the pending run
                             if (e.key === Qt.Key_Escape) {
-                                root.closeLlmHarness();
+                                root.closeLlmBackend();
                             } else if (e.key === Qt.Key_Down || e.key === Qt.Key_J || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
                                 root.llmBackendIndex = Math.min(root.llmBackendIndex + 1, root.llmBackendList.length - 1);
                             } else if (e.key === Qt.Key_Up || e.key === Qt.Key_K || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
@@ -1791,7 +1791,10 @@ PanelWindow {
         z: 10
         anchors.centerIn: parent
         width: 340
-        height: Math.min(root.actionsList.length, 8) * 32 + theme.pad * 2 + 28
+        // The header carries this popup's keys and is the only place they appear, so it
+        // wraps rather than being clipped — and the height follows what it actually
+        // took, instead of assuming one line.
+        height: Math.min(root.actionsList.length, 8) * 32 + theme.pad * 2 + actionsHeader.height + 4
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1803,6 +1806,9 @@ PanelWindow {
             spacing: 4
 
             Text {
+                id: actionsHeader
+                width: actionsPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
                 text: "actions  ·  j/k, Enter, Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
@@ -1814,7 +1820,7 @@ PanelWindow {
             // selection could sit outside the popup with no way to bring it into view.
             ListView {
                 width: actionsPopup.width - theme.pad * 2
-                height: actionsPopup.height - theme.pad * 2 - 28
+                height: actionsPopup.height - theme.pad * 2 - actionsHeader.height - 4
                 clip: true
                 model: root.actionsList
                 currentIndex: root.actionsIndex
@@ -1851,7 +1857,7 @@ PanelWindow {
         z: 10
         anchors.centerIn: parent
         width: 340
-        height: Math.min(root.llmList.length, 8) * 32 + theme.pad * 2 + 28
+        height: Math.min(root.llmList.length, 8) * 32 + theme.pad * 2 + llmHeader.height + 4
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1863,7 +1869,10 @@ PanelWindow {
             spacing: 4
 
             Text {
-                text: "llm  ·  Enter run  ·  t tmux (background)  ·  h harness  ·  Esc"
+                id: llmHeader
+                width: llmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
+                text: "llm  ·  Enter run  ·  t tmux (background)  ·  h backend  ·  Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
                 font.pixelSize: theme.fontSize - 3
@@ -1871,7 +1880,7 @@ PanelWindow {
 
             ListView {
                 width: llmPopup.width - theme.pad * 2
-                height: llmPopup.height - theme.pad * 2 - 28
+                height: llmPopup.height - theme.pad * 2 - llmHeader.height - 4
                 clip: true
                 model: root.llmList
                 currentIndex: root.llmIndex
@@ -1908,7 +1917,7 @@ PanelWindow {
         z: 11
         anchors.centerIn: parent
         width: 340
-        height: Math.min(root.llmBackendList.length, 8) * 32 + theme.pad * 2 + 28
+        height: Math.min(root.llmBackendList.length, 8) * 32 + theme.pad * 2 + llmBackendHeader.height + 4
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1920,6 +1929,9 @@ PanelWindow {
             spacing: 4
 
             Text {
+                id: llmBackendHeader
+                width: llmBackendPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
                 text: "backend for this run  ·  j/k, Enter, Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
@@ -1928,7 +1940,7 @@ PanelWindow {
 
             ListView {
                 width: llmBackendPopup.width - theme.pad * 2
-                height: llmBackendPopup.height - theme.pad * 2 - 28
+                height: llmBackendPopup.height - theme.pad * 2 - llmBackendHeader.height - 4
                 clip: true
                 model: root.llmBackendList
                 currentIndex: root.llmBackendIndex
@@ -2126,23 +2138,28 @@ PanelWindow {
         z: 10
         anchors.centerIn: parent
         width: 340
-        height: 70
+        height: bulkConfirmCol.implicitHeight + theme.pad * 2
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
         border.width: 1.5
 
         Column {
+            id: bulkConfirmCol
             anchors.fill: parent
             anchors.margins: theme.pad
             spacing: 8
             Text {
+                width: bulkConfirmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
                 text: "delete " + root.bulkConfirmIds.length + " selected entries?"
                 color: theme.fg
                 font.family: theme.fontUi
                 font.pixelSize: theme.fontSize
             }
             Text {
+                width: bulkConfirmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
                 text: "y / Enter to confirm  ·  any other key cancels"
                 color: theme.subtext
                 font.family: theme.fontMono
