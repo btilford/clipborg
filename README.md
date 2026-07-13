@@ -27,13 +27,19 @@ replacement with richer metadata and management tooling.
   `[[actions]]` in config — `{content_urlenc}` is available for URL templates.
 - `clipborg insert` for external sources (nvim `TextYankPost` hook) with
   filetype/register/line-range metadata.
-- LLM prompt actions: pipe an entry through a configurable harness (claude
-  CLI, opencode, any argv template) with per-category prompt files. Run it
+- LLM prompt actions: pipe an entry through a prompt file, on either of two
+  backends. A **harness** is a subprocess (claude CLI, opencode, any argv
+  template) — the right shape for work: agentic, multi-turn, tool-using. Run it
   captured (the answer comes back for you to copy/store), in a background tmux
-  session, or in the foreground with the harness taking over the terminal.
-  CLI (`clipborg llm`), TUI (`i`), and IPC (`llm`, `llm_prompts`,
-  `llm_harnesses`, `llm_insert` ops — the `llm` reply carries the harness
-  `output`, so a GUI can show the answer without it being stored).
+  session, or in the foreground with the harness taking over the terminal. An
+  **api** provider (`[[llm.providers]]`, `anthropic` or `openai`-shaped — the
+  latter is also what Ollama, llama.cpp and vLLM serve) is one HTTPS request —
+  the right shape for a question: the answer streams in token by token instead
+  of arriving all at once at the end. A prompt picks one with `harness = ` or
+  `api = "provider/model"`; `h` overrides it for a single run.
+  CLI (`clipborg llm`), TUI (`i`), and IPC (`llm_stream` for the streamed
+  answer, `llm` for tmux runs, plus `llm_prompts`, `llm_backends`,
+  `llm_insert`).
 
 ## Install
 

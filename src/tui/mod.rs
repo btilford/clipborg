@@ -79,7 +79,7 @@ enum Mode {
     /// one run can go somewhere else without editing config.
     LlmBackendPicker {
         prompt: crate::llm::Prompt,
-        choices: Vec<BackendChoice>,
+        choices: Vec<crate::llm::BackendRef>,
         selected: usize,
         force_edit: bool,
         requested: Option<crate::llm::LlmMode>,
@@ -125,59 +125,6 @@ enum Mode {
     Help {
         scroll: u16,
     },
-}
-
-/// One row of the backend picker. The menu is flat rather than a real two-level
-/// walk (`API ▸ anthropic ▸ model`): every leaf is a runnable backend, so the
-/// extra level would cost a mode and a keystroke to reach exactly the same set.
-/// The group prefix carries the hierarchy instead.
-#[derive(Debug, Clone)]
-pub enum BackendChoice {
-    Harness {
-        id: String,
-        label: String,
-    },
-    /// `spec` is what `effective_backend` takes: `"provider/model"`.
-    Api {
-        spec: String,
-    },
-}
-
-impl BackendChoice {
-    /// Stable identity of a row, used to mark the prompt's own default.
-    fn key(&self) -> &str {
-        match self {
-            BackendChoice::Harness { id, .. } => id,
-            BackendChoice::Api { spec } => spec,
-        }
-    }
-}
-
-/// Every backend a run could go to: the harnesses, then each provider's models.
-/// A provider with no `models` list still contributes its default model, since
-/// that is the one thing it is guaranteed to be able to run.
-fn backend_choices(llm: &crate::llm::LlmConfig) -> Vec<BackendChoice> {
-    let mut choices: Vec<BackendChoice> = llm
-        .all_harnesses()
-        .into_iter()
-        .map(|h| BackendChoice::Harness {
-            label: h.label.clone().unwrap_or_else(|| h.id.clone()),
-            id: h.id,
-        })
-        .collect();
-    for provider in &llm.providers {
-        let models: Vec<String> = if provider.models.is_empty() {
-            provider.default_model().map(String::from).into_iter().collect()
-        } else {
-            provider.models.clone()
-        };
-        for model in models {
-            choices.push(BackendChoice::Api {
-                spec: format!("{}/{}", provider.id, model),
-            });
-        }
-    }
-    choices
 }
 
 /// The live half of an `LlmRun`. Both backends produce this: a harness sends one
@@ -1308,14 +1255,8 @@ fn run_app(
                 }
                 KeyCode::Char('h') => {
                     let prompt = prompts[*selected].clone();
-                    let choices = backend_choices(&app.llm);
-                    let default_key = match app.llm.effective_backend(&prompt, None, None) {
-                        Ok(crate::llm::Backend::Harness(h)) => h.id,
-                        Ok(crate::llm::Backend::Api(t)) => {
-                            format!("{}/{}", t.provider.id, t.model)
-                        }
-                        Err(_) => String::new(),
-                    };
+                    let choices = app.llm.backends();
+                    let default_key = app.llm.default_backend_key(&prompt);
                     let sel = choices
                         .iter()
                         .position(|c| c.key() == default_key)
@@ -1355,13 +1296,20 @@ fn run_app(
                     };
                     // The override picks the backend for this run only; the prompt's
                     // config is untouched.
+                    let key = choices[selected].key();
                     let (harness, api) = match &choices[selected] {
-                        BackendChoice::Harness { id, .. } => (Some(id.as_str()), None),
-                        BackendChoice::Api { spec } => (None, Some(spec.as_str())),
+                        crate::llm::BackendRef::Harness { .. } => (Some(key.as_str()), None),
+                        crate::llm::BackendRef::Api { .. } => (None, Some(key.as_str())),
                     };
-                    if let Some(argv) =
-                        start_llm_run(terminal, &mut app, prompt, force_edit, requested, harness, api)?
-                    {
+                    if let Some(argv) = start_llm_run(
+                        terminal,
+                        &mut app,
+                        prompt,
+                        force_edit,
+                        requested,
+                        harness,
+                        api,
+                    )? {
                         return Ok(Some(argv));
                     }
                 }
@@ -2127,7 +2075,7 @@ fn draw_llm_picker(
 fn draw_llm_backend_picker(
     f: &mut ratatui::Frame,
     area: Rect,
-    choices: &[BackendChoice],
+    choices: &[crate::llm::BackendRef],
     selected: usize,
     default_key: &str,
     theme: &Theme,
@@ -2151,9 +2099,8 @@ fn draw_llm_backend_picker(
                 Style::default().fg(theme.fg)
             };
             let row = match c {
-                BackendChoice::Harness { label, .. } => format!("Harness  {label}"),
-                BackendChoice::Api { spec } => {
-                    let (provider, model) = spec.split_once('/').unwrap_or((spec, ""));
+                crate::llm::BackendRef::Harness { label, .. } => format!("Harness  {label}"),
+                crate::llm::BackendRef::Api { provider, model } => {
                     format!("API      {provider} ▸ {model}")
                 }
             };

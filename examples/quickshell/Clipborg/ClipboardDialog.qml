@@ -149,12 +149,13 @@ PanelWindow {
     property int llmIndex: 0
     property bool llmOpen: false
     property int llmForId: -1
-    // Harness override sub-list (`h`), mirroring the TUI's `h` key. `llmPending*`
+    // Backend override sub-list (`h`), mirroring the TUI's `h` key: every harness
+    // and every provider/model pair. `llmPending*`
     // holds the run the picker will fire once a harness is chosen.
-    property var llmHarnessList: []
-    property int llmHarnessIndex: 0
-    property bool llmHarnessOpen: false
-    property string llmHarnessDefault: ""
+    property var llmBackendList: []
+    property int llmBackendIndex: 0
+    property bool llmBackendOpen: false
+    property string llmBackendDefault: ""
     property string llmPendingPrompt: ""
     property string llmPendingLabel: ""
     property string llmPendingMode: ""
@@ -285,12 +286,12 @@ PanelWindow {
                     root.llmList = msg.prompts || [];
                     root.llmIndex = 0;
                     root.llmOpen = root.llmList.length > 0;
-                } else if (desc.kind === "llm_harnesses") {
-                    root.llmHarnessList = msg.harnesses || [];
-                    root.llmHarnessDefault = msg.default_id || "";
-                    const at = root.llmHarnessList.findIndex(h => h.id === root.llmHarnessDefault);
-                    root.llmHarnessIndex = at < 0 ? 0 : at;
-                    root.llmHarnessOpen = root.llmHarnessList.length > 0;
+                } else if (desc.kind === "llm_backends") {
+                    root.llmBackendList = msg.backends || [];
+                    root.llmBackendDefault = msg.default_key || "";
+                    const at = root.llmBackendList.findIndex(b => b.key === root.llmBackendDefault);
+                    root.llmBackendIndex = at < 0 ? 0 : at;
+                    root.llmBackendOpen = root.llmBackendList.length > 0;
                     root.llmOpen = false;
                 } else if (desc.kind === "llm_insert") {
                     // `i` in the result view stored the answer — hold the id so the
@@ -485,24 +486,29 @@ PanelWindow {
         llmOpen = false;
         llmList = [];
     }
-    // `h` on a prompt: ask the daemon which harnesses exist and which one this
-    // prompt would resolve to, then let the user pick a different one for this run.
-    function openLlmHarness(promptId, label, mode) {
+    // `h` on a prompt: ask the daemon which backends exist and which one this
+    // prompt would resolve to, then let the user send this run somewhere else —
+    // another harness, or a provider/model.
+    function openLlmBackend(promptId, label, mode) {
         llmPendingPrompt = promptId;
         llmPendingLabel = label || promptId;
         llmPendingMode = mode || "";
         sendReq({
-            kind: "llm_harnesses"
+            kind: "llm_backends"
         }, {
-            op: "llm_harnesses",
+            op: "llm_backends",
             prompt: promptId
         });
     }
-    function closeLlmHarness() {
-        llmHarnessOpen = false;
-        llmHarnessList = [];
+    function closeLlmBackend() {
+        llmBackendOpen = false;
+        llmBackendList = [];
     }
-    function runLlm(promptId, label, mode, harness) {
+    // `backend` is one row from `llm_backends` ({kind, key, label}), or null to let
+    // the prompt's own config decide. Which request field the key goes in is the
+    // only thing `kind` is for: a harness id and an `api` spec are different
+    // backends, and the daemon rejects a prompt that names both.
+    function runLlm(promptId, label, mode, backend) {
         // Fired on the dedicated llmSocket, not `socket`: a run holds its connection
         // for the whole completion, which would stall list/get/actions if it shared
         // the main socket. That dedicated socket is also why there is no reqQueue
@@ -519,15 +525,17 @@ PanelWindow {
         };
         if (mode)
             req.mode = mode;
-        if (harness)
-            req.harness = harness;
-        root.llmRunLabel = (label || promptId) + (harness ? "  ·  " + harness : "") + (mode === "tmux" ? "  ·  tmux" : "");
+        if (backend && backend.kind === "harness")
+            req.harness = backend.key;
+        else if (backend && backend.kind === "api")
+            req.api = backend.key;
+        root.llmRunLabel = (label || promptId) + (backend ? "  ·  " + backend.key : "") + (mode === "tmux" ? "  ·  tmux" : "");
         root.llmResultBody = "";
         root.llmResultEntryId = -1;
         root.llmResultCopied = false;
         root.llmRunning = true;
         closeLlm();
-        closeLlmHarness();
+        closeLlmBackend();
         if (!root.llmSocket || !root.llmSocket.connected) {
             root.llmRunning = false;
             root.llmResultBody = "the clipborg daemon isn't reachable";
@@ -1099,18 +1107,18 @@ PanelWindow {
                             e.accepted = true;
                             return;
                         }
-                        if (root.llmHarnessOpen) {
+                        if (root.llmBackendOpen) {
                             // harness override sub-list — Enter fires the pending run
                             if (e.key === Qt.Key_Escape) {
                                 root.closeLlmHarness();
                             } else if (e.key === Qt.Key_Down || e.key === Qt.Key_J || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmHarnessIndex = Math.min(root.llmHarnessIndex + 1, root.llmHarnessList.length - 1);
+                                root.llmBackendIndex = Math.min(root.llmBackendIndex + 1, root.llmBackendList.length - 1);
                             } else if (e.key === Qt.Key_Up || e.key === Qt.Key_K || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmHarnessIndex = Math.max(root.llmHarnessIndex - 1, 0);
+                                root.llmBackendIndex = Math.max(root.llmBackendIndex - 1, 0);
                             } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                const h = root.llmHarnessList[root.llmHarnessIndex];
+                                const b = root.llmBackendList[root.llmBackendIndex];
                                 if (h)
-                                    root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, h.id);
+                                    root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, b);
                             }
                             e.accepted = true;
                             return;
@@ -1126,15 +1134,15 @@ PanelWindow {
                                 root.llmIndex = Math.max(root.llmIndex - 1, 0);
                             } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
                                 if (p)
-                                    root.runLlm(p.id, p.label, "", "");
+                                    root.runLlm(p.id, p.label, "", null);
                             } else if (e.key === Qt.Key_T) {
                                 // background tmux session — the answer lands in the
                                 // session, not here
                                 if (p)
-                                    root.runLlm(p.id, p.label, "tmux", "");
+                                    root.runLlm(p.id, p.label, "tmux", null);
                             } else if (e.key === Qt.Key_H) {
                                 if (p)
-                                    root.openLlmHarness(p.id, p.label, "");
+                                    root.openLlmBackend(p.id, p.label, "");
                             }
                             e.accepted = true;
                             return;
@@ -1893,14 +1901,14 @@ PanelWindow {
         }
     }
 
-    // ---- llm harness override (`h` on a prompt) ----
+    // ---- llm backend override (`h` on a prompt) ----
     Rectangle {
-        id: llmHarnessPopup
-        visible: root.llmHarnessOpen
+        id: llmBackendPopup
+        visible: root.llmBackendOpen
         z: 11
         anchors.centerIn: parent
         width: 340
-        height: Math.min(root.llmHarnessList.length, 8) * 32 + theme.pad * 2 + 28
+        height: Math.min(root.llmBackendList.length, 8) * 32 + theme.pad * 2 + 28
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1912,23 +1920,23 @@ PanelWindow {
             spacing: 4
 
             Text {
-                text: "harness for this run  ·  j/k, Enter, Esc"
+                text: "backend for this run  ·  j/k, Enter, Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
                 font.pixelSize: theme.fontSize - 3
             }
 
             ListView {
-                width: llmHarnessPopup.width - theme.pad * 2
-                height: llmHarnessPopup.height - theme.pad * 2 - 28
+                width: llmBackendPopup.width - theme.pad * 2
+                height: llmBackendPopup.height - theme.pad * 2 - 28
                 clip: true
-                model: root.llmHarnessList
-                currentIndex: root.llmHarnessIndex
+                model: root.llmBackendList
+                currentIndex: root.llmBackendIndex
                 onCurrentIndexChanged: if (currentIndex >= 0)
                     positionViewAtIndex(currentIndex, ListView.Contain)
                 delegate: Rectangle {
-                    readonly property bool current: index === root.llmHarnessIndex
-                    width: llmHarnessPopup.width - theme.pad * 2
+                    readonly property bool current: index === root.llmBackendIndex
+                    width: llmBackendPopup.width - theme.pad * 2
                     height: 28
                     radius: 4
                     color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.25) : "transparent"
@@ -1936,14 +1944,16 @@ PanelWindow {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 8
-                        text: modelData.label + (modelData.id === root.llmHarnessDefault ? "  (default)" : "")
+                        // The kind prefix is what carries the hierarchy the flat
+                        // list gives up: a harness, or a provider's model.
+                        text: (modelData.kind === "api" ? "API      " : "Harness  ") + modelData.label + (modelData.key === root.llmBackendDefault ? "  (default)" : "")
                         color: theme.fg
                         font.family: theme.fontUi
                         font.pixelSize: theme.fontSize - 1
                     }
                     MouseArea {
                         anchors.fill: parent
-                        onClicked: root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, modelData.id)
+                        onClicked: root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, modelData)
                     }
                 }
             }

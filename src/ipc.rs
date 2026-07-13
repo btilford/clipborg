@@ -527,29 +527,44 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Err(e) => (json!({"error": format!("{e:#}")}), false),
             }
         }
-        // Harnesses a run could use, with the one this prompt would resolve to
-        // marked — lets a GUI offer the same per-run override as the TUI's `h`
-        // key. `prompt` is optional; without it `default_id` is the `[llm]`
-        // default_harness.
-        "llm_harnesses" => {
+        // Every backend a run could go to — each harness, and each provider/model
+        // pair — with the one this prompt would resolve to marked, so a GUI can
+        // offer the same per-run override as the TUI's `h` key. Replaces the
+        // harness-only `llm_harnesses`, which could no longer name the default of
+        // an api prompt. `prompt` is optional; without it the default is the
+        // `[llm]` default_harness.
+        //
+        // `key` is what the caller sends back: as `harness` for a harness row, as
+        // `api` for an api row. The `kind` field says which.
+        "llm_backends" => {
             let r: LlmReq = serde_json::from_value(req.clone()).unwrap_or_default();
-            let default_id = match r.prompt.as_deref() {
+            let default_key = match r.prompt.as_deref() {
                 Some(id) => match config.llm.prompt(id) {
-                    Ok(p) => p
-                        .harness
-                        .clone()
-                        .unwrap_or_else(|| config.llm.default_harness.clone()),
+                    Ok(p) => config.llm.default_backend_key(p),
                     Err(e) => return (json!({"error": e.to_string()}), false),
                 },
                 None => config.llm.default_harness.clone(),
             };
             let out: Vec<Value> = config
                 .llm
-                .all_harnesses()
+                .backends()
                 .iter()
-                .map(|h| json!({"id": h.id, "label": h.label.clone().unwrap_or_else(|| h.id.clone())}))
+                .map(|b| match b {
+                    crate::llm::BackendRef::Harness { id, label } => json!({
+                        "kind": "harness",
+                        "key": id,
+                        "label": label,
+                    }),
+                    crate::llm::BackendRef::Api { provider, model } => json!({
+                        "kind": "api",
+                        "key": b.key(),
+                        "label": format!("{provider} ▸ {model}"),
+                        "provider": provider,
+                        "model": model,
+                    }),
+                })
                 .collect();
-            (json!({"harnesses": out, "default_id": default_id}), false)
+            (json!({"backends": out, "default_key": default_key}), false)
         }
         // Live nvim registers, same source as the TUI's `R` browser: queried fresh from a
         // running nvim's RPC socket, never the db. A GUI has no other way to reach them —

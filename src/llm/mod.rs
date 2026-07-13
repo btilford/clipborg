@@ -134,6 +134,70 @@ pub enum Backend {
     Api(ApiTarget),
 }
 
+/// One *selectable* backend, for a picker: a harness, or one provider/model
+/// pair. Flat rather than a two-level provider/model tree, because every leaf is
+/// runnable — the extra level would only add a step to reach the same set. Lives
+/// here rather than in the TUI so the terminal and a GUI over IPC offer the same
+/// menu from the same source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendRef {
+    Harness { id: String, label: String },
+    Api { provider: String, model: String },
+}
+
+impl BackendRef {
+    /// What names this backend to `effective_backend` — a harness id, or the
+    /// `provider/model` spec an `api =` would have carried.
+    pub fn key(&self) -> String {
+        match self {
+            BackendRef::Harness { id, .. } => id.clone(),
+            BackendRef::Api { provider, model } => format!("{provider}/{model}"),
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Every backend a run could be sent to: the harnesses, then each provider's
+    /// models. A provider with no `models` list still contributes its default
+    /// model — the one thing it is guaranteed to be able to run.
+    pub fn backends(&self) -> Vec<BackendRef> {
+        let mut out: Vec<BackendRef> = self
+            .all_harnesses()
+            .into_iter()
+            .map(|h| BackendRef::Harness {
+                label: h.label.clone().unwrap_or_else(|| h.id.clone()),
+                id: h.id,
+            })
+            .collect();
+        for provider in &self.providers {
+            let models: Vec<String> = if provider.models.is_empty() {
+                provider
+                    .default_model()
+                    .map(String::from)
+                    .into_iter()
+                    .collect()
+            } else {
+                provider.models.clone()
+            };
+            out.extend(models.into_iter().map(|model| BackendRef::Api {
+                provider: provider.id.clone(),
+                model,
+            }));
+        }
+        out
+    }
+
+    /// The key of the backend this prompt would use on its own — what a picker
+    /// marks as the default before the user overrides it.
+    pub fn default_backend_key(&self, prompt: &Prompt) -> String {
+        match self.effective_backend(prompt, None, None) {
+            Ok(Backend::Harness(h)) => h.id,
+            Ok(Backend::Api(t)) => format!("{}/{}", t.provider.id, t.model),
+            Err(_) => String::new(),
+        }
+    }
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
