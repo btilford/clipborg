@@ -165,8 +165,9 @@ HARNESS  precedence: --harness > the prompt's `harness` > `[llm] default_harness
 A harness is an argv template. Without a {prompt} placeholder the composed
 prompt is piped to the harness's stdin (keeping clipboard content out of `ps`);
 with one it is substituted per-element. `argv_tmux` gives interactive modes
-(tmux/foreground) a different argv — the builtin `claude` uses `claude -p` for
-capture and bare `claude` interactively.
+(tmux/foreground) a different argv — a `claude` harness wants `claude -p` for
+capture and bare `claude` interactively. There are no built-in harnesses:
+`clipborg init` detects what is on $PATH and writes it into config.toml.
 
 EXAMPLES
   clipborg llm 42 --list                  # prompts that match entry 42
@@ -202,10 +203,46 @@ EXAMPLES
     Prune,
     /// Interactive TUI
     Tui,
+    /// Detect installed harnesses and API keys, and write a starter config
+    ///
+    /// clipborg ships no built-in harness or provider list. This probes $PATH and the
+    /// environment and *writes* what it finds, so the result is a file you can read, edit
+    /// and delete — not a table baked into the binary.
+    Init {
+        /// Overwrite an existing config
+        #[arg(long)]
+        force: bool,
+        /// Write to stdout instead of the config file
+        #[arg(long)]
+        print: bool,
+        /// Write somewhere other than $XDG_CONFIG_HOME/clipborg/config.toml
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+    },
 }
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
+
+    // Before `Config::load`, deliberately: a missing config is the normal reason to run this,
+    // and a config that fails to load (an unset `${API_KEY}`, say) is a good one.
+    if let Command::Init { force, print, path } = cli.command {
+        let found = crate::init::run(path, force, print)?;
+        if let Some(written) = &found.written_to {
+            println!("wrote {}", written.display());
+            let list = |what: &str, ids: &[String]| {
+                if ids.is_empty() {
+                    println!("  no {what} detected");
+                } else {
+                    println!("  {what}: {}", ids.join(", "));
+                }
+            };
+            list("harnesses", &found.harnesses);
+            list("providers", &found.providers);
+        }
+        return Ok(());
+    }
+
     let config = Config::load()?;
 
     if let Command::Daemon = cli.command {
@@ -214,7 +251,8 @@ pub fn run() -> Result<()> {
 
     let conn = db::open(&config.db_path()?)?;
     match cli.command {
-        Command::Daemon => unreachable!(),
+        // Both are handled above, before the config is loaded.
+        Command::Daemon | Command::Init { .. } => unreachable!(),
         Command::List {
             json,
             query,
@@ -465,7 +503,7 @@ pub fn run() -> Result<()> {
             let p = config.llm.prompt(&prompt_id)?;
             let backend = config.llm.effective_backend(p, harness.as_deref(), None)?;
             let mut composed = crate::llm::compose_for(p, &e)?;
-            if edit || p.edit_before_send {
+            if edit || config.llm.effective_edit_before_send(p) {
                 composed = crate::editing::edit_in_editor(&composed)?;
             }
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -8,6 +8,7 @@ mod db;
 mod editing;
 mod highlight;
 mod imagepreview;
+mod init;
 mod ipc;
 mod llm;
 mod registers;

@@ -157,33 +157,14 @@ enum Grouping {
     Host,
 }
 
-/// A content-type tab: a named, saved category filter. The set is fixed rather than derived
-/// from what's in the db, so the tab bar doesn't reshuffle as entries come and go.
-///
-/// This table is mirrored by the quickshell dialog's tab bar (same order, same category
-/// lists) — the TUI and the GUI are meant to be the same tool wearing different clothes, so
-/// a tab that exists in one exists in the other. Adding a tab means adding it to both.
-struct Tab {
-    label: &'static str,
-    /// Comma-list understood by `ListFilter::category`. Empty = no category filter.
-    /// Some tabs span several categories: "images" means both a pasted bitmap and a path
-    /// to an image file, which are different categories but the same thing to a user.
-    categories: &'static str,
-    /// In tree view, group by site instead of by app. Grouping urls under the browser they
-    /// were copied from says nothing — they all came from the browser.
-    by_host: bool,
-}
-
-const TABS: &[Tab] = &[
-    Tab { label: "all", categories: "", by_host: false },
-    Tab { label: "📝 text", categories: "text", by_host: false },
-    Tab { label: "💻 code", categories: "code", by_host: false },
-    Tab { label: "🔗 urls", categories: "url", by_host: true },
-    Tab { label: "🖼 images", categories: "image,image-path", by_host: false },
-    Tab { label: "🗂 files", categories: "files,file-path", by_host: false },
-    Tab { label: "🎨 colors", categories: "color", by_host: false },
-    Tab { label: "✉ emails", categories: "email", by_host: false },
-];
+// The tab bar used to be a `const TABS` here, hand-mirrored by a copy of the same array in the
+// quickshell QML — with a comment asking the two to stay in sync. They didn't: the QML had
+// grown a registers tab this never learned about. It is now `[[tui.tabs]]`, resolved by
+// `Config::tabs()`, and the dialog draws its own bar from its own QML, because presentation is
+// each front-end's business. What the two share is `[features]`, the capabilities.
+//
+// The set is still fixed at startup rather than derived from what's in the db, so the bar
+// doesn't reshuffle as entries come and go.
 
 /// Which pane has keyboard focus. `Tab` toggles; the list pane owns j/k/h/l navigation as
 /// before, the detail pane repurposes j/k/Up/Down plus vim-style paging (Ctrl-d/u half page,
@@ -274,7 +255,9 @@ struct App {
     cursor: usize,
     mode: Mode,
     view: View,
-    /// Index into `TABS`.
+    /// The tab bar, resolved from `[[tui.tabs]]` at startup. Never empty.
+    tabs: Vec<crate::config::ResolvedTab>,
+    /// Index into `tabs`.
     tab: usize,
     tree: TreeState,
     bulk: BulkDeleteState,
@@ -282,6 +265,7 @@ struct App {
     status: String,
     all_actions: Vec<Action>,
     llm: crate::llm::LlmConfig,
+    features: crate::config::Features,
     /// Builtin app glyphs with `[tui.icons]` merged over them. Built once — consulted
     /// per row, per frame.
     icons: IconMap,
@@ -447,8 +431,10 @@ fn display_window_title(e: &Entry) -> String {
 }
 
 impl App {
-    fn tab(&self) -> &'static Tab {
-        &TABS[self.tab]
+    /// `Config::tabs()` guarantees a non-empty bar and `switch_tab` clamps the index, so the
+    /// current tab always exists.
+    fn tab(&self) -> &crate::config::ResolvedTab {
+        &self.tabs[self.tab]
     }
 
     fn grouping(&self) -> Grouping {
@@ -474,9 +460,9 @@ impl App {
     /// typed into `f` still wins — until the tab changes, which is the point at which the
     /// user has said what they want to see.
     fn switch_tab(&mut self, tab: usize, conn: &Connection) -> Result<()> {
-        self.tab = tab.min(TABS.len() - 1);
-        let cats = self.tab().categories;
-        self.filter.category = (!cats.is_empty()).then(|| cats.to_string());
+        self.tab = tab.min(self.tabs.len() - 1);
+        let cats = self.tab().categories.clone();
+        self.filter.category = (!cats.is_empty()).then_some(cats);
         self.filter.group_by = self.group_by();
         self.cursor = 0;
         self.reload(conn)?;
@@ -770,6 +756,7 @@ fn run_app(
         cursor: 0,
         mode: Mode::Normal,
         view: View::Flat,
+        tabs: config.tabs(),
         tab: 0,
         tree: TreeState::default(),
         bulk: BulkDeleteState::default(),
@@ -780,6 +767,7 @@ fn run_app(
         status: "? for help".into(),
         all_actions: config.all_actions(),
         llm: config.llm.clone(),
+        features: config.features.clone(),
         icons: IconMap::new(&config.tui.icons),
         terminal: config.terminal.clone(),
         focus: Pane::List,
@@ -833,7 +821,7 @@ fn run_app(
                 // typed filter — it's where you are — so it survives, along with its
                 // category. Leaving the tab but keeping its rows would be a lie.
                 KeyCode::Esc => {
-                    let cats = app.tab().categories;
+                    let cats = app.tab().categories.clone();
                     app.filter = ListFilter {
                         category: (!cats.is_empty()).then(|| cats.to_string()),
                         group_by: app.filter.group_by.clone(),
@@ -844,17 +832,17 @@ fn run_app(
                     app.status = "search and filters cleared".into();
                 }
                 KeyCode::Char(']') => {
-                    let next = (app.tab + 1) % TABS.len();
+                    let next = (app.tab + 1) % app.tabs.len();
                     app.switch_tab(next, conn)?;
                 }
                 KeyCode::Char('[') => {
-                    let prev = (app.tab + TABS.len() - 1) % TABS.len();
+                    let prev = (app.tab + app.tabs.len() - 1) % app.tabs.len();
                     app.switch_tab(prev, conn)?;
                 }
                 // 1-8 jump straight to a tab.
                 KeyCode::Char(c @ '1'..='9') => {
                     let n = c as usize - '1' as usize;
-                    if n < TABS.len() {
+                    if n < app.tabs.len() {
                         app.switch_tab(n, conn)?;
                     }
                 }
@@ -928,6 +916,11 @@ fn run_app(
                 // p: toggle favorite (forever). s: toggle session pin. u: prompt
                 // for an `until` duration. Three simple keys instead of a modal
                 // picker, matching the four pin modes without extra ceremony.
+                KeyCode::Char('p') | KeyCode::Char('P')
+                    if app.focus == Pane::List && !app.features.pinning =>
+                {
+                    app.status = "pinning is disabled".into();
+                }
                 KeyCode::Char('p') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         let id = e.id;
@@ -1048,6 +1041,9 @@ fn run_app(
                     app.reload(conn)?;
                     app.status = "reloaded".into();
                 }
+                KeyCode::Char('R') if !app.features.registers => {
+                    app.status = "registers are disabled".into();
+                }
                 KeyCode::Char('R') => {
                     let entries = crate::registers::query_live_registers_with_timeout();
                     if entries.is_empty() {
@@ -1121,7 +1117,7 @@ fn run_app(
             },
             Mode::Filter(buf) => match key.code {
                 KeyCode::Enter => {
-                    apply_filter_tokens(&mut app.filter, buf, TABS[app.tab].categories);
+                    apply_filter_tokens(&mut app.filter, buf, &app.tabs[app.tab].categories.clone());
                     app.mode = Mode::Normal;
                     app.reload(conn)?;
                 }
@@ -1260,6 +1256,9 @@ fn run_app(
                     {
                         return Ok(Some(argv));
                     }
+                }
+                KeyCode::Char('h') if !app.llm.features.backend_picker => {
+                    app.status = "llm: the backend picker is disabled".into();
                 }
                 KeyCode::Char('h') => {
                     let prompt = prompts[*selected].clone();
@@ -1427,7 +1426,7 @@ fn run_app(
                             apply_filter_tokens(
                                 &mut app.filter,
                                 &app.bulk.filter_buf.clone(),
-                                TABS[app.tab].categories,
+                                &app.tabs[app.tab].categories.clone(),
                             );
                             app.bulk.editing = BulkInput::None;
                             app.reload(conn)?;
@@ -1674,7 +1673,7 @@ fn start_llm_run(
             return Ok(None);
         }
     };
-    if force_edit || prompt.edit_before_send {
+    if force_edit || app.llm.effective_edit_before_send(&prompt) {
         disable_raw_mode()?;
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         let edited = editing::edit_in_editor(&composed);
@@ -1945,7 +1944,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
 fn draw_tabs(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let mut spans = vec![Span::raw(" ")];
-    for (i, tab) in TABS.iter().enumerate() {
+    for (i, tab) in app.tabs.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
         }
@@ -1956,7 +1955,7 @@ fn draw_tabs(f: &mut ratatui::Frame, area: Rect, app: &App) {
         } else {
             Style::default().fg(theme.subtext)
         };
-        spans.push(Span::styled(tab.label, style));
+        spans.push(Span::styled(tab.label.clone(), style));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -2496,7 +2495,7 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let mut status = format!("{total} entries ({shape})");
     // No "(Esc clears)" here — the title is only ~half the screen wide and a long summary
     // would push it off the end. The footer advertises `Esc clear` whenever this is `Some`.
-    if let Some(summary) = active_filter_summary(&app.filter, db::now(), app.tab().categories) {
+    if let Some(summary) = active_filter_summary(&app.filter, db::now(), &app.tab().categories) {
         status.push_str(&format!(" — {summary}"));
     }
     let title = Line::from(vec![
@@ -2757,7 +2756,7 @@ fn footer_hint(app: &App) -> String {
         }
         Mode::Normal | Mode::PendingZ => {
             let mut s = String::from("? help · [ ] tabs");
-            if active_filter_summary(&app.filter, db::now(), app.tab().categories).is_some() {
+            if active_filter_summary(&app.filter, db::now(), &app.tab().categories).is_some() {
                 s.push_str(" · Esc clear");
             }
             // Fits 80 columns exactly without `Esc clear`; with it, the tail clips — which is
