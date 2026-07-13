@@ -547,6 +547,50 @@ PanelWindow {
         default: return "";
         }
     }
+    // ---- app icons ----
+    // The toplevel protocol carries no icon, so an entry's icon is a freedesktop
+    // lookup: app_class (a Wayland app_id) -> .desktop entry -> Icon= -> icon theme.
+    //
+    // DesktopEntries populates *asynchronously*, and the scan only starts once
+    // something BINDS to `.applications` — calling heuristicLookup() imperatively
+    // never kicks it off and returns null forever. This binding is what starts it.
+    readonly property var desktopEntries: DesktopEntries.applications ? DesktopEntries.applications.values : []
+
+    // The scan streams in one entry at a time (~170 change signals). Re-resolving
+    // every visible row on each of those is pointless, so icons resolve against a
+    // generation counter that settles once the scan goes quiet.
+    property int iconGeneration: 0
+    property var iconCache: ({})
+    onDesktopEntriesChanged: iconSettle.restart()
+    Timer {
+        id: iconSettle
+        interval: 120
+        onTriggered: {
+            // Lookups made before the scan finished cached a miss — drop them.
+            root.iconCache = ({});
+            root.iconGeneration++;
+        }
+    }
+
+    /// app_class -> themed icon path, "" when nothing resolves (caller falls back
+    /// to the category glyph). `generation` is unused except as the binding
+    /// dependency that re-runs delegates when the entry scan lands — don't drop it.
+    function appIconPath(appClass, generation) {
+        if (!appClass)
+            return "";
+        if (appClass in root.iconCache)
+            return root.iconCache[appClass];
+        // heuristicLookup is the lenient matcher: app_ids and desktop-file ids
+        // disagree on case and reverse-DNS prefixes. The entry's Icon= is what we
+        // want, NOT the app_id — e.g. app_id `brave-browser` has icon `brave-desktop`,
+        // and the icon theme has nothing named `brave-browser`.
+        const entry = DesktopEntries.heuristicLookup(appClass);
+        const name = entry && entry.icon ? entry.icon : appClass;
+        // check=true returns "" instead of a broken path when the theme has no icon.
+        const path = Quickshell.iconPath(name, true);
+        root.iconCache[appClass] = path;
+        return path;
+    }
     function itemRow(c) {
         const pinMode = c.pin_mode || "none";
         const badge = root.pinBadge(pinMode);
@@ -1116,19 +1160,51 @@ PanelWindow {
                         color: "transparent"
                         radius: 4
 
-                        // app/window tree headers: fold arrow + label
-                        Text {
+                        // app/window tree headers: fold arrow + app icon + label
+                        Row {
+                            id: headerRow
                             visible: del.isHeader
                             anchors.left: parent.left
                             anchors.leftMargin: modelData.kind === "header-window" ? 26 : 14
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
                             anchors.verticalCenter: parent.verticalCenter
-                            text: (modelData.collapsed ? "▸ " : "▾ ") + modelData.label
-                            color: theme.subtext
-                            font.family: theme.fontMono
-                            font.pixelSize: theme.fontSize - 3
-                            font.bold: modelData.kind === "header-app"
-                            elide: Text.ElideRight
-                            width: parent.width - 28
+                            spacing: 6
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modelData.collapsed ? "▸" : "▾"
+                                color: theme.subtext
+                                font.family: theme.fontMono
+                                font.pixelSize: theme.fontSize - 3
+                            }
+
+                            // In tree mode the app header carries the icon and the clip
+                            // rows nested under it don't repeat it.
+                            Image {
+                                id: headerIcon
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: source != ""
+                                source: modelData.kind === "header-app" ? root.appIconPath(modelData.key, root.iconGeneration) : ""
+                                width: 16
+                                height: 16
+                                sourceSize.width: 16
+                                sourceSize.height: 16
+                                fillMode: Image.PreserveAspectFit
+                                asynchronous: true
+                                smooth: true
+                            }
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: headerRow.width - 12 - (headerIcon.visible ? 22 : 0)
+                                text: modelData.label
+                                color: theme.subtext
+                                font.family: theme.fontMono
+                                font.pixelSize: theme.fontSize - 3
+                                font.bold: modelData.kind === "header-app"
+                                elide: Text.ElideRight
+                            }
                         }
 
                         Row {
@@ -1146,6 +1222,23 @@ PanelWindow {
                                 text: root.bulkSelected[modelData.id] ? "☑" : "☐"
                                 color: theme.accent
                                 font.pixelSize: theme.fontSize
+                            }
+
+                            // Flat mode has no app header, so the row itself carries the
+                            // app icon — otherwise nothing on the row says where the clip
+                            // came from (`sub` is pin/category/use-count).
+                            Image {
+                                id: rowAppIcon
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: source != ""
+                                source: (!root.treeMode && modelData.kind === "clip") ? root.appIconPath(modelData.app_class, root.iconGeneration) : ""
+                                width: 16
+                                height: 16
+                                sourceSize.width: 16
+                                sourceSize.height: 16
+                                fillMode: Image.PreserveAspectFit
+                                asynchronous: true
+                                smooth: true
                             }
 
                             Item {
@@ -1174,7 +1267,7 @@ PanelWindow {
                             }
 
                             Column {
-                                width: parent.width - 38
+                                width: parent.width - 38 - (rowAppIcon.visible ? 26 : 0)
                                 anchors.verticalCenter: parent.verticalCenter
                                 Text {
                                     text: modelData.label
