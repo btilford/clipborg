@@ -503,11 +503,17 @@ PanelWindow {
         llmHarnessList = [];
     }
     function runLlm(promptId, label, mode, harness) {
-        // Fired on the dedicated llmSocket, not `socket`: the `llm` op runs the
-        // harness synchronously and blocks its connection until done, which would
-        // stall list/get/actions if it shared the main socket.
+        // Fired on the dedicated llmSocket, not `socket`: a run holds its connection
+        // for the whole completion, which would stall list/get/actions if it shared
+        // the main socket. That dedicated socket is also why there is no reqQueue
+        // here to keep a descriptor at the head of — one run, one channel, and the
+        // frames are self-describing.
+        //
+        // `llm_stream` answers with delta frames and one final `done`; the blocking
+        // `llm` op is kept for tmux, which has nothing to stream (the conversation
+        // lives in the session, not on this socket).
         const req = {
-            op: "llm",
+            op: mode === "tmux" ? "llm" : "llm_stream",
             id: root.llmForId,
             prompt: promptId
         };
@@ -585,6 +591,27 @@ PanelWindow {
                     } catch (e) {
                         return;
                     }
+                    // `llm_stream` frames: deltas append as they arrive, and exactly
+                    // one `done` ends the run — including after an error, so the
+                    // spinner can never be left up by a stream that just stops.
+                    if (msg.event === "delta") {
+                        root.llmResultBody += msg.text || "";
+                        return;
+                    }
+                    if (msg.event === "error") {
+                        root.llmResultBody += (root.llmResultBody ? "\n\n" : "") + "error: " + msg.message;
+                        return;
+                    }
+                    if (msg.event === "done") {
+                        root.llmRunning = false;
+                        if (!root.llmResultBody)
+                            root.llmResultBody = "(empty result)";
+                        root.llmResultEntryId = msg.entry_id || -1;
+                        root.llmResultCopied = !!msg.copied;
+                        root.llmResultOpen = true;
+                        return;
+                    }
+                    // Everything below is the blocking `llm` op, still used for tmux.
                     if (msg.error) {
                         root.llmRunning = false;
                         root.llmResultBody = "error: " + msg.error;
@@ -1985,7 +2012,15 @@ PanelWindow {
                     color: theme.fg
                     font.family: theme.fontMono
                     font.pixelSize: theme.fontSize - 1
-                    text: root.llmRunning ? "…" : root.llmResultBody
+                    // The answer is shown as it streams; the ellipsis only stands in
+                    // for the gap before the first token.
+                    text: root.llmResultBody || (root.llmRunning ? "…" : "")
+                    // A live stream follows its own tail — text arriving below the
+                    // fold that the user has to scroll to is not watching it arrive.
+                    onImplicitHeightChanged: {
+                        if (root.llmRunning)
+                            llmResultFlick.contentY = Math.max(0, implicitHeight - llmResultFlick.height);
+                    }
                 }
             }
         }
