@@ -1998,7 +1998,7 @@ fn draw_registers(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" nvim registers (j/k, Enter copy, Esc) "),
+            .title(" nvim registers "),
     );
     f.render_widget(list, popup);
 }
@@ -2035,7 +2035,7 @@ fn draw_action_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" actions (j/k, Enter, Esc) "),
+            .title(" actions "),
     );
     f.render_widget(list, popup);
 }
@@ -2072,7 +2072,7 @@ fn draw_llm_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" llm prompts (Enter run, e edit, t tmux, T foreground, h backend, Esc) "),
+            .title(" llm prompts "),
     );
     f.render_widget(list, popup);
 }
@@ -2124,7 +2124,7 @@ fn draw_llm_backend_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" llm backend — this run only (j/k, Enter, Esc) "),
+            .title(" llm backend — this run only "),
     );
     f.render_widget(list, popup);
 }
@@ -2170,7 +2170,7 @@ fn draw_llm_dispatch(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(format!(" {} — how to run? (j/k, Enter, Esc) ", prompt.label)),
+            .title(format!(" {} — how to run? ", prompt.label)),
     );
     f.render_widget(list, popup);
 }
@@ -2205,13 +2205,13 @@ fn draw_llm_run(
             const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
             let elapsed = started.elapsed();
             let frame = FRAMES[(elapsed.as_millis() / 150) as usize % FRAMES.len()];
-            format!("{frame} {}s (Esc cancels)", elapsed.as_secs())
+            format!("{frame} {}s", elapsed.as_secs())
         }
         None => match (inserted, copied) {
-            (Some(id), true) => format!("#{id} inserted, copied (c copy, i insert, Esc)"),
-            (Some(id), false) => format!("#{id} inserted (c copy, i insert, Esc)"),
-            (None, true) => "copied (c copy, i insert, Esc)".into(),
-            (None, false) => "not inserted (c copy, i insert, Esc)".into(),
+            (Some(id), true) => format!("#{id} inserted, copied"),
+            (Some(id), false) => format!("#{id} inserted"),
+            (None, true) => "copied".into(),
+            (None, false) => "not inserted".into(),
         },
     };
     let inner = Rect {
