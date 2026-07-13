@@ -23,7 +23,10 @@ use crate::config::Config;
 use crate::db::{self, DeleteFilter, Entry, ListFilter, PinMode};
 use crate::highlight::Highlighter;
 use crate::imagepreview::{self, ImagePreview, Preview};
+mod appicon;
+
 use crate::theme::Theme;
+use appicon::IconMap;
 use crate::{copyback, editing};
 
 enum Mode {
@@ -215,6 +218,9 @@ struct App {
     status: String,
     all_actions: Vec<Action>,
     llm: crate::llm::LlmConfig,
+    /// Builtin app glyphs with `[tui.icons]` merged over them. Built once — consulted
+    /// per row, per frame.
+    icons: IconMap,
     /// Configured terminal for `Terminal`-mode actions; `None` = `$TERMINAL`/ghostty.
     terminal: Option<String>,
     focus: Pane,
@@ -300,12 +306,17 @@ fn display_app_class(e: &Entry) -> String {
         if e.source == "nvim" {
             "nvim".to_string()
         } else {
-            "(unknown app)".to_string()
+            UNKNOWN_APP.to_string()
         }
     } else {
         e.app_class.clone()
     }
 }
+
+/// Stand-in shown when an entry has no `app_class` at all. It is a *display* label, not an
+/// app id — don't feed it to `appicon::app_glyph`, which would hand back the generic
+/// window glyph and imply we know an app we don't.
+const UNKNOWN_APP: &str = "(unknown app)";
 
 fn display_window_title(e: &Entry) -> String {
     if e.window_title.is_empty() {
@@ -601,6 +612,7 @@ fn run_app(
         status: "? for help".into(),
         all_actions: config.all_actions(),
         llm: config.llm.clone(),
+        icons: IconMap::new(&config.tui.icons),
         terminal: config.terminal.clone(),
         focus: Pane::List,
         detail_scroll: 0,
@@ -2022,8 +2034,16 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
         match row {
             Row::AppHeader { label, collapsed, count, .. } => {
                 let arrow = if *collapsed { "▸" } else { "▾" };
+                // In tree view the app header carries the app glyph; the item rows
+                // nested under it don't repeat it (same split as the quickshell dialog).
+                // `label` is a display string, so the no-app placeholder gets no glyph.
+                let app_glyph = if label == UNKNOWN_APP {
+                    " "
+                } else {
+                    app.icons.glyph(label)
+                };
                 items.push(ListItem::new(Line::from(Span::styled(
-                    format!("{arrow} {label} ({count})"),
+                    format!("{arrow} {app_glyph} {label} ({count})"),
                     Style::default()
                         .fg(theme.subtext)
                         .add_modifier(Modifier::BOLD),
@@ -2041,12 +2061,23 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 let glyph = category_glyph(&e.category);
                 let pin = pin_glyph(&e.pin_mode);
                 let indent = if app.view == View::Tree { "    " } else { "" };
+                // Flat view has no app header, so the row carries the app glyph itself —
+                // otherwise nothing on the row says which app the clip came from. In tree
+                // view the header above it already does.
+                let src = if app.view == View::Tree {
+                    String::new()
+                } else {
+                    match app.icons.glyph(&e.app_class) {
+                        "" => String::new(),
+                        g => format!("{g} "),
+                    }
+                };
                 let line = Line::from(vec![
                     Span::styled(
                         if app.bulk_active_for(*i) { "[x] " } else if matches!(app.mode, Mode::BulkDelete) { "[ ] " } else { "" },
                         Style::default().fg(theme.accent),
                     ),
-                    Span::styled(format!("{indent}{pin}{glyph} "), Style::default().fg(theme.fg)),
+                    Span::styled(format!("{indent}{pin}{src}{glyph} "), Style::default().fg(theme.fg)),
                     Span::styled(truncate(&e.preview, 60), Style::default().fg(theme.fg)),
                     Span::styled(
                         format!("  (x{})", e.use_count),

@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::actions::Action;
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Terminal emulator for `terminal`-mode actions. Falls back to `$TERMINAL`,
@@ -18,10 +18,46 @@ pub struct Config {
     pub filters: Filters,
     pub actions: Vec<Action>,
     pub theme: ThemeConfig,
+    pub tui: TuiConfig,
     pub llm: crate::llm::LlmConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Settings only the terminal front-end reads.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiConfig {
+    pub icons: Icons,
+}
+
+/// App glyphs for the TUI list. **Terminal-only, by design.** A glyph is a workaround for
+/// a terminal not being able to draw a real icon — the quickshell dialog (and any future
+/// GUI) resolves the actual app icon from the platform and must not read this. Hence
+/// `[tui.icons]` rather than a top-level section.
+///
+/// The builtin table (`tui/appicon.rs`) covers common apps; this extends and overrides it,
+/// since no builtin table will ever know every app.
+///
+/// ```toml
+/// [tui.icons]
+/// fallback = ""          # glyph for apps with no match; "" renders nothing
+///
+/// [tui.icons.apps]
+/// zed = ""          # bare app_id
+/// "com.example.Thing" = "🦀"  # reverse-DNS id: matched on its most specific segment,
+///                             # so `thing = "🦀"` is equivalent
+/// ```
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Icons {
+    /// app id -> glyph. Keys are normalized the same way app_class is, so a bare id and
+    /// its reverse-DNS form are the same key.
+    pub apps: std::collections::HashMap<String, String>,
+    /// Glyph for an app with no builtin and no override. `None` keeps the builtin
+    /// generic-window glyph; `Some("")` renders nothing at all.
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
     pub db_path: Option<PathBuf>,
@@ -39,7 +75,7 @@ impl Default for Storage {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Retention {
     pub max_text_entries: u64,
@@ -57,7 +93,7 @@ impl Default for Retention {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
     pub dedup_window_secs: i64,
@@ -71,7 +107,7 @@ impl Default for Capture {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
     /// Keep the warm ghostty bg/surface regardless of wallpaper (mirrors Theme.qml's warmBase).
@@ -89,7 +125,7 @@ impl Default for ThemeConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Filters {
     pub apps: Vec<String>,
@@ -174,4 +210,121 @@ fn data_dir() -> Result<PathBuf> {
     Ok(dirs::data_dir()
         .context("no XDG data dir")?
         .join("clipvault"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../examples/config.toml");
+
+    /// The shipped example must still parse. `deny_unknown_fields` makes this catch the
+    /// example going stale: a renamed or deleted key fails here rather than silently
+    /// doing nothing in a user's config.
+    #[test]
+    fn example_config_parses() {
+        toml::from_str::<Config>(EXAMPLE)
+            .expect("examples/config.toml must parse into Config");
+    }
+
+    /// The example must document *every* key the code reads — the other direction of
+    /// drift, where a new key is added and the example never learns about it.
+    ///
+    /// Serializing `Config::default()` wouldn't be enough: the toml serializer omits
+    /// `None`, so every `Option` key would vanish from the expectation. Hence a
+    /// fully-populated value — its serialization is exactly the set of key paths a
+    /// config file can contain.
+    #[test]
+    fn example_config_documents_every_key() {
+        let expected = toml::Value::try_from(fully_populated()).unwrap();
+        let actual: toml::Value = toml::from_str(EXAMPLE).unwrap();
+
+        let mut missing = Vec::new();
+        walk(&expected, &actual, "", &mut missing);
+        assert!(
+            missing.is_empty(),
+            "examples/config.toml is missing keys that clipvault reads: {missing:?}"
+        );
+    }
+
+    /// Recurse the expected key tree, recording paths absent from the example.
+    /// For arrays of tables ([[actions]] etc.) the first entry is representative —
+    /// the example only needs to show each field once.
+    fn walk(expected: &toml::Value, actual: &toml::Value, path: &str, missing: &mut Vec<String>) {
+        match (expected, actual) {
+            (toml::Value::Table(exp), toml::Value::Table(act)) => {
+                for (k, v) in exp {
+                    let child = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    match act.get(k) {
+                        Some(a) => walk(v, a, &child, missing),
+                        None => missing.push(child),
+                    }
+                }
+            }
+            (toml::Value::Array(exp), toml::Value::Array(act)) => {
+                if let (Some(e), Some(a)) = (exp.first(), act.first()) {
+                    walk(e, a, path, missing);
+                } else if !exp.is_empty() && act.is_empty() {
+                    missing.push(format!("{path}[0]"));
+                }
+            }
+            // A leaf present in both: the example documents it. Values may differ freely.
+            _ => {}
+        }
+    }
+
+    /// A Config with every `Option` set and every collection non-empty, so serializing it
+    /// yields the complete key surface. Values are irrelevant — only the shape is checked.
+    fn fully_populated() -> Config {
+        Config {
+            terminal: Some("ghostty".into()),
+            storage: Storage {
+                db_path: Some("/tmp/db.sqlite3".into()),
+                image_dir: Some("/tmp/images".into()),
+                max_text_bytes: 1,
+            },
+            retention: Retention::default(),
+            capture: Capture::default(),
+            filters: Filters::default(),
+            actions: vec![crate::actions::Action {
+                id: "a".into(),
+                label: "A".into(),
+                categories: vec!["url".into()],
+                template: vec!["true".into()],
+                mode: crate::actions::ActionMode::Exec,
+                cwd: Some("~".into()),
+            }],
+            theme: ThemeConfig::default(),
+            tui: TuiConfig {
+                icons: Icons {
+                    apps: [("zed".to_string(), "z".to_string())].into_iter().collect(),
+                    fallback: Some(String::new()),
+                },
+            },
+            llm: crate::llm::LlmConfig {
+                harnesses: vec![crate::llm::Harness {
+                    id: "h".into(),
+                    label: Some("H".into()),
+                    argv: vec!["true".into()],
+                    argv_tmux: Some(vec!["true".into()]),
+                }],
+                prompts: vec![crate::llm::Prompt {
+                    id: "p".into(),
+                    label: "P".into(),
+                    file: "p.md".into(),
+                    categories: vec!["text".into()],
+                    harness: Some("h".into()),
+                    edit_before_send: false,
+                    mode: Some(crate::llm::LlmMode::Capture),
+                    copy_result: Some(true),
+                    insert_result: Some(false),
+                }],
+                ..Default::default()
+            },
+        }
+    }
 }

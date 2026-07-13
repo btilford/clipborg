@@ -12,14 +12,14 @@
 //! can't break out of the intended argv. `Copy` actions never execute
 //! anything — the rendered text just becomes the new clipboard content.
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::copyback;
 use crate::db::Entry;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionMode {
     /// Render the template, join with spaces, copy the result as clipboard text.
@@ -31,7 +31,7 @@ pub enum ActionMode {
     Terminal,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
     pub id: String,

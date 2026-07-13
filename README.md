@@ -143,7 +143,12 @@ instead (attach with the session name shown in the status line).
 
 ## Config
 
-`~/.config/clipvault/config.toml` (all keys optional, defaults shown):
+`~/.config/clipvault/config.toml` (all keys optional, defaults shown). There is no config
+file by default — clipvault runs on these values as-is.
+
+[`examples/config.toml`](examples/config.toml) is a complete, copy-paste starting point:
+a test fails the build if a key exists in the code but not in that file, so it is
+exhaustive by construction. The excerpt below is the same content, abridged.
 
 ```toml
 # Terminal emulator for `terminal`-mode actions. Falls back to $TERMINAL, then
@@ -168,6 +173,17 @@ dedup_window_secs = 5
 apps          = []   # app_id/class blocklist, e.g. ["org.keepassxc.KeePassXC"]
 content_regex = []   # e.g. ["(?i)api[_-]?key", "-----BEGIN .*PRIVATE KEY"]
 title_regex   = []   # e.g. ["(?i)incognito"]
+
+# Nerd Font glyph shown per source app in the TUI list (on the row in flat view, on the
+# app header in tree view). TUI-only: a glyph stands in for an icon a terminal can't
+# draw, while the quickshell dialog resolves the app's real icon from the desktop entry.
+# Common apps are built in; these override and extend that table.
+[tui.icons]
+#fallback = ""       # glyph for an app with no match ("" renders nothing)
+
+[tui.icons.apps]
+#zed = ""      # keys match on the most specific segment of a reverse-DNS id, so
+#"dev.zed.Zed" = "…" # `zed` and `dev.zed.Zed` are the same key
 
 [llm]
 default_harness = "claude"

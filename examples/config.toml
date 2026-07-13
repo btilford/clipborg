@@ -1,0 +1,119 @@
+# clipvault — complete example config.
+#
+# Copy to ~/.config/clipvault/config.toml and edit. EVERY key clipvault reads appears
+# here, set to its default unless noted; delete anything you don't want to override.
+# There is no config file by default — clipvault runs on the values below as-is.
+#
+# `config_is_complete` in src/config.rs fails the build if a key exists in the code but
+# not in this file, so this stays exhaustive. Unknown keys are a hard parse error
+# (deny_unknown_fields), so a typo here is caught rather than silently ignored.
+
+# Terminal emulator for `terminal`-mode actions. Unset = $TERMINAL, then ghostty.
+# Does NOT affect `open`-mode actions: those go through xdg-open, which picks its own
+# terminal for Terminal=true desktop entries (mimeapps.list / xdg-terminals.list), so an
+# editor handler can still open in a different emulator than this.
+terminal = "ghostty"
+
+[storage]
+# Unset = $XDG_DATA_HOME/clipvault/db.sqlite3 and .../images.
+db_path = "~/.local/share/clipvault/db.sqlite3"
+image_dir = "~/.local/share/clipvault/images"
+# Clips larger than this are not captured.
+max_text_bytes = 1048576
+
+[retention]
+# Oldest entries past these counts are pruned. Pinned entries are exempt.
+max_text_entries = 5000
+max_image_entries = 10
+max_file_entries = 10
+
+[capture]
+# Re-copying the same content within this window bumps the existing entry's use count
+# instead of creating a duplicate.
+dedup_window_secs = 5
+
+[filters]
+# Never capture from these apps (matched on app_id/class), or when the content or the
+# source window title matches a regex. Empty = capture everything.
+apps = []                    # e.g. ["org.keepassxc.KeePassXC"]
+content_regex = []           # e.g. ["(?i)api[_-]?key", "-----BEGIN .*PRIVATE KEY"]
+title_regex = []             # e.g. ["(?i)incognito"]
+
+[theme]
+# Mirror the quickshell Theme.qml switches: keep the warm ghostty base and the brand
+# orange accent regardless of the wallust palette.
+warm_base = true
+pin_accent = true
+
+# ── TUI ───────────────────────────────────────────────────────────────────────────────
+# Terminal-front-end settings. The quickshell dialog (and any future GUI) ignores these.
+
+[tui.icons]
+# Nerd Font glyph shown per source app in the list — on the row in flat view, on the app
+# header in tree view. A glyph is a stand-in for an icon a terminal can't draw; graphical
+# front-ends resolve the app's real icon from its desktop entry instead, which is why this
+# is scoped to [tui].
+#
+# Glyph for an app with no builtin and no override below. Unset = a generic window glyph;
+# "" renders nothing at all.
+fallback = ""
+
+[tui.icons.apps]
+# Overrides and extends the builtin table (firefox, chrome/brave, the terminals, nvim,
+# the file managers, telegram, discord, slack, spotify, obsidian, thunderbird …).
+# Keys match on the most specific segment of a reverse-DNS id, so `zed` and `dev.zed.Zed`
+# are the same key. Value is any string — a Nerd Font glyph, an emoji, or "" for nothing.
+zed = ""
+# "com.example.Thing" = "🦀"
+
+# ── Actions (Ctrl+A) ──────────────────────────────────────────────────────────────────
+# Built-in actions are merged with these: same `id` overrides the built-in, a new `id` is
+# appended. Every field of an action is shown here.
+[[actions]]
+id = "open-url"              # stable id; matching a built-in's id replaces it
+label = "Open URL"           # shown in the action menu
+categories = ["url"]         # entry categories this applies to; [] = all
+template = ["xdg-open", "{content}"]  # argv; {content} is substituted per-element
+mode = "exec"                # exec: spawn detached | copy: replace clipboard with stdout
+                             # terminal: run inside the `terminal` emulator above
+cwd = "~"                    # working dir for the spawn; unset = clipvault's cwd
+
+# ── LLM prompts (Ctrl+L) ──────────────────────────────────────────────────────────────
+[llm]
+default_harness = "claude"   # harness used when a prompt doesn't pin one
+copy_result = true           # copy the harness output to the clipboard
+insert_result = false        # also store it as a new entry. Off by default: capture-mode
+                             # output is shown in a result dialog to review first (`i`
+                             # stores it), so this is the opt-in to skip that.
+timeout_secs = 120           # kill the harness after this long
+mode = "capture"             # capture:    run the harness, grab stdout, route per flags
+                             # tmux:       interactive detached session, no capture
+                             # foreground: harness takes over the terminal, no capture
+                             #             (TUI/CLI only — rejected over IPC)
+
+# Harnesses are argv templates, so adding one is config-only. "claude" and "opencode" are
+# built in; a same-id entry overrides them.
+[[llm.harnesses]]
+id = "claude-web"
+label = "Claude (web fetch)"                       # menu label; unset = id
+# Without a {prompt} placeholder the composed prompt is piped to stdin, which keeps
+# clipboard content out of `ps`. With one, it's substituted per-element.
+argv = ["claude", "-p", "--allowedTools", "WebFetch"]
+# argv when run in tmux mode; unset = `argv`. Useful when the interactive invocation
+# differs from the headless one.
+argv_tmux = ["claude", "--allowedTools", "WebFetch"]
+
+[[llm.prompts]]
+id = "summarize"
+label = "Summarize"
+# Markdown file: absolute, ~-prefixed, or relative to ~/.config/clipvault/.
+# A {content} placeholder is substituted in place; otherwise the entry content is
+# appended after a `---` separator.
+file = "prompts/summarize.md"
+categories = ["text", "code", "url"]  # [] = applies to every entry
+harness = "claude-web"       # override default_harness for this prompt
+edit_before_send = false     # always open the composed prompt in $EDITOR first
+mode = "capture"             # pin this prompt's mode; a pinned mode wins over runtime
+                             # toggles. Unset = the [llm] `mode` above.
+copy_result = true           # per-prompt override of the [llm] default
+insert_result = false        # per-prompt override of the [llm] default

@@ -9,7 +9,7 @@
 //! never shows up in `ps`; an explicit `{prompt}` placeholder opts into argv
 //! delivery per-element, same injection-safe substitution as actions.
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -22,7 +22,7 @@ use crate::db::Entry;
 /// How a prompt run executes. One value instead of interacting booleans, so a
 /// prompt pinned to `capture` can never silently end up in a background tmux
 /// session (and vice versa).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmMode {
     /// Run the harness to completion, capture stdout, route the output per
@@ -37,7 +37,7 @@ pub enum LlmMode {
     Foreground,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
     /// Harness used when a prompt doesn't name one.
@@ -71,7 +71,7 @@ impl Default for LlmConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Harness {
     pub id: String,
@@ -88,7 +88,7 @@ pub struct Harness {
     pub argv_tmux: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
     pub id: String,
