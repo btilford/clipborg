@@ -429,6 +429,36 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 .collect();
             (json!({"harnesses": out, "default_id": default_id}), false)
         }
+        // Live nvim registers, same source as the TUI's `R` browser: queried fresh from a
+        // running nvim's RPC socket, never the db. A GUI has no other way to reach them —
+        // they aren't entries and never will be.
+        //
+        // No nvim running is an empty list, not an error: "nothing to show" is the honest
+        // answer, and it keeps the caller from having to special-case the common case.
+        "registers" => {
+            let regs: Vec<Value> = crate::registers::query_live_registers_with_timeout()
+                .into_iter()
+                .map(|(register, content)| {
+                    json!({
+                        "register": register,
+                        "preview": crate::categorize::preview_of(&content, 120),
+                        "content": content,
+                    })
+                })
+                .collect();
+            (json!({"registers": regs}), false)
+        }
+        // Put arbitrary text on the clipboard. `copy` only works on entries; a register
+        // isn't one, so the register browser needs this to be useful at all.
+        "copy_text" => {
+            let Some(text) = req.get("text").and_then(Value::as_str) else {
+                return (json!({"error": "missing text"}), false);
+            };
+            match crate::copyback::copy_text(text) {
+                Ok(()) => (json!({"ok": true}), false),
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
         // Store an already-displayed llm result. The TUI's result dialog does this
         // with its `i` key; over IPC a GUI needs the same after-the-fact insert,
         // since `insert_result` defaults to false and the output only ever lived

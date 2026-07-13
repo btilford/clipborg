@@ -316,7 +316,9 @@ pub struct ListFilter {
     pub expiring_before: Option<i64>,
     pub older_than_secs: Option<i64>,
     pub limit: Option<u64>,
-    pub group_by: Option<String>, // "app" | "title"
+    /// "app" | "title" | "host". `app`/`title` are SQL ORDER BY clauses; `host` has no
+    /// column to sort on and is applied to the fetched rows instead (see `list`).
+    pub group_by: Option<String>,
     /// "recent" (default, last_used_at) | "created" | "modified" | "use_count"
     pub sort: Option<String>,
 }
@@ -334,9 +336,24 @@ fn build_where(
         clauses.push("app_class = ? COLLATE NOCASE".into());
         args.push(Box::new(app.clone()));
     }
+    // A comma-list matches any of the named categories. One category is the degenerate
+    // case, so the single-value spelling (`cat:url`) is unaffected. This exists because
+    // the natural content-type groupings don't map one-to-one onto categories: "images"
+    // means a pasted bitmap *and* a path to an image file.
     if let Some(cat) = &f.category {
-        clauses.push("category = ?".into());
-        args.push(Box::new(cat.clone()));
+        let cats: Vec<String> = cat
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !cats.is_empty() {
+            let placeholders = vec!["?"; cats.len()].join(", ");
+            clauses.push(format!("category IN ({placeholders})"));
+            for c in cats {
+                args.push(Box::new(c));
+            }
+        }
     }
     if let Some(kind) = &f.kind {
         clauses.push("kind = ?".into());
@@ -397,7 +414,22 @@ pub fn list(conn: &Connection, f: &ListFilter) -> Result<Vec<Entry>> {
         rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
         row_to_entry,
     )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if f.group_by.as_deref() == Some("host") {
+        group_by_host(&mut entries);
+    }
+    Ok(entries)
+}
+
+/// Contiguously group url entries by site, preserving the SQL sort within each group (the
+/// sort is stable). There's no host column to `ORDER BY` — the host is parsed out of the
+/// stored preview, which always holds the head of the url, so this can only happen after
+/// the rows are fetched. Entries with no parseable host sort last.
+fn group_by_host(entries: &mut [Entry]) {
+    entries.sort_by_key(|e| {
+        let host = crate::categorize::host_of(&e.preview);
+        (host.is_none(), host.unwrap_or_default())
+    });
 }
 
 pub fn get(conn: &Connection, id: i64) -> Result<Entry> {
