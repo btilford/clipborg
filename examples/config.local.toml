@@ -1,0 +1,42 @@
+# clipborg — machine-local overrides.
+#
+# Copy to ~/.config/clipborg/config.local.toml. This file layers OVER config.toml and is
+# meant to stay out of version control: it is where the secrets and the machine-specific
+# paths live, so the base config.toml can be committed to a dotfiles repo and stowed.
+#
+# Everything is optional. Set only what differs from the base — this is not a second copy
+# of config.toml.
+#
+# HOW IT MERGES
+#
+#   tables            merge key by key   — the sibling keys of the base survive
+#   [[arrays]] w/ id  merge BY `id`      — see below; the whole point of this file
+#   every other array replaces wholesale — restate the base's entries if you meant "add"
+#
+# ${VAR} is expanded from the environment when the config loads. `$${` is a literal `${`.
+# A referenced variable that is unset is a HARD ERROR at startup — a missing
+# ANTHROPIC_API_KEY fails here, loudly, rather than becoming an empty auth header and a
+# confusing 401 later.
+
+# A machine-specific path: this box keeps its db on a different volume.
+[storage]
+db_path = "${XDG_DATA_HOME}/clipborg/db.sqlite3"
+# max_text_bytes and image_dir keep whatever the base config.toml said — a table
+# override touches only the keys it names.
+
+# --- merge by id ---------------------------------------------------------------------
+#
+# The base declares [[llm.prompts]] with id = "summarize". Repeating that id here does not
+# add a second prompt and does not wipe the first: it overrides the fields named below and
+# leaves the rest (label, file, categories, ...) exactly as the base set them.
+
+[[llm.prompts]]
+id = "summarize"
+harness = "claude-local"     # this machine has a local model; use it for the cheap prompt
+
+# A new id appends, so this is also where a prompt or harness that only makes sense on one
+# machine belongs.
+[[llm.harnesses]]
+id = "claude-local"
+label = "Claude (local)"
+argv = ["claude", "-p", "--model", "${CLIPBORG_LOCAL_MODEL}"]

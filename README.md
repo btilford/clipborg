@@ -143,12 +143,34 @@ instead (attach with the session name shown in the status line).
 
 ## Config
 
-`~/.config/clipborg/config.toml` (all keys optional, defaults shown). There is no config
-file by default — clipborg runs on these values as-is.
+Two files, both optional. There is no config file by default — clipborg runs on the
+values below as-is.
+
+| File | What it's for |
+|---|---|
+| `~/.config/clipborg/config.toml` | The base. Safe to commit to a dotfiles repo and stow. `$CLIPBORG_CONFIG` overrides the path. |
+| `~/.config/clipborg/config.local.toml` | Machine-local overrides, layered over the base. API keys, per-box paths. Never commit this. |
+
+The local file **merges** into the base rather than replacing it. Tables merge key by key,
+so `[storage] max_text_bytes = ...` locally leaves `db_path` from the base alone.
+
+**Arrays of tables merge by `id`.** `[[actions]]`, `[[llm.prompts]]` and
+`[[llm.harnesses]]` all carry a string `id`; an element in the local file whose `id`
+matches one in the base overrides just the fields it names, and a new `id` appends. This
+is the rule worth knowing — it's what lets a local file change one prompt's model without
+restating every prompt. Every *other* array (`filters.apps`, an action's `template`)
+replaces wholesale, since there's no id to key on and no way to guess between "add" and
+"instead of". An explicitly empty array (`actions = []`) clears the base's.
+
+Any string in either file may contain **`${VAR}`**, expanded from the environment at load;
+`$${` is a literal `${`. **A referenced variable that is unset is a hard error at
+startup** — a missing `ANTHROPIC_API_KEY` fails loudly rather than becoming an empty auth
+header and a puzzling 401 three layers down.
 
 [`examples/config.toml`](examples/config.toml) is a complete, copy-paste starting point:
 a test fails the build if a key exists in the code but not in that file, so it is
-exhaustive by construction. The excerpt below is the same content, abridged.
+exhaustive by construction. [`examples/config.local.toml`](examples/config.local.toml)
+shows the shape of an override. The excerpt below is the base file, abridged.
 
 ```toml
 # Terminal emulator for `terminal`-mode actions. Falls back to $TERMINAL, then

@@ -1,9 +1,14 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::actions::Action;
+
+/// The override layer, always alongside the base file. One well-known name rather than a
+/// `conf.d/` directory: there is exactly one override layer, so there is no ordering
+/// question a directory would answer.
+const LOCAL_FILE: &str = "config.local.toml";
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -134,16 +139,45 @@ pub struct Filters {
 }
 
 impl Config {
+    /// Base config plus the machine-local override next to it. Both optional; neither
+    /// present is `Config::default()`.
     pub fn load() -> Result<Self> {
-        let path = dirs::config_dir()
-            .context("no XDG config dir")?
-            .join("clipborg/config.toml");
-        if !path.exists() {
+        let base = base_path()?;
+        let local = base.with_file_name(LOCAL_FILE);
+        Self::load_layered(&[base, local])
+    }
+
+    /// Split out so tests can drive it with temp paths — the merge rules are the thing
+    /// worth testing, and they shouldn't need a home directory to exercise.
+    ///
+    /// Layers apply in order: later files override earlier ones. Missing files are skipped.
+    pub fn load_layered(paths: &[PathBuf]) -> Result<Self> {
+        let mut layers: Vec<(&Path, toml::Value)> = Vec::new();
+        for path in paths {
+            if !path.exists() {
+                continue;
+            }
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let value =
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            layers.push((path.as_path(), value));
+        }
+        if layers.is_empty() {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+
+        let mut merged = toml::Value::Table(toml::Table::new());
+        for (_, value) in &layers {
+            merged = merge(merged, value.clone());
+        }
+        expand_env(&mut merged, "", &|name| std::env::var(name).ok())?;
+
+        // Deserializing the *merged* value keeps `deny_unknown_fields` working, at the cost
+        // of losing which file a bad key came from. `attribute` puts that back.
+        merged
+            .try_into::<Config>()
+            .map_err(|e| attribute(&e.to_string(), &layers))
     }
 
     pub fn db_path(&self) -> Result<PathBuf> {
@@ -212,6 +246,195 @@ fn data_dir() -> Result<PathBuf> {
         .join("clipborg"))
 }
 
+/// `$CLIPBORG_CONFIG`, else the XDG default. The local layer is always `config.local.toml`
+/// beside whatever this resolves to.
+fn base_path() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("CLIPBORG_CONFIG") {
+        return Ok(PathBuf::from(p));
+    }
+    Ok(dirs::config_dir()
+        .context("no XDG config dir")?
+        .join("clipborg/config.toml"))
+}
+
+/// Deep-merge `over` onto `under`. Three rules, in full:
+///
+/// 1. Tables merge recursively — setting one key leaves its siblings alone.
+/// 2. Arrays of tables that all carry a string `id` merge **by that id**: a matching element
+///    is merged field-wise, a new id is appended. This is the rule that makes a local file
+///    worth having — changing one prompt's model should not mean restating every prompt.
+/// 3. Every other array replaces. There is no id to key on and no way to guess between
+///    "add" and "instead of", so take the predictable answer.
+///
+/// An explicitly empty array always replaces, which is how you clear a base array.
+fn merge(under: toml::Value, over: toml::Value) -> toml::Value {
+    use toml::Value::{Array, Table};
+    match (under, over) {
+        (Table(mut under), Table(over)) => {
+            for (key, over_val) in over {
+                let merged = match under.remove(&key) {
+                    Some(under_val) => merge(under_val, over_val),
+                    None => over_val,
+                };
+                under.insert(key, merged);
+            }
+            Table(under)
+        }
+        (Array(under), Array(over)) => {
+            if !over.is_empty() && keyed_by_id(&under) && keyed_by_id(&over) {
+                Array(merge_by_id(under, over))
+            } else {
+                Array(over)
+            }
+        }
+        (_, over) => over,
+    }
+}
+
+fn keyed_by_id(items: &[toml::Value]) -> bool {
+    items
+        .iter()
+        .all(|v| v.get("id").and_then(toml::Value::as_str).is_some())
+}
+
+fn merge_by_id(under: Vec<toml::Value>, over: Vec<toml::Value>) -> Vec<toml::Value> {
+    let id_of = |v: &toml::Value| {
+        v.get("id")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+    };
+    let mut out = under;
+    for over_val in over {
+        let id = id_of(&over_val);
+        match out.iter_mut().find(|u| id_of(u) == id) {
+            Some(slot) => *slot = merge(slot.clone(), over_val),
+            None => out.push(over_val),
+        }
+    }
+    out
+}
+
+/// Expand `${VAR}` in every string of the merged value. Strings-everywhere rather than a
+/// list of secret-ish fields: `db_path = "${XDG_DATA_HOME}/clipborg"` is a legitimate want,
+/// and "strings expand, `$$` escapes" is one sentence where a field list goes stale.
+///
+/// `at` is the key path, used only for error messages. `lookup` is injected so tests don't
+/// have to mutate the process environment.
+fn expand_env(
+    value: &mut toml::Value,
+    at: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table.iter_mut() {
+                let path = if at.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{at}.{key}")
+                };
+                expand_env(child, &path, lookup)?;
+            }
+        }
+        toml::Value::Array(items) => {
+            for (i, child) in items.iter_mut().enumerate() {
+                expand_env(child, &format!("{at}[{i}]"), lookup)?;
+            }
+        }
+        toml::Value::String(s) => *s = expand_str(s, at, lookup)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `${VAR}` → its value; `$${` → a literal `${` (action templates and filter regexes are
+/// strings too, so they need a way out).
+///
+/// An unset variable is a hard error. That is the whole reason to expand at load: a missing
+/// `ANTHROPIC_API_KEY` must fail here, not become an empty `Authorization` header and a 401
+/// three layers down.
+fn expand_str(s: &str, at: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(dollar) = rest.find('$') {
+        out.push_str(&rest[..dollar]);
+        let tail = &rest[dollar..];
+        if let Some(after) = tail.strip_prefix("$${") {
+            out.push_str("${");
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("${") {
+            let end = after
+                .find('}')
+                .with_context(|| format!("`{at}`: unterminated `${{` in {s:?}"))?;
+            let name = &after[..end];
+            let value = lookup(name).ok_or_else(|| anyhow!("`{at}` references unset `{name}`"))?;
+            out.push_str(&value);
+            rest = &after[end + 1..];
+        } else {
+            out.push('$');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Name the file a bad key came from. The common failure is a typo in the local file, and
+/// "unknown field `icon`" with no path is a bad way to learn that.
+fn attribute(msg: &str, layers: &[(&Path, toml::Value)]) -> anyhow::Error {
+    let Some(field) = msg
+        .split_once("unknown field `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(name, _)| name)
+    else {
+        return anyhow!("{msg}");
+    };
+
+    let mut hits = Vec::new();
+    for (path, value) in layers {
+        let mut paths = Vec::new();
+        find_key(value, field, "", &mut paths);
+        hits.extend(
+            paths
+                .into_iter()
+                .map(|key_path| format!("{} ({key_path})", path.display())),
+        );
+    }
+    if hits.is_empty() {
+        anyhow!("{msg}")
+    } else {
+        anyhow!("{msg}\n  in: {}", hits.join(", "))
+    }
+}
+
+/// Every key path in `value` whose final segment is `field`.
+fn find_key(value: &toml::Value, field: &str, at: &str, out: &mut Vec<String>) {
+    let child_path = |key: &str| {
+        if at.is_empty() {
+            key.to_string()
+        } else {
+            format!("{at}.{key}")
+        }
+    };
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                let path = child_path(key);
+                if key == field {
+                    out.push(path.clone());
+                }
+                find_key(child, field, &path, out);
+            }
+        }
+        toml::Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                find_key(child, field, &format!("{at}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,8 +446,7 @@ mod tests {
     /// doing nothing in a user's config.
     #[test]
     fn example_config_parses() {
-        toml::from_str::<Config>(EXAMPLE)
-            .expect("examples/config.toml must parse into Config");
+        toml::from_str::<Config>(EXAMPLE).expect("examples/config.toml must parse into Config");
     }
 
     /// The example must document *every* key the code reads — the other direction of
@@ -275,6 +497,233 @@ mod tests {
             // A leaf present in both: the example documents it. Values may differ freely.
             _ => {}
         }
+    }
+
+    // --- layering ---------------------------------------------------------------------
+
+    /// Write the given layers to a scratch dir and load them. `files` are (name, contents);
+    /// a `None` body means "this layer doesn't exist", which is a case the loader must
+    /// tolerate on either side.
+    fn load_files(files: &[(&str, Option<&str>)]) -> Result<Config> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "clipborg-cfg-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|(name, body)| {
+                let path = dir.join(name);
+                if let Some(body) = body {
+                    std::fs::write(&path, body).unwrap();
+                }
+                path
+            })
+            .collect();
+
+        let loaded = Config::load_layered(&paths);
+        std::fs::remove_dir_all(&dir).ok();
+        loaded
+    }
+
+    fn layered(base: &str, local: &str) -> Result<Config> {
+        load_files(&[
+            ("config.toml", Some(base)),
+            ("config.local.toml", Some(local)),
+        ])
+    }
+
+    #[test]
+    fn tables_merge_key_by_key() {
+        let cfg = layered(
+            r#"
+            terminal = "ghostty"
+            [storage]
+            db_path = "/base/db.sqlite3"
+            max_text_bytes = 1000
+            "#,
+            r#"
+            [storage]
+            max_text_bytes = 2000000
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.storage.max_text_bytes, 2_000_000);
+        // Siblings of the overridden key, and sections the local file never mentions, survive.
+        assert_eq!(
+            cfg.storage.db_path.unwrap().to_str().unwrap(),
+            "/base/db.sqlite3"
+        );
+        assert_eq!(cfg.terminal.as_deref(), Some("ghostty"));
+    }
+
+    #[test]
+    fn arrays_of_tables_merge_by_id() {
+        let cfg = layered(
+            r#"
+            [[actions]]
+            id = "open"
+            label = "Open"
+            mode = "exec"
+            template = ["xdg-open", "{content}"]
+
+            [[actions]]
+            id = "edit"
+            label = "Edit"
+            mode = "terminal"
+            template = ["nvim", "{file}"]
+            "#,
+            r#"
+            # Change one field of one element...
+            [[actions]]
+            id = "edit"
+            template = ["hx", "{file}"]
+
+            # ...and add a new one.
+            [[actions]]
+            id = "mine"
+            label = "Mine"
+            mode = "exec"
+            template = ["true"]
+            "#,
+        )
+        .unwrap();
+
+        let by_id = |id: &str| cfg.actions.iter().find(|a| a.id == id).unwrap();
+
+        // Matching id: named fields override, unnamed ones survive.
+        assert_eq!(by_id("edit").template, vec!["hx", "{file}"]);
+        assert_eq!(by_id("edit").label, "Edit");
+        // New id appends; base-only elements are untouched.
+        assert_eq!(by_id("mine").label, "Mine");
+        assert_eq!(by_id("open").template, vec!["xdg-open", "{content}"]);
+        assert_eq!(cfg.actions.len(), 3);
+    }
+
+    #[test]
+    fn plain_arrays_replace() {
+        let cfg = layered(
+            r#"
+            [filters]
+            apps = ["keepassxc", "1password"]
+            "#,
+            r#"
+            [filters]
+            apps = ["bitwarden"]
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.filters.apps, vec!["bitwarden"]);
+    }
+
+    /// The escape hatch from merge-by-id: an explicitly empty array clears the base's.
+    #[test]
+    fn empty_array_clears() {
+        let cfg = layered(
+            r#"
+            [[actions]]
+            id = "open"
+            label = "Open"
+            mode = "exec"
+            template = ["xdg-open", "{content}"]
+            "#,
+            "actions = []",
+        )
+        .unwrap();
+
+        assert!(cfg.actions.is_empty());
+    }
+
+    #[test]
+    fn either_layer_alone_is_enough() {
+        let base_only = load_files(&[
+            ("config.toml", Some("terminal = \"kitty\"")),
+            ("config.local.toml", None),
+        ])
+        .unwrap();
+        assert_eq!(base_only.terminal.as_deref(), Some("kitty"));
+
+        let local_only = load_files(&[
+            ("config.toml", None),
+            ("config.local.toml", Some("terminal = \"wezterm\"")),
+        ])
+        .unwrap();
+        assert_eq!(local_only.terminal.as_deref(), Some("wezterm"));
+
+        let neither = load_files(&[("config.toml", None), ("config.local.toml", None)]).unwrap();
+        assert_eq!(neither.terminal, None);
+    }
+
+    // --- ${ENV} expansion -------------------------------------------------------------
+    //
+    // Driven through `expand_env`'s injected lookup rather than the real environment: these
+    // tests run in parallel in one process, and mutating the environment out from under the
+    // other threads is exactly the kind of flake that isn't worth the fidelity.
+
+    fn expand(s: &str, env: &[(&str, &str)]) -> Result<String> {
+        let mut value = toml::Value::String(s.to_string());
+        let lookup = |name: &str| {
+            env.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        };
+        expand_env(&mut value, "storage.db_path", &lookup)?;
+        Ok(value.as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn env_placeholders_expand() {
+        assert_eq!(
+            expand("${HOME}/clipborg", &[("HOME", "/home/me")]).unwrap(),
+            "/home/me/clipborg"
+        );
+        assert_eq!(
+            expand("${A}-${B}", &[("A", "1"), ("B", "2")]).unwrap(),
+            "1-2"
+        );
+        // A bare `$` is not a placeholder — regexes are full of them.
+        assert_eq!(expand("^secret$", &[]).unwrap(), "^secret$");
+    }
+
+    #[test]
+    fn double_dollar_is_a_literal_placeholder() {
+        // What an action template needs to say "{content}"-style `${...}` through to a shell.
+        assert_eq!(
+            expand("$${NOT_ENV}", &[("NOT_ENV", "x")]).unwrap(),
+            "${NOT_ENV}"
+        );
+    }
+
+    #[test]
+    fn unset_env_is_an_error_naming_the_key_path() {
+        let err = expand("${NOPE_UNSET}", &[]).unwrap_err().to_string();
+        assert!(
+            err.contains("storage.db_path") && err.contains("NOPE_UNSET"),
+            "error should name both the key path and the variable: {err}"
+        );
+    }
+
+    /// Merged-value deserialization loses the file a bad key came from; the error must put
+    /// it back, or a typo in the local file reads as a mystery.
+    #[test]
+    fn unknown_field_names_the_file_it_came_from() {
+        let err = layered("terminal = \"ghostty\"", "[tui]\nicon = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("unknown field `icon`"), "{err}");
+        assert!(err.contains("config.local.toml"), "{err}");
+        assert!(
+            !err.contains("in: ") || !err.contains("/config.toml ("),
+            "{err}"
+        );
     }
 
     /// A Config with every `Option` set and every collection non-empty, so serializing it
