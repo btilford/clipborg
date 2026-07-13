@@ -137,7 +137,7 @@ impl Config {
     pub fn load() -> Result<Self> {
         let path = dirs::config_dir()
             .context("no XDG config dir")?
-            .join("clipvault/config.toml");
+            .join("clipborg/config.toml");
         if !path.exists() {
             return Ok(Self::default());
         }
@@ -209,7 +209,7 @@ impl CompiledFilters {
 fn data_dir() -> Result<PathBuf> {
     Ok(dirs::data_dir()
         .context("no XDG data dir")?
-        .join("clipvault"))
+        .join("clipborg"))
 }
 
 #[cfg(test)]
@@ -243,7 +243,7 @@ mod tests {
         walk(&expected, &actual, "", &mut missing);
         assert!(
             missing.is_empty(),
-            "examples/config.toml is missing keys that clipvault reads: {missing:?}"
+            "examples/config.toml is missing keys that clipborg reads: {missing:?}"
         );
     }
 

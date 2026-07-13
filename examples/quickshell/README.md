@@ -1,16 +1,16 @@
 # Quickshell clipboard dialog
 
-A [quickshell](https://quickshell.org) GUI for clipvault: fullscreen wlr-layershell
+A [quickshell](https://quickshell.org) GUI for clipborg: fullscreen wlr-layershell
 overlay, search + flat/tree list + preview pane + actions + LLM prompts + pin +
-delete + bulk delete. Feature parity with `clipvault tui`, over the same IPC
-socket — no shared state beyond `$XDG_RUNTIME_DIR/clipvault.sock`.
+delete + bulk delete. Feature parity with `clipborg tui`, over the same IPC
+socket — no shared state beyond `$XDG_RUNTIME_DIR/clipborg.sock`.
 
 Tested against **quickshell 0.3.0**.
 
 ## Try it
 
 [`example-shell/`](example-shell/) is a complete, runnable quickshell config that
-hosts nothing but this dialog. With the clipvault daemon running:
+hosts nothing but this dialog. With the clipborg daemon running:
 
 ```sh
 QML_IMPORT_PATH=$PWD/examples/quickshell qs -p examples/quickshell/example-shell
@@ -27,12 +27,12 @@ Four small files, and each one is a thing you'll need in your own shell:
 
 ## Add it to your own shell
 
-**1. Put this directory on the QML import path**, so `import Clipvault` resolves.
+**1. Put this directory on the QML import path**, so `import Clipborg` resolves.
 From your compositor's environment, so any `qs` the session starts inherits it —
 Hyprland:
 
 ```
-env = QML_IMPORT_PATH,/path/to/clipvault/examples/quickshell
+env = QML_IMPORT_PATH,/path/to/clipborg/examples/quickshell
 ```
 
 **2. Wrap the dialog** in a component of your own (copy
@@ -40,7 +40,7 @@ env = QML_IMPORT_PATH,/path/to/clipvault/examples/quickshell
 it needs state to be driven by:
 
 ```qml
-import Clipvault
+import Clipborg
 
 ClipboardDialog {
     shown: Clipboard.shown              // your singleton
@@ -69,7 +69,7 @@ ShellRoot {
 }
 ```
 
-The `LazyLoader` is not ceremony. `import Clipvault` is a hard failure when the
+The `LazyLoader` is not ceremony. `import Clipborg` is a hard failure when the
 module isn't on the import path (a machine where you haven't cloned this repo,
 a typo'd env var), and a failed import inside an *inlined* component aborts the
 entire config — your bar, your launcher, everything. Inside a `LazyLoader` it
@@ -87,7 +87,7 @@ bind = SUPER, V, exec, qs ipc call clipboard toggle
 |---|---|---|
 | `shown` | `false` | Host-driven visibility. The dialog never hides itself. |
 | `closeRequested()` | — | Signal: Escape, click-away, or an action that dismisses. |
-| `socketPath` | `$XDG_RUNTIME_DIR/clipvault.sock` | clipvault IPC socket. |
+| `socketPath` | `$XDG_RUNTIME_DIR/clipborg.sock` | clipborg IPC socket. |
 | `targetScreen` | `null` (default screen) | Which monitor to appear on. |
 | `theme` | bundled `Theme` | Design tokens — see below. |
 | `boxEffect` | `null` | Component filled into the dialog frame. |
@@ -100,7 +100,7 @@ Nothing here imports `Quickshell.Hyprland`, so it runs on any wlroots compositor
 
 ## Theming
 
-Pass any object exposing the same keys as [`Clipvault/Theme.qml`](Clipvault/Theme.qml)
+Pass any object exposing the same keys as [`Clipborg/Theme.qml`](Clipborg/Theme.qml)
 (`bg`, `surface`, `surfaceOpacity`, `fg`, `subtext`, `accent`, `radius`, `pad`,
 `fontSize`, `fontUi`, `fontMono`, `animMed`) — typically your shell's existing
 theme singleton:

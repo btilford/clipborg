@@ -4,10 +4,10 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 
-// Clipboard-history dialog for the clipvault daemon: a fullscreen wlr-layershell
-// overlay talking the clipvault IPC protocol over $XDG_RUNTIME_DIR/clipvault.sock.
+// Clipboard-history dialog for the clipborg daemon: a fullscreen wlr-layershell
+// overlay talking the clipborg IPC protocol over $XDG_RUNTIME_DIR/clipborg.sock.
 // Search + flat/tree list + preview pane + actions + llm prompts + pin + delete +
-// bulk delete — feature parity with `clipvault tui`.
+// bulk delete — feature parity with `clipborg tui`.
 //
 // Drop-in usage (see ../README.md): put this module on QML_IMPORT_PATH and
 // instantiate it from your shell, driving `shown` from your own state and
@@ -98,10 +98,10 @@ PanelWindow {
     property int actionsIndex: 0
     property bool actionsOpen: false
     property int actionsForId: -1
-    // LLM prompt sub-list (Ctrl+L): clipvault's `[llm]` prompts matched to the
+    // LLM prompt sub-list (Ctrl+L): clipborg's `[llm]` prompts matched to the
     // selected entry's category. Enter runs one in its configured mode, `t` forces
     // a background tmux session, `h` overrides the harness for this run only.
-    // (clipvault's third mode, `foreground`, exec-replaces the process with the
+    // (clipborg's third mode, `foreground`, exec-replaces the process with the
     // harness — it needs a terminal, so the daemon rejects it over IPC.)
     property var llmList: []
     property int llmIndex: 0
@@ -118,7 +118,7 @@ PanelWindow {
     property string llmPendingMode: ""
     // Result view for capture-mode prompts: the `llm` op returns the harness text
     // as `output`, so the answer is shown here whether or not it was stored.
-    // `insert_result` defaults to false in clipvault — `i` stores it, `c` copies it,
+    // `insert_result` defaults to false in clipborg — `i` stores it, `c` copies it,
     // Esc throws it away. `llmResultEntryId` is set only when it did land in the db
     // (an `insert_result = true` prompt, or after `i`), and then guards a re-insert.
     property bool llmRunning: false
@@ -155,7 +155,7 @@ PanelWindow {
     // socket: request/response channel, one in-flight request at a time, FIFO queue of
     // "what kind of request is this" correlates responses (they arrive in request order).
     // eventsSocket: subscribes once, gets a push line on every daemon db change -> requery.
-    property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/clipvault.sock"
+    property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/clipborg.sock"
     // NB: named clipData, NOT `data` — `data` is Item's built-in default property (children +
     // resources). Shadowing it with a plain var corrupts the window's content tree so the layer
     // surface never gains keyboard activation (Window.active stays false), which silently killed
@@ -179,7 +179,7 @@ PanelWindow {
     // against a real daemon restart; the earlier retry-timer approach silently did
     // nothing). The only thing that reconnects is building a NEW Socket, so each
     // one lives in a Loader and a dead socket is respawned by cycling `active`.
-    // Symptom this fixes: restart clipvault, and the dialog opens empty (0 results)
+    // Symptom this fixes: restart clipborg, and the dialog opens empty (0 results)
     // forever, until qs itself is restarted.
     property int socketRespawnMs: 1500
     readonly property var socket: socketLoader.item
@@ -200,7 +200,7 @@ PanelWindow {
             // timer's write against the disconnect, which is a real hang vector.
             connected: true
             onError: error => {
-                console.log("clipvault: ipc socket error (is the daemon running?)", error);
+                console.log("clipborg: ipc socket error (is the daemon running?)", error);
                 // in-flight responses will never arrive; their descriptors would
                 // mis-correlate every reply after the respawn
                 root.reqQueue = [];
@@ -331,7 +331,7 @@ PanelWindow {
             // always-on, matching Launcher's clipEventsSocket — see the note on `socket` above.
             connected: true
             onError: error => {
-                console.log("clipvault: ipc events socket error", error);
+                console.log("clipborg: ipc events socket error", error);
                 eventsRespawn.restart();
             }
             parser: SplitParser {
@@ -435,7 +435,7 @@ PanelWindow {
         closeLlmHarness();
         if (!root.llmSocket || !root.llmSocket.connected) {
             root.llmRunning = false;
-            root.llmResultBody = "the clipvault daemon isn't reachable";
+            root.llmResultBody = "the clipborg daemon isn't reachable";
             root.llmResultOpen = true;
             return;
         }
@@ -444,7 +444,7 @@ PanelWindow {
         root.llmSocket.flush();
     }
     // `i` in the result view — the answer only lives in this dialog until it's
-    // stored (clipvault's insert_result defaults to false).
+    // stored (clipborg's insert_result defaults to false).
     function insertLlmResult() {
         if (root.llmResultEntryId > 0 || !root.llmResultBody)
             return;
@@ -477,12 +477,12 @@ PanelWindow {
             path: root.socketPath
             connected: true
             onError: error => {
-                console.log("clipvault: llm socket error", error);
+                console.log("clipborg: llm socket error", error);
                 // if this fires mid-run the harness's answer is gone with the socket —
                 // say so rather than leaving the spinner up forever
                 if (root.llmRunning) {
                     root.llmRunning = false;
-                    root.llmResultBody = "the clipvault daemon went away while the harness was running";
+                    root.llmResultBody = "the clipborg daemon went away while the harness was running";
                     root.llmResultOpen = true;
                 }
                 llmRespawn.restart();
@@ -504,11 +504,11 @@ PanelWindow {
                         // background mode — nothing to display here; point the user at the
                         // session instead of silently stranding it.
                         root.closeLlmResult();
-                        Quickshell.execDetached(["notify-send", "-a", "clipvault", "LLM running in tmux", "tmux attach -t " + msg.tmux_session]);
+                        Quickshell.execDetached(["notify-send", "-a", "clipborg", "LLM running in tmux", "tmux attach -t " + msg.tmux_session]);
                         root.closeRequested();
                     } else {
                         // capture mode: the op carries the harness text, so the answer is
-                        // shown whether or not clipvault stored it. entry_id is set only
+                        // shown whether or not clipborg stored it. entry_id is set only
                         // when an `insert_result = true` prompt auto-inserted it.
                         root.llmRunning = false;
                         root.llmResultBody = msg.output || "(empty result)";

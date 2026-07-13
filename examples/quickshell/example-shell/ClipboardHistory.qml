@@ -1,5 +1,5 @@
 import QtQuick
-import Clipvault
+import Clipborg
 
 // The customization point. Everything host-specific goes here — where the dialog
 // shows, what drives it, how it's painted — and the dialog itself stays a `git pull`
@@ -16,7 +16,7 @@ ClipboardDialog {
     //
     //     targetScreen: Hyprland.focusedMonitor?.screen ?? null
 
-    // Optional: restyle. Any object with the same keys as Clipvault's Theme.qml works —
+    // Optional: restyle. Any object with the same keys as Clipborg's Theme.qml works —
     // typically your shell's own theme singleton, so the dialog matches everything else:
     //
     //     theme: Theme

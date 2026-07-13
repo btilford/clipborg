@@ -62,13 +62,13 @@ impl Theme {
         }
     }
 
-    /// Reads `~/.config/clipvault/colors.json` (wallust-generated, same shape as
+    /// Reads `~/.config/clipborg/colors.json` (wallust-generated, same shape as
     /// quickshell's `colors-quickshell.json`). Falls back to hardcoded defaults on any
     /// missing file / read / parse error — the TUI must never hard-fail on missing theming.
     pub fn load(cfg: &ThemeConfig) -> Self {
         let fallback = Self::fallback();
         let path = match dirs::config_dir() {
-            Some(d) => d.join("clipvault/colors.json"),
+            Some(d) => d.join("clipborg/colors.json"),
             None => return fallback,
         };
         let Ok(text) = std::fs::read_to_string(&path) else {

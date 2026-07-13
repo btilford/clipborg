@@ -8,7 +8,7 @@ use crate::{categorize, copyback};
 
 #[derive(Parser)]
 #[command(
-    name = "clipvault",
+    name = "clipborg",
     version,
     about = "Clipboard history with source attribution"
 )]
@@ -119,7 +119,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run an action from `clipvault actions <id>` against an entry
+    /// Run an action from `clipborg actions <id>` against an entry
     Act { id: i64, action: String },
     /// Insert an entry from stdin (used by editor hooks)
     Insert {
@@ -151,7 +151,7 @@ MODES (--mode, or `mode` pinned on the prompt, else `[llm] mode`)
 
   tmux        Start a detached tmux session (`tmux new-session -d`), send the
               harness command to it, and print the session name. Interactive
-              and outlives clipvault: `tmux attach -t <session>`. No capture,
+              and outlives clipborg: `tmux attach -t <session>`. No capture,
               so copy_result/insert_result are ignored.
 
   foreground  Exec-replace this process with the harness: it takes over the
@@ -169,10 +169,10 @@ with one it is substituted per-element. `argv_tmux` gives interactive modes
 capture and bare `claude` interactively.
 
 EXAMPLES
-  clipvault llm 42 --list                  # prompts that match entry 42
-  clipvault llm 42 -p summarize --stdout   # print the answer, touch nothing
-  clipvault llm 42 -p explain --mode tmux  # background session to attach to
-  clipvault llm 42 -p refactor --edit --harness opencode --mode foreground")]
+  clipborg llm 42 --list                  # prompts that match entry 42
+  clipborg llm 42 -p summarize --stdout   # print the answer, touch nothing
+  clipborg llm 42 -p explain --mode tmux  # background session to attach to
+  clipborg llm 42 -p refactor --edit --harness opencode --mode foreground")]
     Llm {
         id: i64,
         /// Prompt id from `[[llm.prompts]]` in config.toml

@@ -1,8 +1,8 @@
-# clipvault — complete example config.
+# clipborg — complete example config.
 #
-# Copy to ~/.config/clipvault/config.toml and edit. EVERY key clipvault reads appears
+# Copy to ~/.config/clipborg/config.toml and edit. EVERY key clipborg reads appears
 # here, set to its default unless noted; delete anything you don't want to override.
-# There is no config file by default — clipvault runs on the values below as-is.
+# There is no config file by default — clipborg runs on the values below as-is.
 #
 # `config_is_complete` in src/config.rs fails the build if a key exists in the code but
 # not in this file, so this stays exhaustive. Unknown keys are a hard parse error
@@ -15,9 +15,9 @@
 terminal = "ghostty"
 
 [storage]
-# Unset = $XDG_DATA_HOME/clipvault/db.sqlite3 and .../images.
-db_path = "~/.local/share/clipvault/db.sqlite3"
-image_dir = "~/.local/share/clipvault/images"
+# Unset = $XDG_DATA_HOME/clipborg/db.sqlite3 and .../images.
+db_path = "~/.local/share/clipborg/db.sqlite3"
+image_dir = "~/.local/share/clipborg/images"
 # Clips larger than this are not captured.
 max_text_bytes = 1048576
 
@@ -76,7 +76,7 @@ categories = ["url"]         # entry categories this applies to; [] = all
 template = ["xdg-open", "{content}"]  # argv; {content} is substituted per-element
 mode = "exec"                # exec: spawn detached | copy: replace clipboard with stdout
                              # terminal: run inside the `terminal` emulator above
-cwd = "~"                    # working dir for the spawn; unset = clipvault's cwd
+cwd = "~"                    # working dir for the spawn; unset = clipborg's cwd
 
 # ── LLM prompts (Ctrl+L) ──────────────────────────────────────────────────────────────
 [llm]
@@ -106,7 +106,7 @@ argv_tmux = ["claude", "--allowedTools", "WebFetch"]
 [[llm.prompts]]
 id = "summarize"
 label = "Summarize"
-# Markdown file: absolute, ~-prefixed, or relative to ~/.config/clipvault/.
+# Markdown file: absolute, ~-prefixed, or relative to ~/.config/clipborg/.
 # A {content} placeholder is substituted in place; otherwise the entry content is
 # appended after a `---` separator.
 file = "prompts/summarize.md"

@@ -7,7 +7,7 @@ use crate::db::Entry;
 ///
 /// wl-copy forks a background process that keeps serving the clipboard after
 /// we return; both spawn sites below null stdout/stderr so that fork holds no
-/// terminal fds — otherwise a tmux `display-popup -E "clipvault tui"` stays
+/// terminal fds — otherwise a tmux `display-popup -E "clipborg tui"` stays
 /// open after the TUI exits, waiting on the inherited pty.
 pub fn copy(entry: &Entry) -> Result<()> {
     match entry.kind.as_str() {

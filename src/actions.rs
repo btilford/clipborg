@@ -219,7 +219,7 @@ pub fn builtin_actions() -> Vec<Action> {
             template: vec![
                 "sh".into(),
                 "-c".into(),
-                "printf '%s' \"$1\" > \"$HOME/Downloads/clipvault-$(date +%Y%m%d-%H%M%S).txt\""
+                "printf '%s' \"$1\" > \"$HOME/Downloads/clipborg-$(date +%Y%m%d-%H%M%S).txt\""
                     .into(),
                 "save-file".into(),
                 "{content}".into(),

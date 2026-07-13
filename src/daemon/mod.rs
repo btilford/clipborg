@@ -64,7 +64,7 @@ pub fn run(config: &Config) -> Result<()> {
     let conn_db = db::open(&db_path)?;
     // Session-scoped pins protect an entry only until the daemon restarts. This
     // must live here, not in db::open(), which every CLI subcommand also calls —
-    // running it there would wipe session pins on e.g. a `clipvault list` invoked
+    // running it there would wipe session pins on e.g. a `clipborg list` invoked
     // between actual daemon restarts.
     conn_db.execute(
         "UPDATE entries SET pin_mode='none', expires_at=NULL WHERE pin_mode='session'",
@@ -110,7 +110,7 @@ pub fn run(config: &Config) -> Result<()> {
         });
     }
 
-    info!(db = %db_path.display(), "clipvault daemon started");
+    info!(db = %db_path.display(), "clipborg daemon started");
 
     loop {
         queue.blocking_dispatch(&mut state)?;

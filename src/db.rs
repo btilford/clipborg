@@ -188,7 +188,7 @@ pub fn insert_or_merge(
     e: &NewEntry,
     dedup_window_secs: i64,
 ) -> Result<InsertOutcome> {
-    // The nvim hook (one-shot `clipvault insert` process) and the daemon's clipboard
+    // The nvim hook (one-shot `clipborg insert` process) and the daemon's clipboard
     // watcher can both fire for the same yank at nearly the same instant, each on its own
     // connection. Without a transaction here, both see "no existing row" in the SELECT
     // below and both INSERT, producing duplicate rows with the same hash — the nvim-sourced

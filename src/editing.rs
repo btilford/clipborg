@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 pub fn edit_in_editor(current: &str) -> Result<String> {
     let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
     let mut tmp = std::env::temp_dir();
-    tmp.push(format!("clipvault-edit-{}.txt", std::process::id()));
+    tmp.push(format!("clipborg-edit-{}.txt", std::process::id()));
     std::fs::write(&tmp, current)?;
     let status = std::process::Command::new("sh")
         .arg("-c")

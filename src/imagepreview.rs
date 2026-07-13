@@ -155,7 +155,7 @@ mod tests {
 
     fn write_png(name: &str, w: u32, h: u32) -> std::path::PathBuf {
         let mut path = std::env::temp_dir();
-        path.push(format!("clipvault-test-{}-{name}.png", std::process::id()));
+        path.push(format!("clipborg-test-{}-{name}.png", std::process::id()));
         DynamicImage::new_rgb8(w, h).save(&path).unwrap();
         path
     }

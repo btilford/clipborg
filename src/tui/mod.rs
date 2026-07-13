@@ -298,7 +298,7 @@ fn window_key(app_class: &str, window_title: &str) -> String {
 }
 
 /// nvim yanks never populate `app_class`/`window_title` (there's no window to report — the
-/// hook runs headless via `clipvault insert`). Fill in something more useful than
+/// hook runs headless via `clipborg insert`). Fill in something more useful than
 /// "(unknown app)" for grouping/display: "nvim" as the app, the yanked file's basename as
 /// the title.
 fn display_app_class(e: &Entry) -> String {
@@ -1947,19 +1947,19 @@ LLM  (i)
     h               use a different harness for this run
 
   Modes:
-    capture         clipvault runs the harness, captures
+    capture         clipborg runs the harness, captures
                     stdout, and shows the answer in a result
                     dialog: c copies, i stores it as a new
                     entry (source = \"llm\"), Esc dismisses.
                     Nothing reaches the db unless you press i
                     — or insert_result = true in config,
                     which auto-inserts.
-    tmux            clipvault starts `tmux new-session -d`
+    tmux            clipborg starts `tmux new-session -d`
                     and sends the harness command to it. The
                     conversation is interactive and survives
-                    clipvault exiting: `tmux attach -t
+                    clipborg exiting: `tmux attach -t
                     <session>`. No output capture.
-    foreground      clipvault exec-replaces itself with the
+    foreground      clipborg exec-replaces itself with the
                     harness. In a tmux popup the popup
                     becomes the harness and closes when it
                     exits. No output capture.
@@ -1981,9 +1981,9 @@ PINS
   Pinned entries survive prune, bulk-delete, and `delete --all`.
 
 STORAGE
-  db      ~/.local/share/clipvault/db.sqlite3
-  images  ~/.local/share/clipvault/images/  (files, not blobs)
-  config  ~/.config/clipvault/config.toml
+  db      ~/.local/share/clipborg/db.sqlite3
+  images  ~/.local/share/clipborg/images/  (files, not blobs)
+  config  ~/.config/clipborg/config.toml
 ";
     let width = (area.width as f32 * 0.85) as u16;
     let height = (area.height as f32 * 0.9) as u16;
@@ -2011,7 +2011,7 @@ STORAGE
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .title(format!(
-            " clipvault {} — help (j/k ^d/^u scroll, Esc) ",
+            " clipborg {} — help (j/k ^d/^u scroll, Esc) ",
             env!("CARGO_PKG_VERSION")
         ));
     f.render_widget(block, popup);
@@ -2099,7 +2099,7 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let capped = app.filter.limit == Some(app.entries.len() as u64);
     let total = format!("{}{}", app.entries.len(), if capped { "+" } else { "" });
     let mut title = format!(
-        " clipvault — {} entries ({})",
+        " clipborg — {} entries ({})",
         total,
         if app.view == View::Tree { "tree" } else { "all" }
     );

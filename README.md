@@ -1,4 +1,4 @@
-# clipvault
+# clipborg
 
 Clipboard history daemon + CLI + TUI for Wayland, with source-app attribution,
 categorization, SQLite storage, and full-text search. Built as a
@@ -25,13 +25,13 @@ replacement with richer metadata and management tooling.
 - Per-category actions (open in browser, edit file, tmux session, curl,
   web search, save to file, markdown code block, ...) plus user-defined
   `[[actions]]` in config — `{content_urlenc}` is available for URL templates.
-- `clipvault insert` for external sources (nvim `TextYankPost` hook) with
+- `clipborg insert` for external sources (nvim `TextYankPost` hook) with
   filetype/register/line-range metadata.
 - LLM prompt actions: pipe an entry through a configurable harness (claude
   CLI, opencode, any argv template) with per-category prompt files. Run it
   captured (the answer comes back for you to copy/store), in a background tmux
   session, or in the foreground with the harness taking over the terminal.
-  CLI (`clipvault llm`), TUI (`i`), and IPC (`llm`, `llm_prompts`,
+  CLI (`clipborg llm`), TUI (`i`), and IPC (`llm`, `llm_prompts`,
   `llm_harnesses`, `llm_insert` ops — the `llm` reply carries the harness
   `output`, so a GUI can show the answer without it being stored).
 
@@ -50,66 +50,66 @@ attribution.
 Run the daemon (add to your compositor's autostart):
 
 ```sh
-clipvault daemon
+clipborg daemon
 ```
 
 List recent entries:
 
 ```sh
-clipvault list
-clipvault list --json
-clipvault list -q needle
-clipvault list --app com.mitchellh.ghostty
-clipvault list --category url
-clipvault list --kind image
-clipvault list --pinned
-clipvault list --limit 50 --group-by app
+clipborg list
+clipborg list --json
+clipborg list -q needle
+clipborg list --app com.mitchellh.ghostty
+clipborg list --category url
+clipborg list --kind image
+clipborg list --pinned
+clipborg list --limit 50 --group-by app
 ```
 
 Inspect and copy:
 
 ```sh
-clipvault get <id>
-clipvault get <id> --raw
-clipvault copy <id>
+clipborg get <id>
+clipborg get <id> --raw
+clipborg copy <id>
 ```
 
 Edit an entry (opens `$EDITOR` on a temp file, or reads stdin):
 
 ```sh
-clipvault edit <id>
-echo "new content" | clipvault edit <id> --content-from-stdin
+clipborg edit <id>
+echo "new content" | clipborg edit <id> --content-from-stdin
 ```
 
 Pin entries so they're never pruned or deleted in bulk:
 
 ```sh
-clipvault pin <id>
-clipvault unpin <id>
+clipborg pin <id>
+clipborg unpin <id>
 ```
 
 Delete with filters:
 
 ```sh
-clipvault delete --id 42
-clipvault delete --app org.keepassxc.KeePassXC --yes
-clipvault delete --category url --yes
-clipvault delete --older-than 30d --yes
-clipvault delete --pattern '(?i)secret' --yes
-clipvault delete --all --dry-run
-clipvault delete --all --include-pinned --yes
+clipborg delete --id 42
+clipborg delete --app org.keepassxc.KeePassXC --yes
+clipborg delete --category url --yes
+clipborg delete --older-than 30d --yes
+clipborg delete --pattern '(?i)secret' --yes
+clipborg delete --all --dry-run
+clipborg delete --all --include-pinned --yes
 ```
 
 Prune to configured retention caps:
 
 ```sh
-clipvault prune
+clipborg prune
 ```
 
 Insert from an external source (used by the nvim hook, see below):
 
 ```sh
-printf '%s' "$content" | clipvault insert --source nvim \
+printf '%s' "$content" | clipborg insert --source nvim \
   --file-path "$file" --filetype "$ft" --line-range "$start-$end" --register '"'
 ```
 
@@ -117,18 +117,18 @@ Run an LLM prompt against an entry (see `[llm]` config below). The captured
 output becomes a new entry (`source = "llm"`) and lands on the clipboard:
 
 ```sh
-clipvault llm <id> --list                # prompts applicable to this entry
-clipvault llm <id> --prompt summarize
-clipvault llm <id> --prompt summarize --harness opencode
-clipvault llm <id> --prompt summarize --edit      # tweak the composed prompt in $EDITOR first
-clipvault llm <id> --prompt summarize --stdout    # print instead of insert/copy
-clipvault llm <id> --prompt summarize --mode tmux # interactive: detached tmux session, no capture
+clipborg llm <id> --list                # prompts applicable to this entry
+clipborg llm <id> --prompt summarize
+clipborg llm <id> --prompt summarize --harness opencode
+clipborg llm <id> --prompt summarize --edit      # tweak the composed prompt in $EDITOR first
+clipborg llm <id> --prompt summarize --stdout    # print instead of insert/copy
+clipborg llm <id> --prompt summarize --mode tmux # interactive: detached tmux session, no capture
 ```
 
 Launch the TUI:
 
 ```sh
-clipvault tui
+clipborg tui
 ```
 
 In the TUI, `e` edits an entry's *source* — the file a file-path/files entry
@@ -143,8 +143,8 @@ instead (attach with the session name shown in the status line).
 
 ## Config
 
-`~/.config/clipvault/config.toml` (all keys optional, defaults shown). There is no config
-file by default — clipvault runs on these values as-is.
+`~/.config/clipborg/config.toml` (all keys optional, defaults shown). There is no config
+file by default — clipborg runs on these values as-is.
 
 [`examples/config.toml`](examples/config.toml) is a complete, copy-paste starting point:
 a test fails the build if a key exists in the code but not in that file, so it is
@@ -211,7 +211,7 @@ timeout_secs    = 120
 
 # Prompt files are markdown; a {content} placeholder is substituted in
 # place, otherwise the entry content is appended after a `---` separator.
-# `file` is absolute, ~-prefixed, or relative to ~/.config/clipvault/.
+# `file` is absolute, ~-prefixed, or relative to ~/.config/clipborg/.
 #[[llm.prompts]]
 #id = "summarize"
 #label = "Summarize"
@@ -232,9 +232,9 @@ timeout_secs    = 120
 
 | Mode | What happens | Output |
 |------|--------------|--------|
-| `capture` | clipvault runs the harness and captures stdout | Result dialog in the TUI (`c` copy, `i` store, Esc discard); `copy_result`/`insert_result` route it for CLI/IPC callers |
-| `tmux` | `tmux new-session -d`, then the harness command is sent to it | Lives in the session — `tmux attach -t <session>`. Interactive, survives clipvault exiting |
-| `foreground` | clipvault exec-replaces itself with the harness | The harness owns the terminal. Inside a `tmux display-popup` the popup *becomes* the harness. Rejected over IPC (needs a terminal) |
+| `capture` | clipborg runs the harness and captures stdout | Result dialog in the TUI (`c` copy, `i` store, Esc discard); `copy_result`/`insert_result` route it for CLI/IPC callers |
+| `tmux` | `tmux new-session -d`, then the harness command is sent to it | Lives in the session — `tmux attach -t <session>`. Interactive, survives clipborg exiting |
+| `foreground` | clipborg exec-replaces itself with the harness | The harness owns the terminal. Inside a `tmux display-popup` the popup *becomes* the harness. Rejected over IPC (needs a terminal) |
 
 A prompt that pins `mode` in config refuses the other modes rather than silently
 downgrading. Harness precedence: `--harness` / the TUI's `h` key > the prompt's
@@ -253,8 +253,8 @@ how to run it), `t` forces a background tmux session, `T` a foreground run, and 
 picks a different harness for this run only. `?` anywhere in the TUI opens the help
 screen, which documents all of this.
 
-Database: `~/.local/share/clipvault/db.sqlite3`. Images:
-`~/.local/share/clipvault/images/`.
+Database: `~/.local/share/clipborg/db.sqlite3`. Images:
+`~/.local/share/clipborg/images/`.
 
 ## Integrations
 
@@ -264,7 +264,7 @@ Ready-to-use setups live in [`examples/`](examples/):
   TUI in a floating popup that closes itself on copy:
 
   ```tmux
-  bind-key v display-popup -E -w 80% -h 75% "clipvault tui"
+  bind-key v display-popup -E -w 80% -h 75% "clipborg tui"
   ```
 
   The file also documents what running inside a popup implies: spawned actions
@@ -272,7 +272,7 @@ Ready-to-use setups live in [`examples/`](examples/):
   the popup itself into the harness, and image previews need
   `allow-passthrough` for kitty-graphics/sixel.
 
-- **Quickshell GUI** ([`examples/quickshell/`](examples/quickshell/)) — a `Clipvault`
+- **Quickshell GUI** ([`examples/quickshell/`](examples/quickshell/)) — a `Clipborg`
   QML module with a full clipboard dialog (search, tree, preview, actions, LLM
   prompts, pin, bulk delete) over the IPC socket. Put it on `QML_IMPORT_PATH`,
   drive `shown` from your shell, and theme it with your own tokens. Written to be
@@ -283,11 +283,11 @@ Ready-to-use setups live in [`examples/`](examples/):
 Add to your nvim config (requires nvim ≥ 0.10 for `vim.system`):
 
 ```lua
-local group = vim.api.nvim_create_augroup("clipvault-yank", { clear = true })
+local group = vim.api.nvim_create_augroup("clipborg-yank", { clear = true })
 vim.api.nvim_create_autocmd("TextYankPost", {
   group = group,
   callback = function()
-    if vim.fn.executable("clipvault") == 0 then
+    if vim.fn.executable("clipborg") == 0 then
       return
     end
     local event = vim.v.event
@@ -303,7 +303,7 @@ vim.api.nvim_create_autocmd("TextYankPost", {
     local start_line = vim.fn.getpos("'[")[2]
     local end_line = vim.fn.getpos("']")[2]
     vim.system({
-      "clipvault", "insert",
+      "clipborg", "insert",
       "--source", "nvim",
       "--file-path", file,
       "--filetype", ft,
@@ -322,14 +322,14 @@ more informative.
 
 ## Migrating from cliphist/clipse
 
-clipvault is designed to run alongside cliphist/clipse during validation —
+clipborg is designed to run alongside cliphist/clipse during validation —
 none of them interfere with each other since they all read the same Wayland
-clipboard independently. Once you're satisfied clipvault is capturing
+clipboard independently. Once you're satisfied clipborg is capturing
 everything you need:
 
 1. Remove the cliphist watcher and clipse autostart entries from your
    compositor's autostart config.
-2. Rebind whatever key opened clipse to open `clipvault tui` instead.
+2. Rebind whatever key opened clipse to open `clipborg tui` instead.
 3. Optionally backfill history from cliphist's database before removing it.
 
 ## License

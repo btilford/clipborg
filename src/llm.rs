@@ -94,7 +94,7 @@ pub struct Prompt {
     pub id: String,
     pub label: String,
     /// Prompt file path: absolute, `~`-prefixed, or relative to
-    /// `~/.config/clipvault/`.
+    /// `~/.config/clipborg/`.
     pub file: String,
     /// Entry categories this prompt applies to; empty = all (same semantics
     /// as actions).
@@ -207,7 +207,7 @@ impl LlmConfig {
 }
 
 /// Resolve a prompt's `file` to an absolute path: absolute and `~` paths as-is
-/// (expanded), anything else relative to `~/.config/clipvault/`.
+/// (expanded), anything else relative to `~/.config/clipborg/`.
 pub fn prompt_path(file: &str) -> Result<PathBuf> {
     if let Some(rest) = file.strip_prefix("~/") {
         return Ok(dirs::home_dir().context("no home dir")?.join(rest));
@@ -218,7 +218,7 @@ pub fn prompt_path(file: &str) -> Result<PathBuf> {
     }
     Ok(dirs::config_dir()
         .context("no XDG config dir")?
-        .join("clipvault")
+        .join("clipborg")
         .join(p))
 }
 

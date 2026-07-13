@@ -1,13 +1,13 @@
 //! Unix domain socket control plane for the running daemon: newline-delimited
-//! JSON requests/responses at `$XDG_RUNTIME_DIR/clipvault.sock`, plus a
+//! JSON requests/responses at `$XDG_RUNTIME_DIR/clipborg.sock`, plus a
 //! `subscribe` op that turns a connection into a one-way "something changed"
-//! push feed. Lets a UI (quickshell) avoid spawning a `clipvault` process per
+//! push feed. Lets a UI (quickshell) avoid spawning a `clipborg` process per
 //! query and avoid polling for new captures.
 //!
 //! Each request opens its own short-lived `rusqlite::Connection` (WAL +
 //! busy_timeout already make concurrent opens safe — this mirrors how the
 //! CLI already talks to the db, just without the process-spawn cost). Not a
-//! replacement for the CLI: `clipvault delete`/`pin`/etc. run standalone
+//! replacement for the CLI: `clipborg delete`/`pin`/etc. run standalone
 //! still work, they just don't trigger the push notification since they
 //! don't go through this server.
 use anyhow::{Context, Result};
@@ -54,7 +54,7 @@ pub fn socket_path() -> PathBuf {
     dirs::runtime_dir()
         .or_else(dirs::data_dir)
         .unwrap_or_else(std::env::temp_dir)
-        .join("clipvault.sock")
+        .join("clipborg.sock")
 }
 
 /// Bind and serve forever. Meant to run on its own thread; a bind failure
@@ -207,7 +207,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             match db::list(&conn, &filter) {
                 Ok(mut entries) => {
                     for e in &mut entries {
-                        e.content = None; // keep list payloads light, like `clipvault list --json`
+                        e.content = None; // keep list payloads light, like `clipborg list --json`
                     }
                     (json!({"entries": entries}), false)
                 }
