@@ -8,6 +8,8 @@
 //! Delivery defaults to stdin (no `{prompt}` in the argv) so clipboard content
 //! never shows up in `ps`; an explicit `{prompt}` placeholder opts into argv
 //! delivery per-element, same injection-safe substitution as actions.
+pub mod api;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write as _};
@@ -51,7 +53,85 @@ pub struct LlmConfig {
     pub mode: LlmMode,
     pub timeout_secs: u64,
     pub harnesses: Vec<Harness>,
+    pub providers: Vec<Provider>,
     pub prompts: Vec<Prompt>,
+}
+
+/// Which wire protocol a provider speaks. Two kinds cover essentially every
+/// endpoint a user will point at: `openai` is the shape Ollama, llama.cpp,
+/// vLLM, OpenRouter and Groq already serve, so one kind buys local models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// `POST /v1/messages`, `x-api-key` + `anthropic-version`.
+    Anthropic,
+    /// `POST /v1/chat/completions`, `Authorization: Bearer`.
+    Openai,
+}
+
+/// An HTTPS endpoint a prompt can run against, as opposed to a subprocess to
+/// spawn. `api_key` is expected to be an `${ENV}` placeholder in config — it is
+/// expanded at load, and an unset variable is a hard error there, so a live key
+/// never has to be written into a committed file.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub id: String,
+    pub kind: ProviderKind,
+    /// Endpoint root. Unset = the kind's default (`https://api.anthropic.com`),
+    /// which is what makes the common case three lines of config.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    pub api_key: String,
+    /// Model ids the user maintains. clipborg ships no model table: a table
+    /// would be stale within a release, and a wrong id is a clear 404 from the
+    /// provider rather than a silent misroute.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Default model for this provider. Unset = the first of `models`.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Output cap. Required by both wire formats; also the only backstop on a
+    /// runaway completion, since an api run has no process to kill.
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+}
+
+fn default_max_tokens() -> u32 {
+    4096
+}
+
+impl Provider {
+    pub fn base_url(&self) -> &str {
+        self.base_url.as_deref().unwrap_or(match self.kind {
+            ProviderKind::Anthropic => "https://api.anthropic.com",
+            ProviderKind::Openai => "https://api.openai.com/v1",
+        })
+    }
+
+    /// The model a run uses when the prompt named a provider but not a model.
+    pub fn default_model(&self) -> Result<&str> {
+        self.model
+            .as_deref()
+            .or_else(|| self.models.first().map(String::as_str))
+            .with_context(|| format!("llm provider {} has neither `model` nor `models`", self.id))
+    }
+}
+
+/// A resolved `api = "provider/model"` — the pair a run actually needs, with
+/// the provider cloned so the worker thread doesn't borrow the config.
+#[derive(Debug, Clone)]
+pub struct ApiTarget {
+    pub provider: Provider,
+    pub model: String,
+}
+
+/// Which backend a prompt runs on. Mutually exclusive by construction rather
+/// than by convention: a prompt can't be ambiguous about where it runs.
+#[derive(Debug, Clone)]
+pub enum Backend {
+    Harness(Harness),
+    Api(ApiTarget),
 }
 
 impl Default for LlmConfig {
@@ -66,6 +146,7 @@ impl Default for LlmConfig {
             mode: LlmMode::Capture,
             timeout_secs: 120,
             harnesses: Vec::new(),
+            providers: Vec::new(),
             prompts: Vec::new(),
         }
     }
@@ -103,6 +184,13 @@ pub struct Prompt {
     /// Harness override; falls back to `default_harness`.
     #[serde(default)]
     pub harness: Option<String>,
+    /// Run this prompt against a provider instead of a harness: `"anthropic"`
+    /// (that provider's default model) or `"anthropic/claude-haiku-4-5"`.
+    /// Mutually exclusive with `harness` and with `mode` — `capture`/`tmux`/
+    /// `foreground` are all statements about a subprocess, and an api prompt
+    /// has none. Both are rejected at load rather than at run.
+    #[serde(default)]
+    pub api: Option<String>,
     /// Always open the composed prompt in `$EDITOR` before sending.
     #[serde(default)]
     pub edit_before_send: bool,
@@ -189,6 +277,89 @@ impl LlmConfig {
         self.harness(id)
     }
 
+    pub fn provider(&self, id: &str) -> Result<&Provider> {
+        self.providers
+            .iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("no such llm provider: {id}"))
+    }
+
+    /// Resolve an `api` spec — `"provider"` or `"provider/model"` — to the
+    /// provider and the model to send.
+    pub fn api_target(&self, spec: &str) -> Result<ApiTarget> {
+        let (id, model) = match spec.split_once('/') {
+            Some((id, model)) => (id, Some(model)),
+            None => (spec, None),
+        };
+        let provider = self.provider(id)?;
+        let model = match model {
+            Some(m) => {
+                if !provider.models.is_empty() && !provider.models.iter().any(|k| k == m) {
+                    bail!("llm provider {id} does not list model {m}");
+                }
+                m.to_string()
+            }
+            None => provider.default_model()?.to_string(),
+        };
+        Ok(ApiTarget {
+            provider: provider.clone(),
+            model,
+        })
+    }
+
+    /// Resolve the backend a run should use. An explicit runtime override wins
+    /// over the prompt's own choice, which wins over `default_harness`.
+    pub fn effective_backend(
+        &self,
+        prompt: &Prompt,
+        harness_id: Option<&str>,
+        api_spec: Option<&str>,
+    ) -> Result<Backend> {
+        if let Some(spec) = api_spec {
+            return Ok(Backend::Api(self.api_target(spec)?));
+        }
+        if let Some(id) = harness_id {
+            return Ok(Backend::Harness(self.harness(id)?));
+        }
+        if let Some(spec) = &prompt.api {
+            return Ok(Backend::Api(self.api_target(spec)?));
+        }
+        Ok(Backend::Harness(self.effective_harness(prompt, None)?))
+    }
+
+    /// Everything about `[llm]` that serde can't express, checked once at load
+    /// so a broken reference surfaces on startup rather than on the keypress
+    /// that would have used it.
+    pub fn validate(&self) -> Result<()> {
+        for (i, p) in self.providers.iter().enumerate() {
+            if self.providers[..i].iter().any(|q| q.id == p.id) {
+                bail!("duplicate llm provider id: {}", p.id);
+            }
+            if p.api_key.is_empty() {
+                bail!("llm provider {} has an empty api_key", p.id);
+            }
+            p.default_model()?;
+        }
+        for prompt in &self.prompts {
+            let Some(spec) = &prompt.api else { continue };
+            if prompt.harness.is_some() {
+                bail!(
+                    "llm prompt {} sets both `api` and `harness`; a prompt runs on one backend",
+                    prompt.id
+                );
+            }
+            if prompt.mode.is_some() {
+                bail!(
+                    "llm prompt {} sets both `api` and `mode`; mode is harness-only",
+                    prompt.id
+                );
+            }
+            self.api_target(spec)
+                .with_context(|| format!("llm prompt {}", prompt.id))?;
+        }
+        Ok(())
+    }
+
     pub fn effective_copy(&self, prompt: &Prompt) -> bool {
         prompt.copy_result.unwrap_or(self.copy_result)
     }
@@ -231,7 +402,10 @@ pub fn compose(template: &str, entry: &Entry) -> String {
     if template.contains("{content}") {
         rendered
     } else {
-        let content = entry.content.clone().unwrap_or_else(|| entry.preview.clone());
+        let content = entry
+            .content
+            .clone()
+            .unwrap_or_else(|| entry.preview.clone());
         format!("{}\n\n---\n\n{}", rendered.trim_end(), content)
     }
 }
@@ -322,6 +496,28 @@ pub fn run_harness(
     Ok(out)
 }
 
+/// Run a capture-mode harness on a worker thread, shaped as the same `Delta`
+/// stream an api run produces. A harness has exactly one thing to say and says
+/// it at the end, so this stream is one `Text` and then `Done` — the point is
+/// not to fake streaming but to give the UI a single kind of thing to poll.
+pub fn run_harness_streaming(
+    harness: Harness,
+    prompt: String,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> std::sync::mpsc::Receiver<api::Delta> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = match run_harness(&harness.argv, &prompt, timeout, &cancel) {
+            Ok(output) => tx
+                .send(api::Delta::Text(output))
+                .and_then(|()| tx.send(api::Delta::Done)),
+            Err(e) => tx.send(api::Delta::Error(format!("{e:#}"))),
+        };
+    });
+    rx
+}
+
 /// Render a harness argv for interactive use: substitute `{prompt}` if the
 /// template asks for it, otherwise append the composed prompt as the final
 /// argument (an interactive session has no stdin to pipe into).
@@ -346,7 +542,13 @@ pub fn foreground_argv(harness: &Harness, prompt: &str) -> Vec<String> {
 /// `:`, and a user-supplied harness id shouldn't be trusted to avoid them.
 fn sanitize_session_part(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect()
 }
 
@@ -438,8 +640,9 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
     Ok(name)
 }
 
-/// First ~200 chars of stderr for error messages, newlines flattened.
-fn excerpt(s: &str) -> String {
+/// First ~200 chars of stderr (or an api error body) for error messages,
+/// newlines flattened.
+pub(crate) fn excerpt(s: &str) -> String {
     let flat = s.trim().replace('\n', " ");
     if flat.chars().count() <= 200 {
         flat
@@ -518,6 +721,20 @@ pub fn route_result(
     })
 }
 
+/// Collect a streamed completion into the one string a non-streaming caller
+/// wants. An `Error` delta fails the run rather than returning a half answer.
+fn drain(rx: std::sync::mpsc::Receiver<api::Delta>) -> Result<String> {
+    let mut buf = String::new();
+    for delta in rx {
+        match delta {
+            api::Delta::Text(text) => buf.push_str(&text),
+            api::Delta::Done => break,
+            api::Delta::Error(msg) => bail!("llm api error: {msg}"),
+        }
+    }
+    Ok(buf)
+}
+
 /// Compose + run + route in one blocking call — the CLI and IPC path. The TUI
 /// splits these steps up instead so it can edit the composed prompt and keep
 /// the run off the render thread.
@@ -531,28 +748,33 @@ pub fn run_prompt_blocking(
 ) -> Result<LlmOutcome> {
     let llm = &config.llm;
     let prompt = llm.prompt(prompt_id)?;
-    let harness = llm.effective_harness(prompt, harness_id)?;
     let composed = compose_for(prompt, entry)?;
-    match llm.effective_mode(prompt, mode) {
-        LlmMode::Tmux => {
-            let session = run_in_tmux(&harness, &composed, entry.id)?;
-            return Ok(LlmOutcome {
-                entry_id: None,
-                copied: false,
-                tmux_session: Some(session),
-                output: None,
-            });
-        }
-        LlmMode::Foreground => bail!("foreground mode requires a terminal"),
-        LlmMode::Capture => {}
-    }
     let cancel = Arc::new(AtomicBool::new(false));
-    let output = run_harness(
-        &harness.argv,
-        &composed,
-        Duration::from_secs(llm.timeout_secs),
-        &cancel,
-    )?;
+    let timeout = Duration::from_secs(llm.timeout_secs);
+
+    let output = match llm.effective_backend(prompt, harness_id, None)? {
+        // An api run is a stream even when the caller can't show one: the
+        // blocking path just collects it. Routing below is then identical to a
+        // capture-mode harness, which is what keeps `copy_result` /
+        // `insert_result` and the "nothing reaches the db unless you ask for
+        // it" rule true for both backends without new code.
+        Backend::Api(target) => {
+            drain(api::run_prompt_streaming(target, composed, timeout, cancel))?
+        }
+        Backend::Harness(harness) => match llm.effective_mode(prompt, mode) {
+            LlmMode::Tmux => {
+                let session = run_in_tmux(&harness, &composed, entry.id)?;
+                return Ok(LlmOutcome {
+                    entry_id: None,
+                    copied: false,
+                    tmux_session: Some(session),
+                    output: None,
+                });
+            }
+            LlmMode::Foreground => bail!("foreground mode requires a terminal"),
+            LlmMode::Capture => run_harness(&harness.argv, &composed, timeout, &cancel)?,
+        },
+    };
     route_result(
         conn,
         config,
@@ -671,6 +893,7 @@ mod tests {
                     file: "p.md".into(),
                     categories: vec![],
                     harness: None,
+                    api: None,
                     edit_before_send: false,
                     mode: None,
                     copy_result: None,
@@ -682,6 +905,7 @@ mod tests {
                     file: "p.md".into(),
                     categories: vec!["code".into()],
                     harness: None,
+                    api: None,
                     edit_before_send: false,
                     mode: None,
                     copy_result: None,
@@ -715,6 +939,7 @@ mod tests {
             file: "p.md".into(),
             categories: vec![],
             harness: None,
+            api: None,
             edit_before_send: false,
             mode: None,
             copy_result: None,
@@ -762,7 +987,9 @@ mod tests {
             .status()
             .unwrap();
         assert!(has.success(), "session should survive a failing harness");
-        let _ = Command::new("tmux").args(["kill-session", "-t", &name]).status();
+        let _ = Command::new("tmux")
+            .args(["kill-session", "-t", &name])
+            .status();
     }
 
     fn prompt_with(harness: Option<&str>) -> Prompt {
@@ -772,6 +999,7 @@ mod tests {
             file: "p.md".into(),
             categories: vec![],
             harness: harness.map(String::from),
+            api: None,
             edit_before_send: false,
             mode: None,
             copy_result: None,
@@ -812,6 +1040,117 @@ mod tests {
     #[test]
     fn insert_result_defaults_to_false() {
         assert!(!LlmConfig::default().insert_result);
+    }
+
+    fn provider(id: &str) -> Provider {
+        Provider {
+            id: id.into(),
+            kind: ProviderKind::Anthropic,
+            base_url: None,
+            api_key: "sk-test".into(),
+            models: vec!["claude-opus-4-8".into(), "claude-haiku-4-5".into()],
+            model: None,
+            max_tokens: 4096,
+        }
+    }
+
+    fn api_prompt(spec: &str) -> Prompt {
+        Prompt {
+            api: Some(spec.into()),
+            ..prompt_with(None)
+        }
+    }
+
+    #[test]
+    fn api_target_defaults_to_the_providers_first_model() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            ..Default::default()
+        };
+        let t = cfg.api_target("anthropic").unwrap();
+        assert_eq!(t.model, "claude-opus-4-8");
+        // An explicit model wins, and must be one the provider lists.
+        let t = cfg.api_target("anthropic/claude-haiku-4-5").unwrap();
+        assert_eq!(t.model, "claude-haiku-4-5");
+        assert!(cfg.api_target("anthropic/gpt-4").is_err());
+        assert!(cfg.api_target("nope").is_err());
+    }
+
+    #[test]
+    fn api_prompt_resolves_to_the_api_backend() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![api_prompt("anthropic")],
+            ..Default::default()
+        };
+        let p = &cfg.prompts[0];
+        assert!(matches!(
+            cfg.effective_backend(p, None, None).unwrap(),
+            Backend::Api(_)
+        ));
+        // A runtime override picks the backend for one run without touching config.
+        assert!(matches!(
+            cfg.effective_backend(p, Some("claude"), None).unwrap(),
+            Backend::Harness(_)
+        ));
+        // A harness prompt still resolves to a harness.
+        assert!(matches!(
+            cfg.effective_backend(&prompt_with(None), None, None)
+                .unwrap(),
+            Backend::Harness(_)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_ambiguous_prompt() {
+        let both = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![Prompt {
+                harness: Some("claude".into()),
+                ..api_prompt("anthropic")
+            }],
+            ..Default::default()
+        };
+        assert!(both.validate().unwrap_err().to_string().contains("harness"));
+
+        let moded = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![Prompt {
+                mode: Some(LlmMode::Tmux),
+                ..api_prompt("anthropic")
+            }],
+            ..Default::default()
+        };
+        assert!(moded.validate().unwrap_err().to_string().contains("mode"));
+    }
+
+    #[test]
+    fn validate_rejects_a_dangling_provider_reference() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![api_prompt("local")],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_provider_ids() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic"), provider("anthropic")],
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
+    fn a_config_without_providers_still_validates() {
+        assert!(LlmConfig::default().validate().is_ok());
     }
 
     #[test]

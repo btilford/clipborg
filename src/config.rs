@@ -175,9 +175,11 @@ impl Config {
 
         // Deserializing the *merged* value keeps `deny_unknown_fields` working, at the cost
         // of losing which file a bad key came from. `attribute` puts that back.
-        merged
-            .try_into::<Config>()
-            .map_err(|e| attribute(&e.to_string(), &layers))
+        let config: Config = merged
+            .try_into()
+            .map_err(|e: toml::de::Error| attribute(&e.to_string(), &layers))?;
+        config.llm.validate()?;
+        Ok(config)
     }
 
     pub fn db_path(&self) -> Result<PathBuf> {
@@ -446,7 +448,14 @@ mod tests {
     /// doing nothing in a user's config.
     #[test]
     fn example_config_parses() {
-        toml::from_str::<Config>(EXAMPLE).expect("examples/config.toml must parse into Config");
+        let config: Config =
+            toml::from_str(EXAMPLE).expect("examples/config.toml must parse into Config");
+        // And must be a config the loader would actually accept — an example that
+        // documents an illegal combination is worse than no example.
+        config
+            .llm
+            .validate()
+            .expect("examples/config.toml must validate");
     }
 
     /// The example must document *every* key the code reads — the other direction of
@@ -470,8 +479,10 @@ mod tests {
     }
 
     /// Recurse the expected key tree, recording paths absent from the example.
-    /// For arrays of tables ([[actions]] etc.) the first entry is representative —
-    /// the example only needs to show each field once.
+    /// For arrays of tables ([[actions]] etc.) the entries are checked as a union:
+    /// each field need only appear on *some* entry. It can't be "the first entry
+    /// shows everything" — mutually exclusive keys (a prompt's `harness` and `api`)
+    /// can never appear on the same one.
     fn walk(expected: &toml::Value, actual: &toml::Value, path: &str, missing: &mut Vec<String>) {
         match (expected, actual) {
             (toml::Value::Table(exp), toml::Value::Table(act)) => {
@@ -488,11 +499,17 @@ mod tests {
                 }
             }
             (toml::Value::Array(exp), toml::Value::Array(act)) => {
-                if let (Some(e), Some(a)) = (exp.first(), act.first()) {
-                    walk(e, a, path, missing);
-                } else if !exp.is_empty() && act.is_empty() {
+                let Some(e) = exp.first() else { return };
+                if act.is_empty() {
                     missing.push(format!("{path}[0]"));
+                    return;
                 }
+                let union = act
+                    .iter()
+                    .fold(toml::Value::Table(toml::Table::new()), |acc, entry| {
+                        merge(acc, entry.clone())
+                    });
+                walk(e, &union, path, missing);
             }
             // A leaf present in both: the example documents it. Values may differ freely.
             _ => {}
@@ -767,6 +784,7 @@ mod tests {
                     file: "p.md".into(),
                     categories: vec!["text".into()],
                     harness: Some("h".into()),
+                    api: None,
                     edit_before_send: false,
                     mode: Some(crate::llm::LlmMode::Capture),
                     copy_result: Some(true),
