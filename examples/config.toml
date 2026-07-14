@@ -7,6 +7,21 @@
 # `config_is_complete` in src/config.rs fails the build if a key exists in the code but
 # not in this file, so this stays exhaustive. Unknown keys are a hard parse error
 # (deny_unknown_fields), so a typo here is caught rather than silently ignored.
+#
+# TWO FILES, NOT ONE. clipborg reads this file and then, layered over it,
+# ~/.config/clipborg/config.local.toml — see examples/config.local.toml. This one is the
+# base: safe to commit to a dotfiles repo and stow. The local one is for the parts that
+# must not be committed (API keys, machine-specific paths) and for per-machine tweaks.
+# Both are optional.
+#
+# The local file merges, it does not replace: tables merge key by key, and arrays of
+# tables ([[actions]], [[llm.prompts]], [[llm.harnesses]]) merge BY `id`, so a local file
+# can change one prompt's model without restating every prompt. Every other array
+# replaces wholesale.
+#
+# Any string here may contain ${VAR}, expanded from the environment at load. `$${` is a
+# literal `${`. A referenced variable that is unset is a hard error at startup, not an
+# empty string.
 
 # Terminal emulator for `terminal`-mode actions. Unset = $TERMINAL, then ghostty.
 # Does NOT affect `open`-mode actions: those go through xdg-open, which picks its own
