@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use std::io::Read;
+use std::io::{Read, Write as _};
 
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, ListFilter, NewEntry};
@@ -463,39 +463,71 @@ pub fn run() -> Result<()> {
             }
             let prompt_id = prompt.context("--prompt is required (or use --list)")?;
             let p = config.llm.prompt(&prompt_id)?;
-            let h = config.llm.effective_harness(p, harness.as_deref())?;
+            let backend = config.llm.effective_backend(p, harness.as_deref(), None)?;
             let mut composed = crate::llm::compose_for(p, &e)?;
             if edit || p.edit_before_send {
                 composed = crate::editing::edit_in_editor(&composed)?;
             }
-            // --stdout always captures (printing is the point); otherwise the
-            // prompt pin > --mode > [llm] default resolution applies.
-            let effective = if stdout {
-                crate::llm::LlmMode::Capture
-            } else {
-                config.llm.effective_mode(p, mode)
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let timeout = std::time::Duration::from_secs(config.llm.timeout_secs);
+
+            let output = match backend {
+                // An api prompt has no mode — `--mode` is a statement about a
+                // subprocess, and validation already guarantees the prompt never
+                // pins one — so an api run always captures.
+                crate::llm::Backend::Api(target) => {
+                    let rx =
+                        crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel);
+                    let mut buf = String::new();
+                    for delta in rx {
+                        match delta {
+                            crate::llm::api::Delta::Text(text) => {
+                                // Under --stdout the answer *is* the output, so write
+                                // each token as it lands instead of sitting silent for
+                                // the length of the completion.
+                                if stdout {
+                                    print!("{text}");
+                                    std::io::stdout().flush()?;
+                                }
+                                buf.push_str(&text);
+                            }
+                            crate::llm::api::Delta::Done => break,
+                            crate::llm::api::Delta::Error(msg) => bail!("llm api error: {msg}"),
+                        }
+                    }
+                    if stdout {
+                        // Already printed, token by token.
+                        return Ok(());
+                    }
+                    buf
+                }
+                crate::llm::Backend::Harness(h) => {
+                    // --stdout always captures (printing is the point); otherwise the
+                    // prompt pin > --mode > [llm] default resolution applies.
+                    let effective = if stdout {
+                        crate::llm::LlmMode::Capture
+                    } else {
+                        config.llm.effective_mode(p, mode)
+                    };
+                    if effective == crate::llm::LlmMode::Tmux {
+                        let session = crate::llm::run_in_tmux(&h, &composed, e.id)?;
+                        eprintln!(
+                            "llm: started tmux session {session} (tmux attach -t {session})"
+                        );
+                        return Ok(());
+                    }
+                    if effective == crate::llm::LlmMode::Foreground {
+                        use std::os::unix::process::CommandExt;
+                        let argv = crate::llm::foreground_argv(&h, &composed);
+                        let Some((program, rest)) = argv.split_first() else {
+                            bail!("llm harness has an empty argv");
+                        };
+                        let err = std::process::Command::new(program).args(rest).exec();
+                        bail!("exec failed for foreground harness {program}: {err}");
+                    }
+                    crate::llm::run_harness(&h.argv, &composed, timeout, &cancel)?
+                }
             };
-            if effective == crate::llm::LlmMode::Tmux {
-                let session = crate::llm::run_in_tmux(&h, &composed, e.id)?;
-                eprintln!("llm: started tmux session {session} (tmux attach -t {session})");
-                return Ok(());
-            }
-            if effective == crate::llm::LlmMode::Foreground {
-                use std::os::unix::process::CommandExt;
-                let argv = crate::llm::foreground_argv(&h, &composed);
-                let Some((program, rest)) = argv.split_first() else {
-                    bail!("llm harness has an empty argv");
-                };
-                let err = std::process::Command::new(program).args(rest).exec();
-                bail!("exec failed for foreground harness {program}: {err}");
-            }
-            let cancel = std::sync::atomic::AtomicBool::new(false);
-            let output = crate::llm::run_harness(
-                &h.argv,
-                &composed,
-                std::time::Duration::from_secs(config.llm.timeout_secs),
-                &cancel,
-            )?;
             if stdout {
                 print!("{output}");
             } else {

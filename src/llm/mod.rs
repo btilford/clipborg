@@ -8,6 +8,8 @@
 //! Delivery defaults to stdin (no `{prompt}` in the argv) so clipboard content
 //! never shows up in `ps`; an explicit `{prompt}` placeholder opts into argv
 //! delivery per-element, same injection-safe substitution as actions.
+pub mod api;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write as _};
@@ -51,7 +53,210 @@ pub struct LlmConfig {
     pub mode: LlmMode,
     pub timeout_secs: u64,
     pub harnesses: Vec<Harness>,
+    pub providers: Vec<Provider>,
     pub prompts: Vec<Prompt>,
+}
+
+/// Which wire protocol a provider speaks. Two kinds cover essentially every
+/// endpoint a user will point at: `openai` is the shape Ollama, llama.cpp,
+/// vLLM, OpenRouter and Groq already serve, so one kind buys local models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// `POST /v1/messages`, `x-api-key` + `anthropic-version`.
+    Anthropic,
+    /// `POST /v1/chat/completions`, `Authorization: Bearer`.
+    Openai,
+}
+
+/// An HTTPS endpoint a prompt can run against, as opposed to a subprocess to
+/// spawn. `api_key` is expected to be an `${ENV}` placeholder in config — it is
+/// expanded at load, and an unset variable is a hard error there, so a live key
+/// never has to be written into a committed file.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub id: String,
+    pub kind: ProviderKind,
+    /// Endpoint root. Unset = the kind's default (`https://api.anthropic.com`),
+    /// which is what makes the common case three lines of config.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    pub api_key: String,
+    /// Model ids the user maintains. clipborg ships no model table of its own: a
+    /// baked-in table would be stale within a release, and a wrong id is a clear
+    /// 404 from the provider rather than a silent misroute.
+    ///
+    /// Mutually exclusive with `discover` — a provider either lists its models
+    /// or asks the provider for them, and a config that does both is ambiguous
+    /// about which one is the truth. Rejected at load, like `api` with `harness`.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Ask the provider what it can run (`GET .../models`) instead of listing it
+    /// here. The answer is cached per process and refreshed in the background at
+    /// startup, so it never sits on the render path — a picker draws from the
+    /// cache or, before the first refresh lands, from `model` alone.
+    ///
+    /// The honest tradeoff: a discovered model can't be checked at load, so a
+    /// typo'd `api = "local/qwen"` surfaces as the provider's 404 at run time
+    /// rather than as a startup error.
+    #[serde(default)]
+    pub discover: bool,
+    /// Default model for this provider. Unset = the first model it lists, or the
+    /// first it discovers.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Output cap. Required by both wire formats; also the only backstop on a
+    /// runaway completion, since an api run has no process to kill.
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+}
+
+fn default_max_tokens() -> u32 {
+    4096
+}
+
+/// What `discover = true` providers have told us, this process. Not persisted:
+/// a cache on disk would need invalidating, and the answer is one cheap GET.
+static DISCOVERED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
+    std::sync::OnceLock::new();
+
+fn discovered_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    DISCOVERED.get_or_init(Default::default)
+}
+
+impl Provider {
+    pub fn base_url(&self) -> &str {
+        self.base_url.as_deref().unwrap_or(match self.kind {
+            ProviderKind::Anthropic => "https://api.anthropic.com",
+            ProviderKind::Openai => "https://api.openai.com/v1",
+        })
+    }
+
+    /// The models this provider offers *right now*, without going to the network:
+    /// the configured list, or whatever a discovery refresh has already cached.
+    /// Empty is a real answer — a discover provider nobody has asked yet.
+    pub fn known_models(&self) -> Vec<String> {
+        if !self.discover {
+            return self.models.clone();
+        }
+        discovered_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&self.id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Ask the provider what it can run and cache the answer. Best-effort by
+    /// design: a provider that is down or unreachable must not stop clipborg from
+    /// starting, so the caller logs and moves on.
+    pub fn refresh_models(&self, timeout: Duration) -> Result<Vec<String>> {
+        let models = api::fetch_models(self, timeout)?;
+        if let Ok(mut cache) = discovered_cache().lock() {
+            cache.insert(self.id.clone(), models.clone());
+        }
+        Ok(models)
+    }
+
+    /// The model a run uses when the prompt named a provider but not a model.
+    /// Network-free: a discover provider that has never been refreshed and has no
+    /// `model` pinned has no answer to give yet.
+    pub fn default_model(&self) -> Result<String> {
+        if let Some(m) = &self.model {
+            return Ok(m.clone());
+        }
+        self.known_models().first().cloned().with_context(|| {
+            if self.discover {
+                format!(
+                    "llm provider {} has discovered no models yet and pins no `model`",
+                    self.id
+                )
+            } else {
+                format!("llm provider {} has neither `model` nor `models`", self.id)
+            }
+        })
+    }
+}
+
+/// A resolved `api = "provider/model"` — the pair a run actually needs, with
+/// the provider cloned so the worker thread doesn't borrow the config.
+#[derive(Debug, Clone)]
+pub struct ApiTarget {
+    pub provider: Provider,
+    pub model: String,
+}
+
+/// Which backend a prompt runs on. Mutually exclusive by construction rather
+/// than by convention: a prompt can't be ambiguous about where it runs.
+#[derive(Debug, Clone)]
+pub enum Backend {
+    Harness(Harness),
+    Api(ApiTarget),
+}
+
+/// One *selectable* backend, for a picker: a harness, or one provider/model
+/// pair. Flat rather than a two-level provider/model tree, because every leaf is
+/// runnable — the extra level would only add a step to reach the same set. Lives
+/// here rather than in the TUI so the terminal and a GUI over IPC offer the same
+/// menu from the same source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendRef {
+    Harness { id: String, label: String },
+    Api { provider: String, model: String },
+}
+
+impl BackendRef {
+    /// What names this backend to `effective_backend` — a harness id, or the
+    /// `provider/model` spec an `api =` would have carried.
+    pub fn key(&self) -> String {
+        match self {
+            BackendRef::Harness { id, .. } => id.clone(),
+            BackendRef::Api { provider, model } => format!("{provider}/{model}"),
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Every backend a run could be sent to: the harnesses, then each provider's
+    /// models. A provider with no `models` list still contributes its default
+    /// model — the one thing it is guaranteed to be able to run.
+    pub fn backends(&self) -> Vec<BackendRef> {
+        let mut out: Vec<BackendRef> = self
+            .all_harnesses()
+            .into_iter()
+            .map(|h| BackendRef::Harness {
+                label: h.label.clone().unwrap_or_else(|| h.id.clone()),
+                id: h.id,
+            })
+            .collect();
+        for provider in &self.providers {
+            // Network-free: whatever the provider lists in config, or whatever a
+            // discovery refresh has already cached. A discover provider nobody has
+            // reached yet contributes only its pinned `model`, if it has one —
+            // which is the honest answer, not an excuse to block the picker on a
+            // GET while the user waits for it to open.
+            let mut models = provider.known_models();
+            if models.is_empty() {
+                models.extend(provider.default_model().ok());
+            }
+            out.extend(models.into_iter().map(|model| BackendRef::Api {
+                provider: provider.id.clone(),
+                model,
+            }));
+        }
+        out
+    }
+
+    /// The key of the backend this prompt would use on its own — what a picker
+    /// marks as the default before the user overrides it.
+    pub fn default_backend_key(&self, prompt: &Prompt) -> String {
+        match self.effective_backend(prompt, None, None) {
+            Ok(Backend::Harness(h)) => h.id,
+            Ok(Backend::Api(t)) => format!("{}/{}", t.provider.id, t.model),
+            Err(_) => String::new(),
+        }
+    }
 }
 
 impl Default for LlmConfig {
@@ -66,6 +271,7 @@ impl Default for LlmConfig {
             mode: LlmMode::Capture,
             timeout_secs: 120,
             harnesses: Vec::new(),
+            providers: Vec::new(),
             prompts: Vec::new(),
         }
     }
@@ -103,6 +309,13 @@ pub struct Prompt {
     /// Harness override; falls back to `default_harness`.
     #[serde(default)]
     pub harness: Option<String>,
+    /// Run this prompt against a provider instead of a harness: `"anthropic"`
+    /// (that provider's default model) or `"anthropic/claude-haiku-4-5"`.
+    /// Mutually exclusive with `harness` and with `mode` — `capture`/`tmux`/
+    /// `foreground` are all statements about a subprocess, and an api prompt
+    /// has none. Both are rejected at load rather than at run.
+    #[serde(default)]
+    pub api: Option<String>,
     /// Always open the composed prompt in `$EDITOR` before sending.
     #[serde(default)]
     pub edit_before_send: bool,
@@ -189,6 +402,165 @@ impl LlmConfig {
         self.harness(id)
     }
 
+    pub fn provider(&self, id: &str) -> Result<&Provider> {
+        self.providers
+            .iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("no such llm provider: {id}"))
+    }
+
+    /// Resolve an `api` spec — `"provider"` or `"provider/model"` — to the
+    /// provider and the model to send.
+    ///
+    /// May go to the network, but only in the one case that has no other answer:
+    /// a `discover` provider naming no model, on a run before any refresh has
+    /// landed. Everything else resolves from config or the cache.
+    pub fn api_target(&self, spec: &str) -> Result<ApiTarget> {
+        let (id, model) = match spec.split_once('/') {
+            Some((id, model)) => (id, Some(model)),
+            None => (spec, None),
+        };
+        let provider = self.provider(id)?;
+        let model = match model {
+            Some(m) => {
+                // A configured list is a closed set — a model that isn't in it is
+                // a typo, and saying so beats a 404. A discovered list is not: it
+                // can be stale or not yet fetched, so let the provider be the one
+                // to reject an id it doesn't have.
+                let known = provider.known_models();
+                if !provider.discover && !known.is_empty() && !known.iter().any(|k| k == m) {
+                    bail!("llm provider {id} does not list model {m}");
+                }
+                m.to_string()
+            }
+            None => match provider.default_model() {
+                Ok(m) => m,
+                Err(e) if provider.discover => {
+                    // Nothing cached and no pin: this is the run that has to ask.
+                    provider
+                        .refresh_models(Duration::from_secs(self.timeout_secs))
+                        .with_context(|| format!("llm provider {id}: asking which models it has"))?;
+                    provider.default_model().map_err(|_| e)?
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        Ok(ApiTarget {
+            provider: provider.clone(),
+            model,
+        })
+    }
+
+    /// What `validate` can say about an `api` spec without a network round trip:
+    /// the provider exists, and — for a provider that lists its own models — the
+    /// spec names one it has. A discovered model can't be checked here, which is
+    /// the price of `discover = true`: that typo waits for the run.
+    fn check_api_spec(&self, spec: &str) -> Result<()> {
+        let (id, model) = match spec.split_once('/') {
+            Some((id, model)) => (id, Some(model)),
+            None => (spec, None),
+        };
+        let provider = self.provider(id)?;
+        if provider.discover {
+            return Ok(());
+        }
+        match model {
+            Some(m) if !provider.models.iter().any(|k| k == m) => {
+                bail!("llm provider {id} does not list model {m}")
+            }
+            Some(_) => Ok(()),
+            None => provider.default_model().map(|_| ()),
+        }
+    }
+
+    /// Ask every `discover` provider what it can run. Best-effort and off the
+    /// hot path: called on a background thread at startup, so a provider that is
+    /// down delays nothing and fails nothing — it just contributes no rows to the
+    /// picker until it answers.
+    pub fn refresh_discovered(&self) {
+        let timeout = Duration::from_secs(self.timeout_secs);
+        for provider in self.providers.iter().filter(|p| p.discover) {
+            match provider.refresh_models(timeout) {
+                // The provider id and the count, never a key and never a model
+                // list the user didn't ask to see.
+                Ok(models) => tracing::debug!(
+                    provider = provider.id,
+                    models = models.len(),
+                    "llm: discovered models"
+                ),
+                Err(e) => tracing::warn!(
+                    provider = provider.id,
+                    error = format!("{e:#}"),
+                    "llm: model discovery failed"
+                ),
+            }
+        }
+    }
+
+    /// Resolve the backend a run should use. An explicit runtime override wins
+    /// over the prompt's own choice, which wins over `default_harness`.
+    pub fn effective_backend(
+        &self,
+        prompt: &Prompt,
+        harness_id: Option<&str>,
+        api_spec: Option<&str>,
+    ) -> Result<Backend> {
+        if let Some(spec) = api_spec {
+            return Ok(Backend::Api(self.api_target(spec)?));
+        }
+        if let Some(id) = harness_id {
+            return Ok(Backend::Harness(self.harness(id)?));
+        }
+        if let Some(spec) = &prompt.api {
+            return Ok(Backend::Api(self.api_target(spec)?));
+        }
+        Ok(Backend::Harness(self.effective_harness(prompt, None)?))
+    }
+
+    /// Everything about `[llm]` that serde can't express, checked once at load
+    /// so a broken reference surfaces on startup rather than on the keypress
+    /// that would have used it.
+    pub fn validate(&self) -> Result<()> {
+        for (i, p) in self.providers.iter().enumerate() {
+            if self.providers[..i].iter().any(|q| q.id == p.id) {
+                bail!("duplicate llm provider id: {}", p.id);
+            }
+            if p.api_key.is_empty() {
+                bail!("llm provider {} has an empty api_key", p.id);
+            }
+            if p.discover && !p.models.is_empty() {
+                bail!(
+                    "llm provider {} sets both `models` and `discover`; it either lists its \
+                     models or asks the provider for them",
+                    p.id
+                );
+            }
+            // A discover provider legitimately knows nothing yet — its models
+            // arrive from the network, and config load must not go there.
+            if !p.discover {
+                p.default_model()?;
+            }
+        }
+        for prompt in &self.prompts {
+            let Some(spec) = &prompt.api else { continue };
+            if prompt.harness.is_some() {
+                bail!(
+                    "llm prompt {} sets both `api` and `harness`; a prompt runs on one backend",
+                    prompt.id
+                );
+            }
+            if prompt.mode.is_some() {
+                bail!(
+                    "llm prompt {} sets both `api` and `mode`; mode is harness-only",
+                    prompt.id
+                );
+            }
+            self.check_api_spec(spec)
+                .with_context(|| format!("llm prompt {}", prompt.id))?;
+        }
+        Ok(())
+    }
+
     pub fn effective_copy(&self, prompt: &Prompt) -> bool {
         prompt.copy_result.unwrap_or(self.copy_result)
     }
@@ -231,7 +603,10 @@ pub fn compose(template: &str, entry: &Entry) -> String {
     if template.contains("{content}") {
         rendered
     } else {
-        let content = entry.content.clone().unwrap_or_else(|| entry.preview.clone());
+        let content = entry
+            .content
+            .clone()
+            .unwrap_or_else(|| entry.preview.clone());
         format!("{}\n\n---\n\n{}", rendered.trim_end(), content)
     }
 }
@@ -322,6 +697,28 @@ pub fn run_harness(
     Ok(out)
 }
 
+/// Run a capture-mode harness on a worker thread, shaped as the same `Delta`
+/// stream an api run produces. A harness has exactly one thing to say and says
+/// it at the end, so this stream is one `Text` and then `Done` — the point is
+/// not to fake streaming but to give the UI a single kind of thing to poll.
+pub fn run_harness_streaming(
+    harness: Harness,
+    prompt: String,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> std::sync::mpsc::Receiver<api::Delta> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = match run_harness(&harness.argv, &prompt, timeout, &cancel) {
+            Ok(output) => tx
+                .send(api::Delta::Text(output))
+                .and_then(|()| tx.send(api::Delta::Done)),
+            Err(e) => tx.send(api::Delta::Error(format!("{e:#}"))),
+        };
+    });
+    rx
+}
+
 /// Render a harness argv for interactive use: substitute `{prompt}` if the
 /// template asks for it, otherwise append the composed prompt as the final
 /// argument (an interactive session has no stdin to pipe into).
@@ -346,7 +743,13 @@ pub fn foreground_argv(harness: &Harness, prompt: &str) -> Vec<String> {
 /// `:`, and a user-supplied harness id shouldn't be trusted to avoid them.
 fn sanitize_session_part(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect()
 }
 
@@ -438,8 +841,9 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
     Ok(name)
 }
 
-/// First ~200 chars of stderr for error messages, newlines flattened.
-fn excerpt(s: &str) -> String {
+/// First ~200 chars of stderr (or an api error body) for error messages,
+/// newlines flattened.
+pub(crate) fn excerpt(s: &str) -> String {
     let flat = s.trim().replace('\n', " ");
     if flat.chars().count() <= 200 {
         flat
@@ -518,6 +922,20 @@ pub fn route_result(
     })
 }
 
+/// Collect a streamed completion into the one string a non-streaming caller
+/// wants. An `Error` delta fails the run rather than returning a half answer.
+fn drain(rx: std::sync::mpsc::Receiver<api::Delta>) -> Result<String> {
+    let mut buf = String::new();
+    for delta in rx {
+        match delta {
+            api::Delta::Text(text) => buf.push_str(&text),
+            api::Delta::Done => break,
+            api::Delta::Error(msg) => bail!("llm api error: {msg}"),
+        }
+    }
+    Ok(buf)
+}
+
 /// Compose + run + route in one blocking call — the CLI and IPC path. The TUI
 /// splits these steps up instead so it can edit the composed prompt and keep
 /// the run off the render thread.
@@ -531,28 +949,33 @@ pub fn run_prompt_blocking(
 ) -> Result<LlmOutcome> {
     let llm = &config.llm;
     let prompt = llm.prompt(prompt_id)?;
-    let harness = llm.effective_harness(prompt, harness_id)?;
     let composed = compose_for(prompt, entry)?;
-    match llm.effective_mode(prompt, mode) {
-        LlmMode::Tmux => {
-            let session = run_in_tmux(&harness, &composed, entry.id)?;
-            return Ok(LlmOutcome {
-                entry_id: None,
-                copied: false,
-                tmux_session: Some(session),
-                output: None,
-            });
-        }
-        LlmMode::Foreground => bail!("foreground mode requires a terminal"),
-        LlmMode::Capture => {}
-    }
     let cancel = Arc::new(AtomicBool::new(false));
-    let output = run_harness(
-        &harness.argv,
-        &composed,
-        Duration::from_secs(llm.timeout_secs),
-        &cancel,
-    )?;
+    let timeout = Duration::from_secs(llm.timeout_secs);
+
+    let output = match llm.effective_backend(prompt, harness_id, None)? {
+        // An api run is a stream even when the caller can't show one: the
+        // blocking path just collects it. Routing below is then identical to a
+        // capture-mode harness, which is what keeps `copy_result` /
+        // `insert_result` and the "nothing reaches the db unless you ask for
+        // it" rule true for both backends without new code.
+        Backend::Api(target) => {
+            drain(api::run_prompt_streaming(target, composed, timeout, cancel))?
+        }
+        Backend::Harness(harness) => match llm.effective_mode(prompt, mode) {
+            LlmMode::Tmux => {
+                let session = run_in_tmux(&harness, &composed, entry.id)?;
+                return Ok(LlmOutcome {
+                    entry_id: None,
+                    copied: false,
+                    tmux_session: Some(session),
+                    output: None,
+                });
+            }
+            LlmMode::Foreground => bail!("foreground mode requires a terminal"),
+            LlmMode::Capture => run_harness(&harness.argv, &composed, timeout, &cancel)?,
+        },
+    };
     route_result(
         conn,
         config,
@@ -671,6 +1094,7 @@ mod tests {
                     file: "p.md".into(),
                     categories: vec![],
                     harness: None,
+                    api: None,
                     edit_before_send: false,
                     mode: None,
                     copy_result: None,
@@ -682,6 +1106,7 @@ mod tests {
                     file: "p.md".into(),
                     categories: vec!["code".into()],
                     harness: None,
+                    api: None,
                     edit_before_send: false,
                     mode: None,
                     copy_result: None,
@@ -715,6 +1140,7 @@ mod tests {
             file: "p.md".into(),
             categories: vec![],
             harness: None,
+            api: None,
             edit_before_send: false,
             mode: None,
             copy_result: None,
@@ -762,7 +1188,9 @@ mod tests {
             .status()
             .unwrap();
         assert!(has.success(), "session should survive a failing harness");
-        let _ = Command::new("tmux").args(["kill-session", "-t", &name]).status();
+        let _ = Command::new("tmux")
+            .args(["kill-session", "-t", &name])
+            .status();
     }
 
     fn prompt_with(harness: Option<&str>) -> Prompt {
@@ -772,6 +1200,7 @@ mod tests {
             file: "p.md".into(),
             categories: vec![],
             harness: harness.map(String::from),
+            api: None,
             edit_before_send: false,
             mode: None,
             copy_result: None,
@@ -812,6 +1241,201 @@ mod tests {
     #[test]
     fn insert_result_defaults_to_false() {
         assert!(!LlmConfig::default().insert_result);
+    }
+
+    fn provider(id: &str) -> Provider {
+        Provider {
+            id: id.into(),
+            kind: ProviderKind::Anthropic,
+            base_url: None,
+            api_key: "sk-test".into(),
+            discover: false,
+            models: vec!["claude-opus-4-8".into(), "claude-haiku-4-5".into()],
+            model: None,
+            max_tokens: 4096,
+        }
+    }
+
+    fn api_prompt(spec: &str) -> Prompt {
+        Prompt {
+            api: Some(spec.into()),
+            ..prompt_with(None)
+        }
+    }
+
+    #[test]
+    fn api_target_defaults_to_the_providers_first_model() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            ..Default::default()
+        };
+        let t = cfg.api_target("anthropic").unwrap();
+        assert_eq!(t.model, "claude-opus-4-8");
+        // An explicit model wins, and must be one the provider lists.
+        let t = cfg.api_target("anthropic/claude-haiku-4-5").unwrap();
+        assert_eq!(t.model, "claude-haiku-4-5");
+        assert!(cfg.api_target("anthropic/gpt-4").is_err());
+        assert!(cfg.api_target("nope").is_err());
+    }
+
+    #[test]
+    fn api_prompt_resolves_to_the_api_backend() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![api_prompt("anthropic")],
+            ..Default::default()
+        };
+        let p = &cfg.prompts[0];
+        assert!(matches!(
+            cfg.effective_backend(p, None, None).unwrap(),
+            Backend::Api(_)
+        ));
+        // A runtime override picks the backend for one run without touching config.
+        assert!(matches!(
+            cfg.effective_backend(p, Some("claude"), None).unwrap(),
+            Backend::Harness(_)
+        ));
+        // A harness prompt still resolves to a harness.
+        assert!(matches!(
+            cfg.effective_backend(&prompt_with(None), None, None)
+                .unwrap(),
+            Backend::Harness(_)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_ambiguous_prompt() {
+        let both = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![Prompt {
+                harness: Some("claude".into()),
+                ..api_prompt("anthropic")
+            }],
+            ..Default::default()
+        };
+        assert!(both.validate().unwrap_err().to_string().contains("harness"));
+
+        let moded = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![Prompt {
+                mode: Some(LlmMode::Tmux),
+                ..api_prompt("anthropic")
+            }],
+            ..Default::default()
+        };
+        assert!(moded.validate().unwrap_err().to_string().contains("mode"));
+    }
+
+    #[test]
+    fn validate_rejects_a_dangling_provider_reference() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![api_prompt("local")],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_a_provider_that_both_lists_and_discovers() {
+        let cfg = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                ..provider("local")
+            }],
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("discover"), "{err}");
+    }
+
+    /// A discover provider knows nothing at load — its models come from the
+    /// network, and config load must not go there. So it validates with no
+    /// models, and an unverifiable model in a spec is accepted rather than
+    /// guessed at.
+    #[test]
+    fn a_discover_provider_validates_before_it_has_asked() {
+        let cfg = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                models: vec![],
+                model: None,
+                ..provider("local")
+            }],
+            prompts: vec![api_prompt("local/whatever-it-turns-out-to-have")],
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+    }
+
+    /// The flip side: a provider that lists its own models has a closed set, so a
+    /// model outside it is a typo and load is where to say so.
+    #[test]
+    fn a_listed_provider_still_rejects_an_unlisted_model() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![api_prompt("anthropic/gpt-4")],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    /// Before a refresh lands, a discover provider contributes only what it can
+    /// answer for: a pinned `model`, or nothing at all. It never blocks the
+    /// picker on a network call.
+    #[test]
+    fn backends_of_an_unrefreshed_discover_provider() {
+        let pinned = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                models: vec![],
+                model: Some("qwen2.5-coder".into()),
+                ..provider("local")
+            }],
+            ..Default::default()
+        };
+        let api: Vec<String> = pinned
+            .backends()
+            .iter()
+            .filter(|b| matches!(b, BackendRef::Api { .. }))
+            .map(|b| b.key())
+            .collect();
+        assert_eq!(api, vec!["local/qwen2.5-coder"]);
+
+        let bare = LlmConfig {
+            providers: vec![Provider {
+                discover: true,
+                models: vec![],
+                model: None,
+                ..provider("local")
+            }],
+            ..Default::default()
+        };
+        assert!(
+            !bare
+                .backends()
+                .iter()
+                .any(|b| matches!(b, BackendRef::Api { .. }))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_provider_ids() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic"), provider("anthropic")],
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
+    fn a_config_without_providers_still_validates() {
+        assert!(LlmConfig::default().validate().is_ok());
     }
 
     #[test]

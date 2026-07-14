@@ -110,6 +110,15 @@ pub fn run(config: &Config) -> Result<()> {
         });
     }
 
+    // Fill the model cache for any `discover = true` provider, off the capture
+    // loop: a provider that is slow or down must not delay the daemon coming up,
+    // and by the time a UI opens a backend picker the answer is usually already
+    // there.
+    {
+        let llm = config.llm.clone();
+        std::thread::spawn(move || llm.refresh_discovered());
+    }
+
     info!(db = %db_path.display(), "clipborg daemon started");
 
     loop {

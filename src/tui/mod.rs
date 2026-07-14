@@ -74,17 +74,17 @@ enum Mode {
         prompts: Vec<crate::llm::Prompt>,
         selected: usize,
     },
-    /// Per-invocation harness override (`h` from `LlmPicker`) — nested menu
-    /// listing all configured harnesses with the prompt's resolved default
-    /// marked, so a one-off run can use a different harness without editing
-    /// config.
-    LlmHarnessPicker {
+    /// Per-invocation backend override (`h` from `LlmPicker`): every harness and
+    /// every provider/model pair, with the prompt's resolved default marked, so
+    /// one run can go somewhere else without editing config.
+    LlmBackendPicker {
         prompt: crate::llm::Prompt,
-        harnesses: Vec<crate::llm::Harness>,
+        choices: Vec<crate::llm::BackendRef>,
         selected: usize,
         force_edit: bool,
         requested: Option<crate::llm::LlmMode>,
-        default_id: String,
+        /// The choice this prompt would have used on its own, by `key()`.
+        default_key: String,
     },
     /// Shown after an edit-before-send hop (explicit `e` or a pinned
     /// `edit_before_send` prompt) instead of dispatching immediately — the
@@ -97,28 +97,26 @@ enum Mode {
         options: Vec<crate::llm::LlmMode>,
         selected: usize,
     },
-    /// A harness run in flight on a worker thread. The worker only runs the
-    /// process (DB writes stay on this thread — `rusqlite::Connection` isn't
-    /// `Sync`); the 250ms event-loop tick polls `rx` and routes the result.
-    LlmRunning {
-        label: String,
-        rx: std::sync::mpsc::Receiver<anyhow::Result<String>>,
-        /// Setting this makes the worker kill the child within ~50ms.
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A prompt run: in flight and finished are one mode, because the only
+    /// difference between them was ever whether more text is still coming.
+    /// `stream` is `Some` while it is; when it clears this is the result
+    /// dialog, and `c` / `i` / `Esc` mean what they always meant.
+    ///
+    /// The worker never touches the db (`rusqlite::Connection` isn't `Sync`) —
+    /// the 250ms tick drains `stream` on this thread and routes the output.
+    /// `inserted` is set once, by an `insert_result = true` auto-insert or by
+    /// `i`, and then guards against a duplicate insert.
+    LlmRun {
+        title: String,
+        /// Everything received so far — rendered as it arrives, not at the end.
+        buf: String,
+        stream: Option<LlmStream>,
+        scroll: u16,
         started: std::time::Instant,
         /// Effective routing flags (per-prompt override or `[llm]` default),
         /// resolved at launch — the prompt itself isn't kept around.
         insert_result: bool,
         copy_result: bool,
-    },
-    /// A finished capture-mode run's output, shown for the user to
-    /// dismiss/copy/insert instead of silently landing in the db. `inserted`
-    /// is set once (either by an `insert_result = true` auto-insert or by the
-    /// `i` key) and then guards against a duplicate insert.
-    LlmResult {
-        title: String,
-        text: String,
-        scroll: u16,
         inserted: Option<i64>,
         copied: bool,
     },
@@ -127,6 +125,15 @@ enum Mode {
     Help {
         scroll: u16,
     },
+}
+
+/// The live half of an `LlmRun`. Both backends produce this: a harness sends one
+/// `Text` at the end, an api provider sends one per token.
+pub struct LlmStream {
+    rx: std::sync::mpsc::Receiver<crate::llm::api::Delta>,
+    /// Setting this kills a harness child within ~50ms, and ends an api stream
+    /// at the next line — the same `Esc` for both.
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -714,6 +721,14 @@ impl App {
 }
 
 pub fn run(conn: &Connection, config: &Config) -> Result<()> {
+    // Ask any `discover = true` provider for its models while the user is still
+    // reading the list — the backend picker draws from the cache, so it must
+    // never be the thing that waits on a GET.
+    {
+        let llm = config.llm.clone();
+        std::thread::spawn(move || llm.refresh_discovered());
+    }
+
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -779,60 +794,24 @@ fn run_app(
     app.reload(conn)?;
 
     loop {
-        // A finished llm run comes back via the channel, not a key event — check it
-        // every tick. Two-step (peek, then handle) because routing the result needs
-        // `app.mode` reassigned, which can't happen while `rx` is still borrowed.
-        let llm_result = if let Mode::LlmRunning {
-            rx,
-            insert_result,
-            copy_result,
-            label,
-            ..
-        } = &app.mode
-        {
-            let flags = (*insert_result, *copy_result, label.clone());
-            match rx.try_recv() {
-                Ok(r) => Some((Some(r), flags)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((None, flags)),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            }
-        } else {
-            None
-        };
-        if let Some((result, (insert, copy, label))) = llm_result {
-            app.mode = Mode::Normal;
-            match result {
-                Some(Ok(output)) => {
-                    let text = output.trim().to_string();
-                    if text.is_empty() {
-                        app.status = "llm: empty output".into();
-                    } else {
-                        match crate::llm::route_result(conn, config, &output, insert, copy) {
-                            Ok(outcome) => {
-                                app.reload(conn)?;
-                                app.mode = Mode::LlmResult {
-                                    title: label,
-                                    text,
-                                    scroll: 0,
-                                    inserted: outcome.entry_id,
-                                    copied: outcome.copied,
-                                };
-                            }
-                            Err(e) => app.status = format!("llm result failed: {e:#}"),
-                        }
-                    }
-                }
-                Some(Err(e)) => app.status = format!("llm failed: {e:#}"),
-                None => app.status = "llm worker disconnected".into(),
-            }
-        }
+        // Output arrives on a channel, not as key events — drain it every tick so the
+        // dialog fills in as the answer streams rather than all at once at the end.
+        poll_llm_stream(&mut app, conn, config)?;
 
         app.ensure_preview();
         terminal.draw(|f| draw(f, &mut app))?;
 
         // While an image decode is outstanding, tick fast so the finished image replaces the
-        // "loading…" placeholder promptly instead of waiting out the idle poll.
-        let timeout = if app.image_preview.is_loading() {
+        // "loading…" placeholder promptly instead of waiting out the idle poll. A live llm
+        // stream is the same argument: at the idle rate, text would arrive in 250ms lumps.
+        let streaming = matches!(
+            app.mode,
+            Mode::LlmRun {
+                stream: Some(_),
+                ..
+            }
+        );
+        let timeout = if app.image_preview.is_loading() || streaming {
             Duration::from_millis(20)
         } else {
             Duration::from_millis(250)
@@ -1277,50 +1256,44 @@ fn run_app(
                             prompt.id
                         );
                     } else if let Some(argv) =
-                        start_llm_run(terminal, &mut app, prompt, force_edit, requested, None)?
+                        start_llm_run(terminal, &mut app, prompt, force_edit, requested, None, None)?
                     {
                         return Ok(Some(argv));
                     }
                 }
                 KeyCode::Char('h') => {
                     let prompt = prompts[*selected].clone();
-                    let harnesses = app.llm.all_harnesses();
-                    let default_id = app
-                        .llm
-                        .effective_harness(&prompt, None)
-                        .map(|h| h.id)
-                        .unwrap_or_default();
-                    let sel = harnesses
+                    let choices = app.llm.backends();
+                    let default_key = app.llm.default_backend_key(&prompt);
+                    let sel = choices
                         .iter()
-                        .position(|h| h.id == default_id)
+                        .position(|c| c.key() == default_key)
                         .unwrap_or(0);
-                    app.mode = Mode::LlmHarnessPicker {
+                    app.mode = Mode::LlmBackendPicker {
                         prompt,
-                        harnesses,
+                        choices,
                         selected: sel,
                         force_edit: false,
                         requested: None,
-                        default_id,
+                        default_key,
                     };
                 }
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
             },
-            Mode::LlmHarnessPicker {
-                harnesses,
-                selected,
-                ..
+            Mode::LlmBackendPicker {
+                choices, selected, ..
             } => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => {
-                    *selected = (*selected + 1).min(harnesses.len().saturating_sub(1));
+                    *selected = (*selected + 1).min(choices.len().saturating_sub(1));
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
                 }
                 KeyCode::Enter => {
-                    let Mode::LlmHarnessPicker {
+                    let Mode::LlmBackendPicker {
                         prompt,
-                        harnesses,
+                        choices,
                         selected,
                         force_edit,
                         requested,
@@ -1329,14 +1302,21 @@ fn run_app(
                     else {
                         unreachable!()
                     };
-                    let harness_id = harnesses[selected].id.clone();
+                    // The override picks the backend for this run only; the prompt's
+                    // config is untouched.
+                    let key = choices[selected].key();
+                    let (harness, api) = match &choices[selected] {
+                        crate::llm::BackendRef::Harness { .. } => (Some(key.as_str()), None),
+                        crate::llm::BackendRef::Api { .. } => (None, Some(key.as_str())),
+                    };
                     if let Some(argv) = start_llm_run(
                         terminal,
                         &mut app,
                         prompt,
                         force_edit,
                         requested,
-                        Some(&harness_id),
+                        harness,
+                        api,
                     )? {
                         return Ok(Some(argv));
                     }
@@ -1366,22 +1346,48 @@ fn run_app(
                         continue;
                     };
                     let mode = options[selected];
-                    if let Some(argv) =
-                        dispatch_llm_run(&mut app, prompt, harness, composed, mode, entry_id)?
-                    {
+                    if let Some(argv) = dispatch_llm_run(
+                        &mut app,
+                        prompt,
+                        crate::llm::Backend::Harness(harness),
+                        composed,
+                        mode,
+                        entry_id,
+                    )? {
                         return Ok(Some(argv));
                     }
                 }
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
             },
-            Mode::LlmResult {
-                text,
+            Mode::LlmRun {
+                buf,
+                stream,
                 scroll,
                 inserted,
                 copied,
                 ..
             } => match key.code {
+                // While the run is live, Esc cancels it; once it's finished, the
+                // same key dismisses the result. `q` quits either way, but a live
+                // run gets its cancel flag set first so a harness child isn't
+                // orphaned.
+                KeyCode::Esc => match stream.take() {
+                    Some(s) => {
+                        s.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        app.mode = Mode::Normal;
+                        app.status = "llm run cancelled".into();
+                    }
+                    None => app.mode = Mode::Normal,
+                },
+                KeyCode::Char('q') => {
+                    if let Some(s) = stream {
+                        // Give the worker's 50ms poll a beat to kill the child.
+                        s.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    return Ok(None);
+                }
                 KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
                 KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Char('d')
@@ -1394,14 +1400,16 @@ fn run_app(
                 {
                     *scroll = scroll.saturating_sub(10)
                 }
-                KeyCode::Char('c') | KeyCode::Char('y') => {
-                    copyback::copy_text(text)?;
+                // Copy and insert are meaningless mid-stream: there's no finished
+                // answer yet to copy or to store.
+                KeyCode::Char('c') | KeyCode::Char('y') if stream.is_none() => {
+                    copyback::copy_text(buf)?;
                     *copied = true;
                     app.status = "llm: copied".into();
                 }
-                KeyCode::Char('i') => {
+                KeyCode::Char('i') if stream.is_none() => {
                     if inserted.is_none() {
-                        match crate::llm::route_result(conn, config, text, true, false) {
+                        match crate::llm::route_result(conn, config, buf, true, false) {
                             Ok(outcome) => {
                                 *inserted = outcome.entry_id;
                                 app.reload(conn)?;
@@ -1409,22 +1417,6 @@ fn run_app(
                             Err(e) => app.status = format!("llm insert failed: {e:#}"),
                         }
                     }
-                }
-                KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::Normal,
-                _ => {}
-            },
-            Mode::LlmRunning { cancel, .. } => match key.code {
-                KeyCode::Esc => {
-                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                    app.mode = Mode::Normal;
-                    app.status = "llm run cancelled".into();
-                }
-                KeyCode::Char('q') => {
-                    // Give the worker's 50ms poll a beat to kill the child so we
-                    // don't orphan a harness process on quit.
-                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(120));
-                    return Ok(None);
                 }
                 _ => {}
             },
@@ -1655,6 +1647,7 @@ fn edit_entry_content(
 /// of dispatching immediately, since editing is often the moment you decide
 /// *how* to run it. Direct keys with no edit hop dispatch straight away —
 /// one-keystroke ergonomics preserved.
+#[allow(clippy::too_many_arguments)]
 fn start_llm_run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
@@ -1662,12 +1655,13 @@ fn start_llm_run(
     force_edit: bool,
     requested_mode: Option<crate::llm::LlmMode>,
     harness_override: Option<&str>,
+    api_override: Option<&str>,
 ) -> Result<Option<Vec<String>>> {
     let Some(entry) = app.selected_entry().cloned() else {
         return Ok(None);
     };
-    let harness = match app.llm.effective_harness(&prompt, harness_override) {
-        Ok(h) => h,
+    let backend = match app.llm.effective_backend(&prompt, harness_override, api_override) {
+        Ok(b) => b,
         Err(e) => {
             app.status = format!("llm: {e:#}");
             return Ok(None);
@@ -1694,80 +1688,184 @@ fn start_llm_run(
                 return Ok(None);
             }
         }
-        let options = match prompt.mode {
-            Some(pinned) => vec![pinned],
-            None => vec![
-                crate::llm::LlmMode::Capture,
-                crate::llm::LlmMode::Tmux,
-                crate::llm::LlmMode::Foreground,
-            ],
-        };
-        let selected = options
-            .iter()
-            .position(|m| *m == app.llm.mode)
-            .unwrap_or(0);
-        app.mode = Mode::LlmDispatch {
+        // The mode popup is a question about a subprocess ("capture, tmux, or take
+        // over the terminal?"), and an api run has no subprocess to ask it about —
+        // so an edited api prompt goes straight to the stream.
+        if let crate::llm::Backend::Harness(harness) = backend {
+            let options = match prompt.mode {
+                Some(pinned) => vec![pinned],
+                None => vec![
+                    crate::llm::LlmMode::Capture,
+                    crate::llm::LlmMode::Tmux,
+                    crate::llm::LlmMode::Foreground,
+                ],
+            };
+            let selected = options.iter().position(|m| *m == app.llm.mode).unwrap_or(0);
+            app.mode = Mode::LlmDispatch {
+                prompt,
+                harness,
+                composed,
+                options,
+                selected,
+            };
+            return Ok(None);
+        }
+        // `backend` was moved into the `if let` above, so re-resolve it — the same
+        // inputs give the same answer.
+        let backend = app
+            .llm
+            .effective_backend(&prompt, harness_override, api_override)?;
+        return dispatch_llm_run(
+            app,
             prompt,
-            harness,
+            backend,
             composed,
-            options,
-            selected,
-        };
-        return Ok(None);
+            crate::llm::LlmMode::Capture,
+            entry.id,
+        );
     }
     let mode = app.llm.effective_mode(&prompt, requested_mode);
-    dispatch_llm_run(app, prompt, harness, composed, mode, entry.id)
+    dispatch_llm_run(app, prompt, backend, composed, mode, entry.id)
 }
 
-/// Actually run a composed prompt in the given mode: `Capture` spawns the
-/// worker thread and enters `LlmRunning`; `Tmux` starts the detached session;
-/// `Foreground` hands back the argv for `run_app`/`run` to exec-replace into.
+/// Actually run a composed prompt. An api run always streams into `LlmRun`; a
+/// harness run does the same in `Capture` mode, while `Tmux` starts a detached
+/// session and `Foreground` hands the argv back for `run_app` to exec-replace
+/// into. `mode` is ignored for an api backend — load-time validation already
+/// guarantees an api prompt never carries one.
 fn dispatch_llm_run(
     app: &mut App,
     prompt: crate::llm::Prompt,
-    harness: crate::llm::Harness,
+    backend: crate::llm::Backend,
     composed: String,
     mode: crate::llm::LlmMode,
     entry_id: i64,
 ) -> Result<Option<Vec<String>>> {
-    match mode {
-        crate::llm::LlmMode::Tmux => {
-            match crate::llm::run_in_tmux(&harness, &composed, entry_id) {
-                Ok(session) => {
-                    app.status =
-                        format!("llm: tmux session {session} (tmux attach -t {session})");
-                }
-                Err(e) => app.status = format!("llm: {e:#}"),
-            }
-            return Ok(None);
-        }
-        crate::llm::LlmMode::Foreground => {
-            return Ok(Some(crate::llm::foreground_argv(&harness, &composed)));
-        }
-        crate::llm::LlmMode::Capture => {}
-    }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let argv = harness.argv.clone();
     let timeout = Duration::from_secs(app.llm.timeout_secs);
-    let worker_cancel = cancel.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send(crate::llm::run_harness(
-            &argv,
-            &composed,
-            timeout,
-            &worker_cancel,
-        ));
-    });
-    app.mode = Mode::LlmRunning {
-        label: prompt.label.clone(),
-        rx,
-        cancel,
+    let rx = match backend {
+        crate::llm::Backend::Api(target) => {
+            crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel.clone())
+        }
+        crate::llm::Backend::Harness(harness) => match mode {
+            crate::llm::LlmMode::Tmux => {
+                match crate::llm::run_in_tmux(&harness, &composed, entry_id) {
+                    Ok(session) => {
+                        app.status =
+                            format!("llm: tmux session {session} (tmux attach -t {session})");
+                    }
+                    Err(e) => app.status = format!("llm: {e:#}"),
+                }
+                return Ok(None);
+            }
+            crate::llm::LlmMode::Foreground => {
+                return Ok(Some(crate::llm::foreground_argv(&harness, &composed)));
+            }
+            crate::llm::LlmMode::Capture => {
+                crate::llm::run_harness_streaming(harness, composed, timeout, cancel.clone())
+            }
+        },
+    };
+    app.mode = Mode::LlmRun {
+        title: prompt.label.clone(),
+        buf: String::new(),
+        stream: Some(LlmStream { rx, cancel }),
+        scroll: 0,
         started: std::time::Instant::now(),
         insert_result: app.llm.effective_insert(&prompt),
         copy_result: app.llm.effective_copy(&prompt),
+        inserted: None,
+        copied: false,
     };
     Ok(None)
+}
+
+/// Drain whatever the in-flight run has produced since the last tick. When the
+/// stream ends the mode stays up — it just stops being live — and the collected
+/// output goes through `route_result` exactly as a capture-mode harness result
+/// always has, so `copy_result` / `insert_result` and the "nothing reaches the
+/// db unless you press `i`" rule hold for both backends with no new code.
+fn poll_llm_stream(
+    app: &mut App,
+    conn: &rusqlite::Connection,
+    config: &crate::config::Config,
+) -> Result<()> {
+    use crate::llm::api::Delta;
+    use std::sync::mpsc::TryRecvError;
+
+    let Mode::LlmRun {
+        buf,
+        stream,
+        insert_result,
+        copy_result,
+        ..
+    } = &mut app.mode
+    else {
+        return Ok(());
+    };
+    let Some(live) = stream else { return Ok(()) };
+
+    let mut failure = None;
+    let mut ended = false;
+    loop {
+        match live.rx.try_recv() {
+            Ok(Delta::Text(text)) => buf.push_str(&text),
+            Ok(Delta::Done) => {
+                ended = true;
+                break;
+            }
+            Ok(Delta::Error(msg)) => {
+                failure = Some(msg);
+                ended = true;
+                break;
+            }
+            Err(TryRecvError::Empty) => break,
+            // A worker that hung up without saying anything is over, whatever it
+            // meant to say.
+            Err(TryRecvError::Disconnected) => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    if !ended {
+        return Ok(());
+    }
+
+    *stream = None;
+    let insert = *insert_result;
+    let copy = *copy_result;
+    let text = buf.trim().to_string();
+    *buf = text.clone();
+
+    if let Some(msg) = failure {
+        app.status = format!("llm failed: {msg}");
+        // A failure with no partial output has nothing to show; one with partial
+        // output keeps the dialog so the user can still read (and keep) it.
+        if text.is_empty() {
+            app.mode = Mode::Normal;
+        }
+        return Ok(());
+    }
+    if text.is_empty() {
+        app.mode = Mode::Normal;
+        app.status = "llm: empty output".into();
+        return Ok(());
+    }
+    match crate::llm::route_result(conn, config, &text, insert, copy) {
+        Ok(outcome) => {
+            app.reload(conn)?;
+            if let Mode::LlmRun {
+                inserted, copied, ..
+            } = &mut app.mode
+            {
+                *inserted = outcome.entry_id;
+                *copied = outcome.copied;
+            }
+        }
+        Err(e) => app.status = format!("llm result failed: {e:#}"),
+    }
+    Ok(())
 }
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
@@ -1802,14 +1900,14 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     if let Mode::LlmPicker { prompts, selected } = &app.mode {
         draw_llm_picker(f, area, prompts, *selected, &app.theme);
     }
-    if let Mode::LlmHarnessPicker {
-        harnesses,
+    if let Mode::LlmBackendPicker {
+        choices,
         selected,
-        default_id,
+        default_key,
         ..
     } = &app.mode
     {
-        draw_llm_harness_picker(f, area, harnesses, *selected, default_id, &app.theme);
+        draw_llm_backend_picker(f, area, choices, *selected, default_key, &app.theme);
     }
     if let Mode::LlmDispatch {
         prompt,
@@ -1820,15 +1918,21 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     {
         draw_llm_dispatch(f, area, prompt, options, *selected, &app.theme);
     }
-    if let Mode::LlmResult {
+    if let Mode::LlmRun {
         title,
-        text,
+        buf,
+        stream,
         scroll,
+        started,
         inserted,
         copied,
+        ..
     } = &mut app.mode
     {
-        draw_llm_result(f, area, title, text, scroll, *inserted, *copied, &app.theme);
+        let live = stream.is_some().then_some(*started);
+        draw_llm_run(
+            f, area, title, buf, scroll, live, *inserted, *copied, &app.theme,
+        );
     }
     if let Mode::Help { scroll } = &mut app.mode {
         draw_help_dialog(f, area, scroll, &app.theme);
@@ -1894,7 +1998,7 @@ fn draw_registers(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" nvim registers (j/k, Enter copy, Esc) "),
+            .title(" nvim registers "),
     );
     f.render_widget(list, popup);
 }
@@ -1931,7 +2035,7 @@ fn draw_action_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" actions (j/k, Enter, Esc) "),
+            .title(" actions "),
     );
     f.render_widget(list, popup);
 }
@@ -1968,21 +2072,24 @@ fn draw_llm_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" llm prompts (Enter run, e edit, t tmux, T foreground, h harness, Esc) "),
+            .title(" llm prompts "),
     );
     f.render_widget(list, popup);
 }
 
-fn draw_llm_harness_picker(
+/// The backend picker. The `Harness` / `API` prefix is what carries the two
+/// levels the flat list gives up: which kind of thing a row is, and — for an api
+/// row — which provider the model belongs to.
+fn draw_llm_backend_picker(
     f: &mut ratatui::Frame,
     area: Rect,
-    harnesses: &[crate::llm::Harness],
+    choices: &[crate::llm::BackendRef],
     selected: usize,
-    default_id: &str,
+    default_key: &str,
     theme: &Theme,
 ) {
-    let width = 50.min(area.width.saturating_sub(4));
-    let height = (harnesses.len() as u16 + 2).min(area.height.saturating_sub(4));
+    let width = 60.min(area.width.saturating_sub(4));
+    let height = (choices.len() as u16 + 2).min(area.height.saturating_sub(4));
     let popup = Rect {
         x: (area.width.saturating_sub(width)) / 2,
         y: (area.height.saturating_sub(height)) / 2,
@@ -1990,25 +2097,34 @@ fn draw_llm_harness_picker(
         height,
     };
     f.render_widget(ratatui::widgets::Clear, popup);
-    let items: Vec<ListItem> = harnesses
+    let items: Vec<ListItem> = choices
         .iter()
         .enumerate()
-        .map(|(i, h)| {
+        .map(|(i, c)| {
             let style = if i == selected {
                 Style::default().bg(theme.accent).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             };
-            let name = h.label.clone().unwrap_or_else(|| h.id.clone());
-            let marker = if h.id == default_id { " (default)" } else { "" };
-            ListItem::new(Line::from(Span::styled(format!("{name}{marker}"), style)))
+            let row = match c {
+                crate::llm::BackendRef::Harness { label, .. } => format!("Harness  {label}"),
+                crate::llm::BackendRef::Api { provider, model } => {
+                    format!("API      {provider} ▸ {model}")
+                }
+            };
+            let marker = if c.key() == default_key {
+                "  (default)"
+            } else {
+                ""
+            };
+            ListItem::new(Line::from(Span::styled(format!("{row}{marker}"), style)))
         })
         .collect();
     let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(" llm harness (j/k, Enter, Esc) "),
+            .title(" llm backend — this run only "),
     );
     f.render_widget(list, popup);
 }
@@ -2054,18 +2170,23 @@ fn draw_llm_dispatch(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .title(format!(" {} — how to run? (j/k, Enter, Esc) ", prompt.label)),
+            .title(format!(" {} — how to run? ", prompt.label)),
     );
     f.render_widget(list, popup);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_llm_result(
+/// The run dialog, live or finished. `live` carries the run's start time while
+/// tokens are still arriving — the only difference in the rendering is the title
+/// (a spinner and a clock, versus what happened to the output) and whether the
+/// view follows the tail.
+fn draw_llm_run(
     f: &mut ratatui::Frame,
     area: Rect,
     title: &str,
     text: &str,
     scroll: &mut u16,
+    live: Option<std::time::Instant>,
     inserted: Option<i64>,
     copied: bool,
     theme: &Theme,
@@ -2079,11 +2200,19 @@ fn draw_llm_result(
         height,
     };
     f.render_widget(ratatui::widgets::Clear, popup);
-    let state = match (inserted, copied) {
-        (Some(id), true) => format!("#{id} inserted, copied"),
-        (Some(id), false) => format!("#{id} inserted"),
-        (None, true) => "copied".into(),
-        (None, false) => "not inserted".into(),
+    let state = match live {
+        Some(started) => {
+            const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
+            let elapsed = started.elapsed();
+            let frame = FRAMES[(elapsed.as_millis() / 150) as usize % FRAMES.len()];
+            format!("{frame} {}s", elapsed.as_secs())
+        }
+        None => match (inserted, copied) {
+            (Some(id), true) => format!("#{id} inserted, copied"),
+            (Some(id), false) => format!("#{id} inserted"),
+            (None, true) => "copied".into(),
+            (None, false) => "not inserted".into(),
+        },
     };
     let inner = Rect {
         x: popup.x + 1,
@@ -2096,11 +2225,17 @@ fn draw_llm_result(
         .wrap(Wrap { trim: false });
     let total = p.line_count(inner.width).min(u16::MAX as usize) as u16;
     let max_scroll = total.saturating_sub(inner.height);
-    *scroll = (*scroll).min(max_scroll);
+    // A live stream follows its own tail: text appearing below the fold that the
+    // user has to scroll to is not "watching it arrive".
+    if live.is_some() {
+        *scroll = max_scroll;
+    } else {
+        *scroll = (*scroll).min(max_scroll);
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
-        .title(format!(" {title} — {state} (c copy, i insert, Esc) "));
+        .title(format!(" {title} — {state} "));
     f.render_widget(block, popup);
     f.render_widget(p.scroll((*scroll, 0)), inner);
 }
@@ -2165,7 +2300,8 @@ LLM  (i)
                     first, then pick a mode
     t               run in a detached tmux session
     T               run in the foreground
-    h               use a different harness for this run
+    h               run this once on a different backend:
+                    any harness, or any provider/model
 
   Modes:
     capture         clipborg runs the harness, captures
@@ -2189,6 +2325,22 @@ LLM  (i)
   other modes rather than silently downgrading. Harness
   precedence: h override > the prompt's `harness` >
   `[llm] default_harness`.
+
+  Backends:
+    harness         a subprocess (claude, opencode, ...).
+                    The right shape for *work*: agentic,
+                    multi-turn, tool-using. The three modes
+                    above are all about that subprocess.
+    api             an HTTPS request to a configured
+                    [[llm.providers]] endpoint, set with
+                    `api = \"provider/model\"` on the prompt.
+                    The right shape for a *question*: the
+                    answer streams into the dialog token by
+                    token instead of arriving all at once
+                    when the whole run finishes. Modes don't
+                    apply — there is no subprocess — and a
+                    prompt that sets both `api` and `harness`
+                    is rejected at startup.
 
 CATEGORIES
   🔗 url   🎨 color   ✉ email   📁 file-path   💻 code   📝 text
@@ -2556,17 +2708,24 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
         Mode::LlmPicker { .. } => "llm: pick a prompt".into(),
-        Mode::LlmHarnessPicker { .. } => {
-            "llm: harness for this run only (config keeps its default)".into()
+        Mode::LlmBackendPicker { .. } => {
+            "llm: backend for this run only (config keeps its default)".into()
         }
         Mode::LlmDispatch { .. } => "llm: how should the edited prompt run?".into(),
-        Mode::LlmResult { .. } => "llm result — nothing is saved unless you press i".into(),
         Mode::Help { .. } => "help".into(),
-        Mode::LlmRunning { label, started, .. } => {
-            const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
-            let i = (started.elapsed().as_millis() / 150) as usize % FRAMES.len();
-            format!("{} llm: {label} running…", FRAMES[i])
-        }
+        Mode::LlmRun {
+            title,
+            stream,
+            started,
+            ..
+        } => match stream {
+            Some(_) => {
+                const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
+                let i = (started.elapsed().as_millis() / 150) as usize % FRAMES.len();
+                format!("{} llm: {title} running…", FRAMES[i])
+            }
+            None => "llm result — nothing is saved unless you press i".into(),
+        },
         Mode::BulkDelete => match app.bulk.editing {
             BulkInput::Filter => format!(
                 "filter (app:X cat:X kind:X pin:X expiring:24h): {}",
@@ -2623,15 +2782,15 @@ fn footer_hint(app: &App) -> String {
             "j/k move · Enter select · Esc cancel".into()
         }
         Mode::LlmPicker { .. } => {
-            "Enter run · e edit first · t tmux · T foreground · h harness · Esc cancel".into()
+            "Enter run · e edit first · t tmux · T foreground · h backend · Esc cancel".into()
         }
-        Mode::LlmHarnessPicker { .. } | Mode::LlmDispatch { .. } => {
+        Mode::LlmBackendPicker { .. } | Mode::LlmDispatch { .. } => {
             "j/k move · Enter select · Esc cancel".into()
         }
-        Mode::LlmRunning { .. } => "Esc cancel the run".into(),
-        Mode::LlmResult { .. } => {
-            "c copy · i save as entry · j/k ^d/^u scroll · Esc dismiss".into()
-        }
+        Mode::LlmRun { stream, .. } => match stream {
+            Some(_) => "j/k ^d/^u scroll · Esc cancel the run".into(),
+            None => "c copy · i save as entry · j/k ^d/^u scroll · Esc dismiss".into(),
+        },
         Mode::Help { .. } => "j/k ^d/^u scroll · Esc close".into(),
     }
 }

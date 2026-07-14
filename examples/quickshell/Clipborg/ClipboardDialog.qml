@@ -149,12 +149,13 @@ PanelWindow {
     property int llmIndex: 0
     property bool llmOpen: false
     property int llmForId: -1
-    // Harness override sub-list (`h`), mirroring the TUI's `h` key. `llmPending*`
+    // Backend override sub-list (`h`), mirroring the TUI's `h` key: every harness
+    // and every provider/model pair. `llmPending*`
     // holds the run the picker will fire once a harness is chosen.
-    property var llmHarnessList: []
-    property int llmHarnessIndex: 0
-    property bool llmHarnessOpen: false
-    property string llmHarnessDefault: ""
+    property var llmBackendList: []
+    property int llmBackendIndex: 0
+    property bool llmBackendOpen: false
+    property string llmBackendDefault: ""
     property string llmPendingPrompt: ""
     property string llmPendingLabel: ""
     property string llmPendingMode: ""
@@ -186,7 +187,7 @@ PanelWindow {
         pinDurationOpen = false;
         actionsOpen = false;
         llmOpen = false;
-        closeLlmHarness();
+        closeLlmBackend();
         closeLlmResult();
         previewFocused = false;
         input.forceActiveFocus();
@@ -285,12 +286,12 @@ PanelWindow {
                     root.llmList = msg.prompts || [];
                     root.llmIndex = 0;
                     root.llmOpen = root.llmList.length > 0;
-                } else if (desc.kind === "llm_harnesses") {
-                    root.llmHarnessList = msg.harnesses || [];
-                    root.llmHarnessDefault = msg.default_id || "";
-                    const at = root.llmHarnessList.findIndex(h => h.id === root.llmHarnessDefault);
-                    root.llmHarnessIndex = at < 0 ? 0 : at;
-                    root.llmHarnessOpen = root.llmHarnessList.length > 0;
+                } else if (desc.kind === "llm_backends") {
+                    root.llmBackendList = msg.backends || [];
+                    root.llmBackendDefault = msg.default_key || "";
+                    const at = root.llmBackendList.findIndex(b => b.key === root.llmBackendDefault);
+                    root.llmBackendIndex = at < 0 ? 0 : at;
+                    root.llmBackendOpen = root.llmBackendList.length > 0;
                     root.llmOpen = false;
                 } else if (desc.kind === "llm_insert") {
                     // `i` in the result view stored the answer — hold the id so the
@@ -485,43 +486,56 @@ PanelWindow {
         llmOpen = false;
         llmList = [];
     }
-    // `h` on a prompt: ask the daemon which harnesses exist and which one this
-    // prompt would resolve to, then let the user pick a different one for this run.
-    function openLlmHarness(promptId, label, mode) {
+    // `h` on a prompt: ask the daemon which backends exist and which one this
+    // prompt would resolve to, then let the user send this run somewhere else —
+    // another harness, or a provider/model.
+    function openLlmBackend(promptId, label, mode) {
         llmPendingPrompt = promptId;
         llmPendingLabel = label || promptId;
         llmPendingMode = mode || "";
         sendReq({
-            kind: "llm_harnesses"
+            kind: "llm_backends"
         }, {
-            op: "llm_harnesses",
+            op: "llm_backends",
             prompt: promptId
         });
     }
-    function closeLlmHarness() {
-        llmHarnessOpen = false;
-        llmHarnessList = [];
+    function closeLlmBackend() {
+        llmBackendOpen = false;
+        llmBackendList = [];
     }
-    function runLlm(promptId, label, mode, harness) {
-        // Fired on the dedicated llmSocket, not `socket`: the `llm` op runs the
-        // harness synchronously and blocks its connection until done, which would
-        // stall list/get/actions if it shared the main socket.
+    // `backend` is one row from `llm_backends` ({kind, key, label}), or null to let
+    // the prompt's own config decide. Which request field the key goes in is the
+    // only thing `kind` is for: a harness id and an `api` spec are different
+    // backends, and the daemon rejects a prompt that names both.
+    function runLlm(promptId, label, mode, backend) {
+        // Fired on the dedicated llmSocket, not `socket`: a run holds its connection
+        // for the whole completion, which would stall list/get/actions if it shared
+        // the main socket. That dedicated socket is also why there is no reqQueue
+        // here to keep a descriptor at the head of — one run, one channel, and the
+        // frames are self-describing.
+        //
+        // `llm_stream` answers with delta frames and one final `done`; the blocking
+        // `llm` op is kept for tmux, which has nothing to stream (the conversation
+        // lives in the session, not on this socket).
         const req = {
-            op: "llm",
+            op: mode === "tmux" ? "llm" : "llm_stream",
             id: root.llmForId,
             prompt: promptId
         };
         if (mode)
             req.mode = mode;
-        if (harness)
-            req.harness = harness;
-        root.llmRunLabel = (label || promptId) + (harness ? "  ·  " + harness : "") + (mode === "tmux" ? "  ·  tmux" : "");
+        if (backend && backend.kind === "harness")
+            req.harness = backend.key;
+        else if (backend && backend.kind === "api")
+            req.api = backend.key;
+        root.llmRunLabel = (label || promptId) + (backend ? "  ·  " + backend.key : "") + (mode === "tmux" ? "  ·  tmux" : "");
         root.llmResultBody = "";
         root.llmResultEntryId = -1;
         root.llmResultCopied = false;
         root.llmRunning = true;
         closeLlm();
-        closeLlmHarness();
+        closeLlmBackend();
         if (!root.llmSocket || !root.llmSocket.connected) {
             root.llmRunning = false;
             root.llmResultBody = "the clipborg daemon isn't reachable";
@@ -585,6 +599,27 @@ PanelWindow {
                     } catch (e) {
                         return;
                     }
+                    // `llm_stream` frames: deltas append as they arrive, and exactly
+                    // one `done` ends the run — including after an error, so the
+                    // spinner can never be left up by a stream that just stops.
+                    if (msg.event === "delta") {
+                        root.llmResultBody += msg.text || "";
+                        return;
+                    }
+                    if (msg.event === "error") {
+                        root.llmResultBody += (root.llmResultBody ? "\n\n" : "") + "error: " + msg.message;
+                        return;
+                    }
+                    if (msg.event === "done") {
+                        root.llmRunning = false;
+                        if (!root.llmResultBody)
+                            root.llmResultBody = "(empty result)";
+                        root.llmResultEntryId = msg.entry_id || -1;
+                        root.llmResultCopied = !!msg.copied;
+                        root.llmResultOpen = true;
+                        return;
+                    }
+                    // Everything below is the blocking `llm` op, still used for tmux.
                     if (msg.error) {
                         root.llmRunning = false;
                         root.llmResultBody = "error: " + msg.error;
@@ -1072,18 +1107,18 @@ PanelWindow {
                             e.accepted = true;
                             return;
                         }
-                        if (root.llmHarnessOpen) {
+                        if (root.llmBackendOpen) {
                             // harness override sub-list — Enter fires the pending run
                             if (e.key === Qt.Key_Escape) {
-                                root.closeLlmHarness();
+                                root.closeLlmBackend();
                             } else if (e.key === Qt.Key_Down || e.key === Qt.Key_J || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmHarnessIndex = Math.min(root.llmHarnessIndex + 1, root.llmHarnessList.length - 1);
+                                root.llmBackendIndex = Math.min(root.llmBackendIndex + 1, root.llmBackendList.length - 1);
                             } else if (e.key === Qt.Key_Up || e.key === Qt.Key_K || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmHarnessIndex = Math.max(root.llmHarnessIndex - 1, 0);
+                                root.llmBackendIndex = Math.max(root.llmBackendIndex - 1, 0);
                             } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                const h = root.llmHarnessList[root.llmHarnessIndex];
+                                const b = root.llmBackendList[root.llmBackendIndex];
                                 if (h)
-                                    root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, h.id);
+                                    root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, b);
                             }
                             e.accepted = true;
                             return;
@@ -1099,15 +1134,15 @@ PanelWindow {
                                 root.llmIndex = Math.max(root.llmIndex - 1, 0);
                             } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
                                 if (p)
-                                    root.runLlm(p.id, p.label, "", "");
+                                    root.runLlm(p.id, p.label, "", null);
                             } else if (e.key === Qt.Key_T) {
                                 // background tmux session — the answer lands in the
                                 // session, not here
                                 if (p)
-                                    root.runLlm(p.id, p.label, "tmux", "");
+                                    root.runLlm(p.id, p.label, "tmux", null);
                             } else if (e.key === Qt.Key_H) {
                                 if (p)
-                                    root.openLlmHarness(p.id, p.label, "");
+                                    root.openLlmBackend(p.id, p.label, "");
                             }
                             e.accepted = true;
                             return;
@@ -1756,7 +1791,10 @@ PanelWindow {
         z: 10
         anchors.centerIn: parent
         width: 340
-        height: Math.min(root.actionsList.length, 8) * 32 + theme.pad * 2 + 28
+        // The header carries this popup's keys and is the only place they appear, so it
+        // wraps rather than being clipped — and the height follows what it actually
+        // took, instead of assuming one line.
+        height: Math.min(root.actionsList.length, 8) * 32 + theme.pad * 2 + actionsHeader.height + 4
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1768,6 +1806,9 @@ PanelWindow {
             spacing: 4
 
             Text {
+                id: actionsHeader
+                width: actionsPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
                 text: "actions  ·  j/k, Enter, Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
@@ -1779,7 +1820,7 @@ PanelWindow {
             // selection could sit outside the popup with no way to bring it into view.
             ListView {
                 width: actionsPopup.width - theme.pad * 2
-                height: actionsPopup.height - theme.pad * 2 - 28
+                height: actionsPopup.height - theme.pad * 2 - actionsHeader.height - 4
                 clip: true
                 model: root.actionsList
                 currentIndex: root.actionsIndex
@@ -1816,7 +1857,7 @@ PanelWindow {
         z: 10
         anchors.centerIn: parent
         width: 340
-        height: Math.min(root.llmList.length, 8) * 32 + theme.pad * 2 + 28
+        height: Math.min(root.llmList.length, 8) * 32 + theme.pad * 2 + llmHeader.height + 4
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1828,7 +1869,10 @@ PanelWindow {
             spacing: 4
 
             Text {
-                text: "llm  ·  Enter run  ·  t tmux (background)  ·  h harness  ·  Esc"
+                id: llmHeader
+                width: llmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
+                text: "llm  ·  Enter run  ·  t tmux (background)  ·  h backend  ·  Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
                 font.pixelSize: theme.fontSize - 3
@@ -1836,7 +1880,7 @@ PanelWindow {
 
             ListView {
                 width: llmPopup.width - theme.pad * 2
-                height: llmPopup.height - theme.pad * 2 - 28
+                height: llmPopup.height - theme.pad * 2 - llmHeader.height - 4
                 clip: true
                 model: root.llmList
                 currentIndex: root.llmIndex
@@ -1866,14 +1910,14 @@ PanelWindow {
         }
     }
 
-    // ---- llm harness override (`h` on a prompt) ----
+    // ---- llm backend override (`h` on a prompt) ----
     Rectangle {
-        id: llmHarnessPopup
-        visible: root.llmHarnessOpen
+        id: llmBackendPopup
+        visible: root.llmBackendOpen
         z: 11
         anchors.centerIn: parent
         width: 340
-        height: Math.min(root.llmHarnessList.length, 8) * 32 + theme.pad * 2 + 28
+        height: Math.min(root.llmBackendList.length, 8) * 32 + theme.pad * 2 + llmBackendHeader.height + 4
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1885,23 +1929,26 @@ PanelWindow {
             spacing: 4
 
             Text {
-                text: "harness for this run  ·  j/k, Enter, Esc"
+                id: llmBackendHeader
+                width: llmBackendPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
+                text: "backend for this run  ·  j/k, Enter, Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
                 font.pixelSize: theme.fontSize - 3
             }
 
             ListView {
-                width: llmHarnessPopup.width - theme.pad * 2
-                height: llmHarnessPopup.height - theme.pad * 2 - 28
+                width: llmBackendPopup.width - theme.pad * 2
+                height: llmBackendPopup.height - theme.pad * 2 - llmBackendHeader.height - 4
                 clip: true
-                model: root.llmHarnessList
-                currentIndex: root.llmHarnessIndex
+                model: root.llmBackendList
+                currentIndex: root.llmBackendIndex
                 onCurrentIndexChanged: if (currentIndex >= 0)
                     positionViewAtIndex(currentIndex, ListView.Contain)
                 delegate: Rectangle {
-                    readonly property bool current: index === root.llmHarnessIndex
-                    width: llmHarnessPopup.width - theme.pad * 2
+                    readonly property bool current: index === root.llmBackendIndex
+                    width: llmBackendPopup.width - theme.pad * 2
                     height: 28
                     radius: 4
                     color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.25) : "transparent"
@@ -1909,14 +1956,16 @@ PanelWindow {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 8
-                        text: modelData.label + (modelData.id === root.llmHarnessDefault ? "  (default)" : "")
+                        // The kind prefix is what carries the hierarchy the flat
+                        // list gives up: a harness, or a provider's model.
+                        text: (modelData.kind === "api" ? "API      " : "Harness  ") + modelData.label + (modelData.key === root.llmBackendDefault ? "  (default)" : "")
                         color: theme.fg
                         font.family: theme.fontUi
                         font.pixelSize: theme.fontSize - 1
                     }
                     MouseArea {
                         anchors.fill: parent
-                        onClicked: root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, modelData.id)
+                        onClicked: root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, modelData)
                     }
                 }
             }
@@ -1985,7 +2034,15 @@ PanelWindow {
                     color: theme.fg
                     font.family: theme.fontMono
                     font.pixelSize: theme.fontSize - 1
-                    text: root.llmRunning ? "…" : root.llmResultBody
+                    // The answer is shown as it streams; the ellipsis only stands in
+                    // for the gap before the first token.
+                    text: root.llmResultBody || (root.llmRunning ? "…" : "")
+                    // A live stream follows its own tail — text arriving below the
+                    // fold that the user has to scroll to is not watching it arrive.
+                    onImplicitHeightChanged: {
+                        if (root.llmRunning)
+                            llmResultFlick.contentY = Math.max(0, implicitHeight - llmResultFlick.height);
+                    }
                 }
             }
         }
@@ -2081,23 +2138,28 @@ PanelWindow {
         z: 10
         anchors.centerIn: parent
         width: 340
-        height: 70
+        height: bulkConfirmCol.implicitHeight + theme.pad * 2
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
         border.width: 1.5
 
         Column {
+            id: bulkConfirmCol
             anchors.fill: parent
             anchors.margins: theme.pad
             spacing: 8
             Text {
+                width: bulkConfirmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
                 text: "delete " + root.bulkConfirmIds.length + " selected entries?"
                 color: theme.fg
                 font.family: theme.fontUi
                 font.pixelSize: theme.fontSize
             }
             Text {
+                width: bulkConfirmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
                 text: "y / Enter to confirm  ·  any other key cancels"
                 color: theme.subtext
                 font.family: theme.fontMono

@@ -109,6 +109,16 @@ fn handle_conn(mut stream: UnixStream, db_path: &Path, config: &Config, subs: &S
             return;
         }
 
+        // The one op whose answer is more than one line. It stays out of
+        // `handle_op` for that reason: that function's contract is a single
+        // response Value, and a stream isn't one.
+        if op == "llm_stream" {
+            if stream_llm(&mut stream, &req, db_path, config, subs).is_err() {
+                return;
+            }
+            continue;
+        }
+
         let (resp, changed) = handle_op(op, &req, db_path, config);
         if changed {
             subs.notify_all();
@@ -117,6 +127,115 @@ fn handle_conn(mut stream: UnixStream, db_path: &Path, config: &Config, subs: &S
             return;
         }
     }
+}
+
+/// Run a prompt and write the completion out as it arrives:
+/// `{"event":"delta","text":"…"}` lines, then exactly one `{"event":"done"}`.
+///
+/// The `done` frame is unconditional — it is emitted after an error too. A client
+/// keeps this request at the head of its queue for the whole stream (the replies
+/// are no longer one-per-request), so a stream that could end without `done`
+/// would wedge that queue forever.
+///
+/// Returns `Err` only when the socket itself is gone, which ends the connection.
+fn stream_llm(
+    stream: &mut UnixStream,
+    req: &Value,
+    db_path: &Path,
+    config: &Config,
+    subs: &Subscribers,
+) -> std::io::Result<()> {
+    let mut done = json!({"event": "done"});
+
+    // Everything up to the first token can still fail as one plain error frame.
+    let prepared = (|| -> Result<(db::Entry, crate::llm::Prompt, crate::llm::Backend, String)> {
+        let r: LlmReq = serde_json::from_value(req.clone())?;
+        let (Some(id), Some(prompt_id)) = (r.id, r.prompt) else {
+            anyhow::bail!("missing id/prompt");
+        };
+        let conn = db::open(db_path)?;
+        let entry = db::get(&conn, id)?;
+        let prompt = config.llm.prompt(&prompt_id)?.clone();
+        let backend = config
+            .llm
+            .effective_backend(&prompt, r.harness.as_deref(), r.api.as_deref())?;
+        // A harness pinned to tmux or foreground has nothing to stream. Say so
+        // rather than silently running it as a capture.
+        if let crate::llm::Backend::Harness(_) = &backend
+            && config.llm.effective_mode(&prompt, None) != crate::llm::LlmMode::Capture
+        {
+            anyhow::bail!("prompt {} does not run in capture mode; use the `llm` op", prompt.id);
+        }
+        let composed = crate::llm::compose_for(&prompt, &entry)?;
+        Ok((entry, prompt, backend, composed))
+    })();
+
+    let (_entry, prompt, backend, composed) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            write_line(stream, &json!({"event": "error", "message": format!("{e:#}")}))?;
+            return write_line(stream, &done);
+        }
+    };
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timeout = std::time::Duration::from_secs(config.llm.timeout_secs);
+    let rx = match backend {
+        crate::llm::Backend::Api(target) => {
+            crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel)
+        }
+        crate::llm::Backend::Harness(harness) => {
+            crate::llm::run_harness_streaming(harness, composed, timeout, cancel)
+        }
+    };
+
+    let mut buf = String::new();
+    let mut failure = None;
+    for delta in rx {
+        match delta {
+            crate::llm::api::Delta::Text(text) => {
+                write_line(stream, &json!({"event": "delta", "text": text}))?;
+                buf.push_str(&text);
+            }
+            crate::llm::api::Delta::Done => break,
+            crate::llm::api::Delta::Error(msg) => {
+                failure = Some(msg);
+                break;
+            }
+        }
+    }
+
+    if let Some(msg) = failure {
+        write_line(stream, &json!({"event": "error", "message": msg}))?;
+        return write_line(stream, &done);
+    }
+
+    // Same routing a capture-mode harness has always had, so `copy_result` /
+    // `insert_result` mean the same thing over IPC as anywhere else.
+    let text = buf.trim();
+    if !text.is_empty() {
+        match db::open(db_path).and_then(|conn| {
+            crate::llm::route_result(
+                &conn,
+                config,
+                text,
+                config.llm.effective_insert(&prompt),
+                config.llm.effective_copy(&prompt),
+            )
+        }) {
+            Ok(outcome) => {
+                if outcome.entry_id.is_some() {
+                    subs.notify_all();
+                }
+                done["entry_id"] = json!(outcome.entry_id);
+                done["copied"] = json!(outcome.copied);
+            }
+            Err(e) => {
+                write_line(stream, &json!({"event": "error", "message": format!("{e:#}")}))?;
+            }
+        }
+    }
+    write_line(stream, &done)
 }
 
 fn write_line(stream: &mut UnixStream, v: &Value) -> std::io::Result<()> {
@@ -155,6 +274,9 @@ struct LlmReq {
     id: Option<i64>,
     prompt: Option<String>,
     harness: Option<String>,
+    /// Per-run backend override in `api = "provider/model"` form — the IPC
+    /// equivalent of picking an api row in the TUI's `h` menu.
+    api: Option<String>,
     /// "capture" | "tmux"; unset = config default. A prompt's pinned mode wins.
     /// "foreground" is rejected here — exec-replace needs a real terminal.
     mode: Option<String>,
@@ -405,29 +527,44 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Err(e) => (json!({"error": format!("{e:#}")}), false),
             }
         }
-        // Harnesses a run could use, with the one this prompt would resolve to
-        // marked — lets a GUI offer the same per-run override as the TUI's `h`
-        // key. `prompt` is optional; without it `default_id` is the `[llm]`
-        // default_harness.
-        "llm_harnesses" => {
+        // Every backend a run could go to — each harness, and each provider/model
+        // pair — with the one this prompt would resolve to marked, so a GUI can
+        // offer the same per-run override as the TUI's `h` key. Replaces the
+        // harness-only `llm_harnesses`, which could no longer name the default of
+        // an api prompt. `prompt` is optional; without it the default is the
+        // `[llm]` default_harness.
+        //
+        // `key` is what the caller sends back: as `harness` for a harness row, as
+        // `api` for an api row. The `kind` field says which.
+        "llm_backends" => {
             let r: LlmReq = serde_json::from_value(req.clone()).unwrap_or_default();
-            let default_id = match r.prompt.as_deref() {
+            let default_key = match r.prompt.as_deref() {
                 Some(id) => match config.llm.prompt(id) {
-                    Ok(p) => p
-                        .harness
-                        .clone()
-                        .unwrap_or_else(|| config.llm.default_harness.clone()),
+                    Ok(p) => config.llm.default_backend_key(p),
                     Err(e) => return (json!({"error": e.to_string()}), false),
                 },
                 None => config.llm.default_harness.clone(),
             };
             let out: Vec<Value> = config
                 .llm
-                .all_harnesses()
+                .backends()
                 .iter()
-                .map(|h| json!({"id": h.id, "label": h.label.clone().unwrap_or_else(|| h.id.clone())}))
+                .map(|b| match b {
+                    crate::llm::BackendRef::Harness { id, label } => json!({
+                        "kind": "harness",
+                        "key": id,
+                        "label": label,
+                    }),
+                    crate::llm::BackendRef::Api { provider, model } => json!({
+                        "kind": "api",
+                        "key": b.key(),
+                        "label": format!("{provider} ▸ {model}"),
+                        "provider": provider,
+                        "model": model,
+                    }),
+                })
                 .collect();
-            (json!({"harnesses": out, "default_id": default_id}), false)
+            (json!({"backends": out, "default_key": default_key}), false)
         }
         // Live nvim registers, same source as the TUI's `R` browser: queried fresh from a
         // running nvim's RPC socket, never the db. A GUI has no other way to reach them —

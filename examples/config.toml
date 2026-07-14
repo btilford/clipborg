@@ -118,6 +118,57 @@ argv = ["claude", "-p", "--allowedTools", "WebFetch"]
 # differs from the headless one.
 argv_tmux = ["claude", "--allowedTools", "WebFetch"]
 
+# Providers are the other kind of backend: an HTTPS endpoint instead of a subprocess. Use
+# a harness for *work* (agentic, multi-turn, tool-using) and a provider for a *question*
+# (summarize, explain, rewrite) — the answer streams in token by token instead of blocking
+# on a whole agentic CLI for one opaque string at the end.
+#
+# Two kinds. `anthropic` speaks POST /v1/messages; `openai` speaks POST /v1/chat/
+# completions, which is also what Ollama, llama.cpp, vLLM, OpenRouter and Groq serve — so
+# `kind = "openai"` covers local models too.
+[[llm.providers]]
+id = "anthropic"
+kind = "anthropic"
+api_key = "${ANTHROPIC_API_KEY}"     # expanded at load; an unset var is a hard error
+base_url = "https://api.anthropic.com"   # unset = the default for this kind
+# clipborg ships no model table — a table goes stale within a release, and a wrong id is a
+# clear 404 from the provider rather than a silent misroute. Maintain the list yourself.
+models = ["claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"]
+model = "claude-haiku-4-5"   # default for this provider; unset = the first of `models`
+max_tokens = 4096            # output cap. An api run has no process to kill, so this and
+                             # timeout_secs are the only backstops on a runaway completion.
+
+[[llm.providers]]
+id = "local"
+kind = "openai"
+base_url = "http://localhost:11434/v1"
+api_key = "not-needed"       # Ollama ignores it, but the field is not optional
+# Ask the provider what it can run (GET .../models) instead of listing it here —
+# which is what you want for Ollama, where the list is "whatever I've pulled" and a
+# hand-maintained copy goes stale the first time you `ollama pull` anything.
+#
+# Mutually exclusive with `models`: a provider either lists its models or asks for
+# them, and setting both is an error at startup. The tradeoff is that a discovered
+# model can't be checked at load, so a typo'd `api = "local/qwen"` shows up as the
+# provider's 404 on the run rather than as a startup error.
+#
+# The list is fetched in the background at startup and cached for the process, so
+# it never sits on the render path. Before the first fetch lands, this provider
+# offers only its pinned `model` (below) — or nothing, if it has none.
+discover = true
+model = "qwen2.5-coder"      # default for this provider; unset = the first discovered
+
+[[llm.prompts]]
+id = "explain"
+label = "Explain"
+file = "prompts/explain.md"
+categories = []
+# Run on a provider rather than a harness: "<provider>" uses that provider's default
+# model, "<provider>/<model>" pins one. Mutually exclusive with `harness` — and with
+# `mode`, since capture/tmux/foreground are all statements about a subprocess and an api
+# prompt has none. Setting both is an error at startup.
+api = "anthropic/claude-haiku-4-5"
+
 [[llm.prompts]]
 id = "summarize"
 label = "Summarize"
