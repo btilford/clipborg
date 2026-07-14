@@ -23,15 +23,172 @@ pub struct Config {
     pub filters: Filters,
     pub actions: Vec<Action>,
     pub theme: ThemeConfig,
+    pub features: Features,
     pub tui: TuiConfig,
     pub llm: crate::llm::LlmConfig,
 }
 
+/// What's switched on. **Global by construction** — every one of these is a capability a user
+/// would name, so every one has to be visible to both front-ends. The terminal-only knobs live
+/// in `[tui]`; nothing here belongs there.
+///
+/// Defaults are all-on: an empty config behaves exactly as clipborg did before this section
+/// existed.
+///
+/// Turning a feature off is **subtractive, not an error**. The config that mentions a disabled
+/// feature still loads, and `validate` skips the checks that only matter when it's on. That is
+/// what lets one committed base config describe every machine while the local layer switches
+/// off whatever *this* machine lacks — see `PLAN-config-features.md`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Features {
+    /// Vim/nvim register ingest. The capability, not the presentation: the terminal surfaces
+    /// it as the `R` popup and the quickshell dialog as a tab, and each decides that for
+    /// itself. Off means neither offers it.
+    pub registers: bool,
+    pub pinning: bool,
+    /// The action menu. Off means `[[actions]]` is ignored entirely.
+    pub actions: bool,
+    /// App/content/title blocklists. Off means nothing is filtered from capture.
+    pub filters: bool,
+    pub llm: LlmFeatures,
+}
+
+impl Default for Features {
+    fn default() -> Self {
+        Self {
+            registers: true,
+            pinning: true,
+            actions: true,
+            filters: true,
+            llm: LlmFeatures::default(),
+        }
+    }
+}
+
+/// The LLM cluster. Its own table rather than five `llm_*` keys — it is the one group big
+/// enough that a flat namespace would just be a prefix repeated five times.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmFeatures {
+    /// Master switch. Off hides every LLM affordance in both front-ends, whatever the
+    /// sub-flags say.
+    pub enabled: bool,
+    /// Subprocess backends (`[[llm.harnesses]]`).
+    pub harnesses: bool,
+    /// HTTPS providers (`[[llm.providers]]`).
+    pub api: bool,
+    pub tmux: bool,
+    pub foreground: bool,
+    /// Open the composed prompt in `$EDITOR` before sending.
+    pub edit_before_send: bool,
+    /// The runtime backend override. Off means a prompt always runs on the backend it
+    /// configures, and no picker is offered.
+    pub backend_picker: bool,
+}
+
+impl Default for LlmFeatures {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            harnesses: true,
+            api: true,
+            tmux: true,
+            foreground: true,
+            edit_before_send: true,
+            backend_picker: true,
+        }
+    }
+}
+
+/// A content-type tab in the TUI's tab bar, as config spells it. Every field but `id` is
+/// optional, so changing one thing about a builtin tab doesn't mean restating the whole tab:
+///
+/// ```toml
+/// [[tui.tabs]]
+/// id = "colors"
+/// enabled = false     # drop the tab
+///
+/// [[tui.tabs]]
+/// id = "urls"
+/// label = "links"     # keep its categories and by_host, rename it
+/// ```
+///
+/// An unrecognized `id` appends a new tab, which then needs `label` and `categories` — there
+/// is no builtin to inherit them from.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tab {
+    pub id: String,
+    pub label: Option<String>,
+    /// Comma-list of entry categories; `""` means all of them. Some tabs span several —
+    /// "images" is a pasted bitmap *and* a path to an image file, which are different
+    /// categories but the same thing to a user.
+    pub categories: Option<String>,
+    /// Group this tab's entries by hostname (the urls tab).
+    pub by_host: Option<bool>,
+    /// Unset = on. `false` removes the tab.
+    pub enabled: Option<bool>,
+}
+
+/// A tab with every field settled: what the list pane actually draws. Separate from `Tab`
+/// because config's job is to say what *changes*, and a renderer's job needs it all resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedTab {
+    pub id: String,
+    pub label: String,
+    pub categories: String,
+    pub by_host: bool,
+}
+
+/// The TUI's tab bar, before config has its say. Was a `const TABS` in `src/tui/`; it lives
+/// here now only so that config can override it, not because anything outside the terminal
+/// reads it.
+///
+/// There is no registers tab: the terminal reaches live nvim registers through the `R` popup,
+/// which is a different thing from clipboard history and renders nothing like it. The
+/// quickshell dialog does surface them as a tab — that is its own UX call, made in its own
+/// QML. What the two front-ends must agree on is `[features] registers`, the capability.
+fn builtin_tabs() -> Vec<ResolvedTab> {
+    let tab = |id: &str, label: &str, categories: &str| ResolvedTab {
+        id: id.into(),
+        label: label.into(),
+        categories: categories.into(),
+        by_host: false,
+    };
+    vec![
+        tab("all", "all", ""),
+        tab("text", "📝 text", "text"),
+        tab("code", "💻 code", "code"),
+        ResolvedTab {
+            by_host: true,
+            ..tab("urls", "🔗 urls", "url")
+        },
+        tab("images", "🖼 images", "image,image-path"),
+        tab("files", "🗂 files", "files,file-path"),
+        tab("colors", "🎨 colors", "color"),
+        tab("emails", "✉ emails", "email"),
+    ]
+}
+
 /// Settings only the terminal front-end reads.
+///
+/// The line between this and the global sections is **capability vs. presentation**. A global
+/// section says what clipborg *can do* — what it captures, what backends exist, what features
+/// are on — and both front-ends honour it (the quickshell dialog gets it over IPC, since it
+/// never reads this file). `[tui]` says what the terminal *draws*, and nothing outside the
+/// terminal has any business reading it.
+///
+/// The tab bar is presentation, so it lives here. The quickshell dialog has its own tab bar in
+/// its own QML — that is *its* UX, not a copy of this one. What the two genuinely share is
+/// `[features]`: whether register ingest is on at all is a capability, and both must agree on
+/// it. Whether registers are reached by a tab or by a keypress is each front-end's own call.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct TuiConfig {
     pub icons: Icons,
+    /// Overrides and additions to the builtin content-type tabs.
+    pub tabs: Vec<Tab>,
 }
 
 /// App glyphs for the TUI list. **Terminal-only, by design.** A glyph is a workaround for
@@ -102,12 +259,37 @@ impl Default for Retention {
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
     pub dedup_window_secs: i64,
+    /// Which kinds the daemon ingests. These live here rather than in `[features]` so that
+    /// every statement about capture is in the one section — a `[features] capture_images`
+    /// would split the subject across two tables to satisfy a naming scheme.
+    pub text: bool,
+    pub images: bool,
+    pub files: bool,
 }
 
 impl Default for Capture {
     fn default() -> Self {
         Self {
             dedup_window_secs: 5,
+            text: true,
+            images: true,
+            files: true,
+        }
+    }
+}
+
+impl Capture {
+    /// Whether an offer of this mime may be ingested. Applied to the offered mime *list*
+    /// before one is chosen, not to the choice afterwards: a clipboard that offers both
+    /// `image/png` and `text/plain` with images switched off should still capture the text,
+    /// and filtering after the fact would drop the whole offer instead.
+    pub fn allows_mime(&self, mime: &str) -> bool {
+        if mime.starts_with("image/") {
+            self.images
+        } else if mime == "text/uri-list" {
+            self.files
+        } else {
+            self.text
         }
     }
 }
@@ -171,13 +353,34 @@ impl Config {
         for (_, value) in &layers {
             merged = merge(merged, value.clone());
         }
-        expand_env(&mut merged, "", &|name| std::env::var(name).ok())?;
+
+        // Features are read *before* expansion, and drive it. They have to be: expansion
+        // treats an unset `${VAR}` as a hard error, so without this a base config naming
+        // `${ANTHROPIC_API_KEY}` could not be loaded on a machine that has no such key —
+        // even by a local layer that switches the api backend off. That is precisely the
+        // machine the layering exists to serve, so "off" has to mean "not even expanded".
+        //
+        // They are plain bools, so they need no expansion themselves.
+        let features: Features = merged
+            .get("features")
+            .cloned()
+            .map(toml::Value::try_into)
+            .transpose()
+            .map_err(|e: toml::de::Error| attribute(&e.to_string(), &layers))?
+            .unwrap_or_default();
+
+        let skip = disabled_paths(&features);
+        expand_env(&mut merged, "", &skip, &|name| std::env::var(name).ok())?;
 
         // Deserializing the *merged* value keeps `deny_unknown_fields` working, at the cost
         // of losing which file a bad key came from. `attribute` puts that back.
-        let config: Config = merged
+        let mut config: Config = merged
             .try_into()
             .map_err(|e: toml::de::Error| attribute(&e.to_string(), &layers))?;
+        // `[features.llm]` is a different section from `[llm]`, but every gate it controls is
+        // resolved inside `LlmConfig`. Hand it over once, here, so no caller has to remember
+        // to consult both.
+        config.llm.features = config.features.llm.clone();
         config.llm.validate()?;
         Ok(config)
     }
@@ -196,8 +399,62 @@ impl Config {
         Ok(data_dir()?.join("images"))
     }
 
+    /// The TUI's tab bar: builtins with `[[tui.tabs]]` merged in by id, minus the ones
+    /// switched off. Always at least one tab — emptying the bar entirely is taken as a
+    /// mistake rather than a request, since there would be nothing left to draw.
+    ///
+    /// Field-wise merge rather than the whole-element replace `merged_actions` does, because a
+    /// tab override is nearly always about *one* thing — rename this, drop that — and an
+    /// `Action` override has to restate the action anyway to be a legal `Action`.
+    pub fn tabs(&self) -> Vec<ResolvedTab> {
+        let mut tabs = builtin_tabs();
+        let mut disabled: Vec<&str> = Vec::new();
+
+        for user in &self.tui.tabs {
+            if user.enabled == Some(false) {
+                disabled.push(&user.id);
+                continue;
+            }
+            match tabs.iter_mut().find(|t| t.id == user.id) {
+                Some(tab) => {
+                    if let Some(label) = &user.label {
+                        tab.label = label.clone();
+                    }
+                    if let Some(categories) = &user.categories {
+                        tab.categories = categories.clone();
+                    }
+                    if let Some(by_host) = user.by_host {
+                        tab.by_host = by_host;
+                    }
+                }
+                // A new id has no builtin to inherit from, so it stands on what it states.
+                None => tabs.push(ResolvedTab {
+                    id: user.id.clone(),
+                    label: user.label.clone().unwrap_or_else(|| user.id.clone()),
+                    categories: user.categories.clone().unwrap_or_default(),
+                    by_host: user.by_host.unwrap_or(false),
+                }),
+            }
+        }
+
+        tabs.retain(|t| !disabled.contains(&t.id.as_str()));
+        if tabs.is_empty() {
+            tabs.push(ResolvedTab {
+                id: "all".into(),
+                label: "all".into(),
+                categories: String::new(),
+                by_host: false,
+            });
+        }
+        tabs
+    }
+
     /// Built-in actions with `[[actions]]` overrides/additions from config merged in.
+    /// Empty when the feature is off — the config is ignored, not rejected.
     pub fn all_actions(&self) -> Vec<Action> {
+        if !self.features.actions {
+            return Vec::new();
+        }
         crate::actions::merged_actions(&self.actions)
     }
 
@@ -210,7 +467,12 @@ impl Config {
             .collect()
     }
 
+    /// Compiled blocklists, or nothing at all when the feature is off. Still compiles the
+    /// regexes when it's on, so a bad pattern is a load error either way it's used.
     pub fn compiled_filters(&self) -> Result<CompiledFilters> {
+        if !self.features.filters {
+            return Ok(CompiledFilters::default());
+        }
         let compile = |pats: &[String]| -> Result<Vec<Regex>> {
             pats.iter()
                 .map(|p| Regex::new(p).with_context(|| format!("invalid filter regex: {p}")))
@@ -224,6 +486,7 @@ impl Config {
     }
 }
 
+#[derive(Default)]
 pub struct CompiledFilters {
     pub apps: Vec<String>,
     pub content: Vec<Regex>,
@@ -322,11 +585,54 @@ fn merge_by_id(under: Vec<toml::Value>, over: Vec<toml::Value>) -> Vec<toml::Val
 ///
 /// `at` is the key path, used only for error messages. `lookup` is injected so tests don't
 /// have to mutate the process environment.
+/// Config subtrees belonging to a switched-off feature. Their strings are left exactly as
+/// written — an unexpanded `${VAR}` in one is inert, because nothing reads it.
+///
+/// This is a short, closed list rather than a general rule because the alternative is worse:
+/// the only other way to let a base config name a key this machine hasn't got is to stop
+/// treating an unset variable as an error, and that trades a loud failure at startup for a
+/// silent empty `Authorization` header and a 401 three layers down.
+fn disabled_paths(features: &Features) -> Vec<&'static str> {
+    let mut skip = Vec::new();
+    if !features.actions {
+        skip.push("actions");
+    }
+    if !features.filters {
+        skip.push("filters");
+    }
+    if !features.llm.enabled {
+        skip.push("llm");
+        return skip; // the master switch subsumes the rest
+    }
+    if !features.llm.api {
+        skip.push("llm.providers");
+    }
+    if !features.llm.harnesses {
+        skip.push("llm.harnesses");
+    }
+    skip
+}
+
+/// Whether `at` names a key inside one of the disabled subtrees. Prefix match on a key path,
+/// so `llm.providers` covers `llm.providers[0].api_key`.
+fn is_skipped(at: &str, skip: &[&str]) -> bool {
+    skip.iter().any(|prefix| {
+        at == *prefix
+            || at
+                .strip_prefix(*prefix)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+    })
+}
+
 fn expand_env(
     value: &mut toml::Value,
     at: &str,
+    skip: &[&str],
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<()> {
+    if is_skipped(at, skip) {
+        return Ok(());
+    }
     match value {
         toml::Value::Table(table) => {
             for (key, child) in table.iter_mut() {
@@ -335,12 +641,12 @@ fn expand_env(
                 } else {
                     format!("{at}.{key}")
                 };
-                expand_env(child, &path, lookup)?;
+                expand_env(child, &path, skip, lookup)?;
             }
         }
         toml::Value::Array(items) => {
             for (i, child) in items.iter_mut().enumerate() {
-                expand_env(child, &format!("{at}[{i}]"), lookup)?;
+                expand_env(child, &format!("{at}[{i}]"), skip, lookup)?;
             }
         }
         toml::Value::String(s) => *s = expand_str(s, at, lookup)?,
@@ -678,6 +984,177 @@ mod tests {
         assert_eq!(neither.terminal, None);
     }
 
+    // --- tabs -------------------------------------------------------------------------
+
+    fn tabs_of(toml: &str) -> Vec<String> {
+        let cfg: Config = toml::from_str(toml).unwrap();
+        cfg.tabs().into_iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn tabs_default_to_the_builtin_bar() {
+        assert_eq!(
+            tabs_of(""),
+            [
+                "all", "text", "code", "urls", "images", "files", "colors", "emails"
+            ]
+        );
+    }
+
+    /// The point of the optional fields: change one thing about a tab without restating it.
+    #[test]
+    fn a_tab_override_merges_field_wise() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[tui.tabs]]
+            id = "urls"
+            label = "links"
+            "#,
+        )
+        .unwrap();
+        let urls = cfg.tabs().into_iter().find(|t| t.id == "urls").unwrap();
+        assert_eq!(urls.label, "links");
+        // Untouched fields survive — this is what a whole-element replace would have lost.
+        assert_eq!(urls.categories, "url");
+        assert!(urls.by_host);
+    }
+
+    #[test]
+    fn a_tab_can_be_switched_off_and_a_new_one_appended() {
+        let ids = tabs_of(
+            r#"
+            [[tui.tabs]]
+            id = "colors"
+            enabled = false
+
+            [[tui.tabs]]
+            id = "notes"
+            label = "📓 notes"
+            categories = "text,code"
+            "#,
+        );
+        assert!(!ids.contains(&"colors".to_string()));
+        assert_eq!(ids.last().unwrap(), "notes");
+    }
+
+    /// Emptying the bar entirely leaves nothing to draw, so it's read as a mistake rather
+    /// than a request.
+    #[test]
+    fn the_tab_bar_is_never_empty() {
+        let every_builtin = builtin_tabs()
+            .iter()
+            .map(|t| format!("[[tui.tabs]]\nid = \"{}\"\nenabled = false\n", t.id))
+            .collect::<String>();
+        assert_eq!(tabs_of(&every_builtin), ["all"]);
+    }
+
+    // --- features ---------------------------------------------------------------------
+
+    #[test]
+    fn features_default_to_all_on() {
+        let cfg = Config::default();
+        assert!(cfg.features.registers && cfg.features.pinning);
+        assert!(cfg.features.actions && cfg.features.filters);
+        assert!(cfg.features.llm.enabled && cfg.features.llm.api);
+        assert!(cfg.capture.text && cfg.capture.images && cfg.capture.files);
+    }
+
+    /// Off means "ignored", not "rejected" — and not "hidden but still applied".
+    #[test]
+    fn disabling_actions_and_filters_empties_them() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [features]
+            actions = false
+            filters = false
+
+            [filters]
+            apps = ["keepassxc"]
+
+            [[actions]]
+            id = "mine"
+            label = "Mine"
+            mode = "exec"
+            template = ["true"]
+            "#,
+        )
+        .unwrap();
+
+        assert!(cfg.all_actions().is_empty());
+        // The blocklist is still *in* the config; it just stops blocking anything.
+        assert_eq!(cfg.filters.apps, ["keepassxc"]);
+        assert!(!cfg.compiled_filters().unwrap().blocks_app("keepassxc"));
+    }
+
+    /// A disabled kind's bytes must never be read, so the check happens on the offered mime
+    /// list — and an offer carrying both an image and a text fallback still yields the text.
+    #[test]
+    fn capture_kinds_gate_by_mime() {
+        let cfg: Config = toml::from_str("[capture]\nimages = false\n").unwrap();
+        assert!(!cfg.capture.allows_mime("image/png"));
+        assert!(cfg.capture.allows_mime("text/plain"));
+        assert!(cfg.capture.allows_mime("text/uri-list"));
+
+        let no_files: Config = toml::from_str("[capture]\nfiles = false\n").unwrap();
+        assert!(!no_files.capture.allows_mime("text/uri-list"));
+        assert!(no_files.capture.allows_mime("text/plain"));
+    }
+
+    /// The case the whole "subtractive" rule exists for, and the one that `validate` being
+    /// feature-aware does *not* cover on its own: `${ENV}` expansion runs over the merged toml
+    /// before anything is deserialized, and an unset variable is a hard error there.
+    ///
+    /// So a committed base config naming `${ANTHROPIC_API_KEY}` has to load on the laptop that
+    /// has no such key — the local layer switches the api backend off, and the placeholder is
+    /// then never expanded at all. Without this, that laptop simply could not load the shared
+    /// config, which is the exact machine the layering was built to serve.
+    #[test]
+    fn a_disabled_features_env_placeholders_are_not_expanded() {
+        let base = r#"
+            [[llm.providers]]
+            id = "anthropic"
+            kind = "anthropic"
+            api_key = "${NOPE_NOT_SET_ANYWHERE}"
+            models = ["claude-opus-4-8"]
+        "#;
+
+        // Off: loads, and the unexpanded placeholder is inert because nothing reads it.
+        let cfg = layered(base, "[features.llm]\napi = false\n").unwrap();
+        assert!(cfg.llm.all_providers().is_empty());
+
+        // On: the unset key is still a hard failure, exactly as before. Disabling a feature
+        // must not become a way to smuggle a broken reference past the loader.
+        let err = layered(base, "[features.llm]\napi = true\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOPE_NOT_SET_ANYWHERE"), "{err}");
+    }
+
+    /// The skip is a key-path prefix, so it has to cover the array elements under it without
+    /// also swallowing a sibling that merely starts with the same letters.
+    #[test]
+    fn skipping_matches_whole_path_segments() {
+        let skip = ["llm.providers"];
+        assert!(is_skipped("llm.providers", &skip));
+        assert!(is_skipped("llm.providers[0].api_key", &skip));
+        assert!(!is_skipped("llm.prompts[0].file", &skip));
+        assert!(!is_skipped("llm.providers_extra", &skip));
+    }
+
+    /// `[features.llm]` is a different section from `[llm]`, and the gates all resolve inside
+    /// `LlmConfig` — so the loader has to hand it over, or every flag silently reads as on.
+    #[test]
+    fn load_hands_llm_features_to_the_llm_config() {
+        let cfg = load_files(&[(
+            "config.toml",
+            Some("[features.llm]\napi = false\ntmux = false\n"),
+        )])
+        .unwrap();
+        assert!(!cfg.llm.features.api);
+        assert!(!cfg.llm.features.tmux);
+        assert!(cfg.llm.features.enabled); // untouched flags keep their default
+    }
+
     // --- ${ENV} expansion -------------------------------------------------------------
     //
     // Driven through `expand_env`'s injected lookup rather than the real environment: these
@@ -691,7 +1168,7 @@ mod tests {
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| v.to_string())
         };
-        expand_env(&mut value, "storage.db_path", &lookup)?;
+        expand_env(&mut value, "storage.db_path", &[], &lookup)?;
         Ok(value.as_str().unwrap().to_string())
     }
 
@@ -765,13 +1242,22 @@ mod tests {
                 cwd: Some("~".into()),
             }],
             theme: ThemeConfig::default(),
+            features: Features::default(),
             tui: TuiConfig {
                 icons: Icons {
                     apps: [("zed".to_string(), "z".to_string())].into_iter().collect(),
                     fallback: Some(String::new()),
                 },
+                tabs: vec![Tab {
+                    id: "urls".into(),
+                    label: Some("🔗 urls".into()),
+                    categories: Some("url".into()),
+                    by_host: Some(true),
+                    enabled: Some(true),
+                }],
             },
             llm: crate::llm::LlmConfig {
+                default_harness: Some("h".into()),
                 harnesses: vec![crate::llm::Harness {
                     id: "h".into(),
                     label: Some("H".into()),

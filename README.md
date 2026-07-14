@@ -229,14 +229,17 @@ timeout_secs    = 120
 # Harnesses are argv templates — adding one is config-only. Without a
 # {prompt} placeholder the composed prompt is piped to stdin (keeps
 # clipboard content out of `ps`); with one it's substituted per-element.
-# "claude" (claude -p) and "opencode" (opencode run {prompt}) are built in;
-# same-id entries override them.
-#[[llm.harnesses]]
-#id = "hermes"
-#argv = ["hermes", "--prompt", "{prompt}"]
-#argv_tmux = ["hermes"]         # alternate argv for interactive tmux runs;
-                                # builtin claude uses `claude` (interactive)
-                                # instead of `claude -p` (print-and-exit)
+#
+# There are NO built-in harnesses. `clipborg init` probes $PATH and writes
+# the ones you actually have into this file; this list is then the whole
+# list, and deleting a block removes that harness for good. Which CLIs
+# exist and what they're called goes stale too fast to bake into a binary.
+[[llm.harnesses]]
+id = "claude"
+argv = ["claude", "-p"]
+argv_tmux = ["claude"]          # alternate argv for interactive tmux runs:
+                                # `claude -p` prints once and exits, which
+                                # would kill the session it was opened in
 
 # Prompt files are markdown; a {content} placeholder is substituted in
 # place, otherwise the entry content is appended after a `---` separator.

@@ -46,6 +46,34 @@ max_file_entries = 10
 # Re-copying the same content within this window bumps the existing entry's use count
 # instead of creating a duplicate.
 dedup_window_secs = 5
+# Which kinds the daemon ingests at all. Off means never captured, not hidden.
+text = true
+images = true
+files = true
+
+# ── Features ──────────────────────────────────────────────────────────────────────────
+# What clipborg can *do*. These are capabilities, so they are global: both the TUI and the
+# quickshell dialog honour them (the dialog reads them over IPC, since it never sees this
+# file). How a front-end chooses to *draw* something is its own business — the terminal's
+# presentation knobs are under [tui], and the dialog's live in its QML.
+#
+# Turning something off is subtractive, never an error: config for a disabled feature is
+# ignored, not rejected. That is what lets one committed base config describe every machine
+# while config.local.toml switches off whatever *this* machine lacks.
+[features]
+registers = true             # vim/nvim register ingest (the TUI's `R` popup, the dialog's tab)
+pinning = true
+actions = true               # the action menu; off ignores every [[actions]]
+filters = true               # off ignores [filters] entirely
+
+[features.llm]
+enabled = true               # master switch: off hides every LLM affordance everywhere
+harnesses = true             # subprocess backends ([[llm.harnesses]])
+api = true                   # HTTPS providers ([[llm.providers]])
+tmux = true                  # the tmux mode; off degrades a tmux prompt to capture
+foreground = true            # the foreground mode; same degrade
+edit_before_send = true      # honour a prompt's edit_before_send
+backend_picker = true        # off: a prompt always runs on the backend it configures
 
 [filters]
 # Never capture from these apps (matched on app_id/class), or when the content or the
@@ -61,7 +89,28 @@ warm_base = true
 pin_accent = true
 
 # ── TUI ───────────────────────────────────────────────────────────────────────────────
-# Terminal-front-end settings. The quickshell dialog (and any future GUI) ignores these.
+# Terminal-front-end settings: what the terminal *draws*. The quickshell dialog (and any
+# future GUI) ignores every key under [tui] — it has its own presentation, in its own QML.
+# Only [features] and the other global sections are shared between the two.
+
+# The content-type tab bar. Eight tabs are built in (all, text, code, urls, images, files,
+# colors, emails); entries here override them by `id`, and a new `id` appends a tab. Every
+# field but `id` is optional, so changing one thing doesn't mean restating the tab.
+#
+# There is no registers tab here: the terminal reaches live nvim registers with `R`, which
+# draws nothing like a clipboard list. (The dialog does show them as a tab. Both are gated
+# on [features] registers — the capability is shared, the presentation isn't.)
+[[tui.tabs]]
+id = "urls"
+label = "🔗 urls"            # unset = the builtin's label (or the id, for a new tab)
+categories = "url"           # comma-list of entry categories; "" = all of them
+by_host = true               # group this tab's entries by hostname
+enabled = true               # false removes the tab
+
+# Drop a tab you don't want, without restating it:
+# [[tui.tabs]]
+# id = "colors"
+# enabled = false
 
 [tui.icons]
 # Nerd Font glyph shown per source app in the list — on the row in flat view, on the app
@@ -95,7 +144,9 @@ cwd = "~"                    # working dir for the spawn; unset = clipborg's cwd
 
 # ── LLM prompts (Ctrl+L) ──────────────────────────────────────────────────────────────
 [llm]
-default_harness = "claude"   # harness used when a prompt doesn't pin one
+default_harness = "claude"   # harness used when a prompt doesn't pin one.
+                             # Unset = the first [[llm.harnesses]] below, so with only one
+                             # configured there is no need to name it twice.
 copy_result = true           # copy the harness output to the clipboard
 insert_result = false        # also store it as a new entry. Off by default: capture-mode
                              # output is shown in a result dialog to review first (`i`
@@ -106,16 +157,31 @@ mode = "capture"             # capture:    run the harness, grab stdout, route p
                              # foreground: harness takes over the terminal, no capture
                              #             (TUI/CLI only — rejected over IPC)
 
-# Harnesses are argv templates, so adding one is config-only. "claude" and "opencode" are
-# built in; a same-id entry overrides them.
+# Harnesses are argv templates, so adding one is config-only — and there are **no built-in
+# harnesses**. clipborg knows about exactly the CLIs you list here; delete a block and that
+# harness is gone. (`clipborg init` probes $PATH and writes the ones you actually have.)
+#
+# Which CLIs exist and what they're called is precisely the knowledge that goes stale a
+# release later, so it lives in your config where you can see it, not baked into the binary.
+[[llm.harnesses]]
+id = "claude"
+label = "Claude CLI"
+# Without a {prompt} placeholder the composed prompt is piped to stdin, which keeps
+# clipboard content out of `ps`. With one, it's substituted per-element.
+argv = ["claude", "-p"]
+# argv when run in tmux mode; unset = `argv`. Needed here because `claude -p` prints once
+# and exits, which would kill the interactive session the moment it opened.
+argv_tmux = ["claude"]
+
+[[llm.harnesses]]
+id = "opencode"
+label = "opencode"
+argv = ["opencode", "run", "{prompt}"]
+
 [[llm.harnesses]]
 id = "claude-web"
 label = "Claude (web fetch)"                       # menu label; unset = id
-# Without a {prompt} placeholder the composed prompt is piped to stdin, which keeps
-# clipboard content out of `ps`. With one, it's substituted per-element.
 argv = ["claude", "-p", "--allowedTools", "WebFetch"]
-# argv when run in tmux mode; unset = `argv`. Useful when the interactive invocation
-# differs from the headless one.
 argv_tmux = ["claude", "--allowedTools", "WebFetch"]
 
 # Providers are the other kind of backend: an HTTPS endpoint instead of a subprocess. Use

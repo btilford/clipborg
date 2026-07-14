@@ -42,8 +42,20 @@ pub enum LlmMode {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
-    /// Harness used when a prompt doesn't name one.
-    pub default_harness: String,
+    /// Which of this section's capabilities are switched on. Not a `[llm]` key — it is
+    /// `[features.llm]`, copied in by `Config::load_layered` after both are deserialized.
+    ///
+    /// Carried *here*, rather than passed to each method, because every gate belongs at the
+    /// one place that resolves the thing being gated: `backends()` must not offer a disabled
+    /// backend, `effective_mode()` must not return a disabled mode. Threading a `&Features`
+    /// through the TUI's `App`, the IPC handlers and the CLI would put the same decision in
+    /// fifteen call sites and rely on all fifteen remembering it.
+    ///
+    /// Defaults to all-on, so an `LlmConfig` built directly (tests) behaves as it always did.
+    #[serde(skip)]
+    pub features: crate::config::LlmFeatures,
+    /// Harness used when a prompt doesn't name one. Unset = the first configured harness.
+    pub default_harness: Option<String>,
     /// Copy the harness output back to the clipboard (capture mode).
     pub copy_result: bool,
     /// Insert the harness output as a new entry, source = "llm" (capture mode).
@@ -230,7 +242,7 @@ impl LlmConfig {
                 id: h.id,
             })
             .collect();
-        for provider in &self.providers {
+        for provider in self.all_providers() {
             // Network-free: whatever the provider lists in config, or whatever a
             // discovery refresh has already cached. A discover provider nobody has
             // reached yet contributes only its pinned `model`, if it has one —
@@ -262,7 +274,12 @@ impl LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            default_harness: "claude".into(),
+            features: crate::config::LlmFeatures::default(),
+            // No vendor default. clipborg ships no harness list: which CLIs exist, and what
+            // they're called, is exactly the kind of knowledge that is stale a release later.
+            // `clipborg init` probes `$PATH` and *writes* the harnesses it finds into config,
+            // where they are visible and deletable — see PLAN-config-features.md.
+            default_harness: None,
             copy_result: true,
             // Auto-insert defaults to off: capture-mode output is shown in the
             // TUI result dialog for the user to review before it lands in the
@@ -332,38 +349,17 @@ pub struct Prompt {
     pub insert_result: Option<bool>,
 }
 
-fn builtin_harnesses() -> Vec<Harness> {
-    vec![
-        Harness {
-            id: "claude".into(),
-            label: Some("Claude CLI".into()),
-            argv: vec!["claude".into(), "-p".into()],
-            // `claude "<prompt>"` opens an interactive session seeded with the
-            // prompt; `claude -p` would print once and kill the tmux session.
-            argv_tmux: Some(vec!["claude".into()]),
-        },
-        Harness {
-            id: "opencode".into(),
-            label: Some("opencode".into()),
-            argv: vec!["opencode".into(), "run".into(), "{prompt}".into()],
-            argv_tmux: None,
-        },
-    ]
-}
-
 impl LlmConfig {
-    /// Built-in harnesses with `[[llm.harnesses]]` overrides/additions merged
-    /// in by id, mirroring `actions::merged_actions`.
+    /// The harnesses this config declares — nothing more. There is deliberately no builtin
+    /// table to merge over: a harness clipborg didn't ship can't be shadowed by one it did,
+    /// and deleting a `[[llm.harnesses]]` block actually removes the harness.
+    ///
+    /// Empty when harnesses are switched off, so no caller can offer one.
     pub fn all_harnesses(&self) -> Vec<Harness> {
-        let mut harnesses = builtin_harnesses();
-        for u in &self.harnesses {
-            if let Some(existing) = harnesses.iter_mut().find(|h| h.id == u.id) {
-                *existing = u.clone();
-            } else {
-                harnesses.push(u.clone());
-            }
+        if !self.features.enabled || !self.features.harnesses {
+            return Vec::new();
         }
-        harnesses
+        self.harnesses.clone()
     }
 
     pub fn harness(&self, id: &str) -> Result<Harness> {
@@ -373,6 +369,14 @@ impl LlmConfig {
             .with_context(|| format!("no such llm harness: {id}"))
     }
 
+    /// The providers this config declares, or none when the api backend is off.
+    pub fn all_providers(&self) -> &[Provider] {
+        if !self.features.enabled || !self.features.api {
+            return &[];
+        }
+        &self.providers
+    }
+
     pub fn prompt(&self, id: &str) -> Result<&Prompt> {
         self.prompts
             .iter()
@@ -380,11 +384,36 @@ impl LlmConfig {
             .with_context(|| format!("no such llm prompt: {id}"))
     }
 
+    /// Whether a mode may be used at all. `Capture` is not switchable: it is what a run
+    /// degrades *to*, so there has to be one mode that is always there.
+    pub fn mode_enabled(&self, mode: LlmMode) -> bool {
+        match mode {
+            LlmMode::Capture => true,
+            LlmMode::Tmux => self.features.tmux,
+            LlmMode::Foreground => self.features.foreground,
+        }
+    }
+
     /// Resolve the mode a run should use: an explicit prompt pin wins over
     /// both the runtime `requested` override and the global default; the
     /// runtime override wins over the default.
+    ///
+    /// A mode that has been switched off degrades to `Capture` rather than failing the run —
+    /// disabling is subtractive, and a base config that pins a prompt to `tmux` must still
+    /// work on the machine whose local layer turned tmux off.
     pub fn effective_mode(&self, prompt: &Prompt, requested: Option<LlmMode>) -> LlmMode {
-        prompt.mode.or(requested).unwrap_or(self.mode)
+        let mode = prompt.mode.or(requested).unwrap_or(self.mode);
+        if self.mode_enabled(mode) {
+            mode
+        } else {
+            LlmMode::Capture
+        }
+    }
+
+    /// Whether the composed prompt should be opened in `$EDITOR` first: the prompt asks for
+    /// it *and* the feature is on.
+    pub fn effective_edit_before_send(&self, prompt: &Prompt) -> bool {
+        prompt.edit_before_send && self.features.edit_before_send
     }
 
     /// True when a runtime request conflicts with a prompt's pinned mode
@@ -393,17 +422,28 @@ impl LlmConfig {
         prompt.mode.is_some_and(|m| m != requested)
     }
 
-    /// Resolve the harness a run should use: explicit override > prompt's
-    /// configured harness > `default_harness`.
+    /// Resolve the harness a run should use: explicit override > prompt's configured harness >
+    /// `default_harness` > the first harness configured.
+    ///
+    /// Falling back to "the first one" rather than to a baked-in id is what lets
+    /// `default_harness` go unset: with one harness configured there is nothing to choose
+    /// between, and making the user name it twice buys nothing.
     pub fn effective_harness(&self, prompt: &Prompt, override_id: Option<&str>) -> Result<Harness> {
-        let id = override_id
+        match override_id
             .or(prompt.harness.as_deref())
-            .unwrap_or(&self.default_harness);
-        self.harness(id)
+            .or(self.default_harness.as_deref())
+        {
+            Some(id) => self.harness(id),
+            None => self
+                .all_harnesses()
+                .into_iter()
+                .next()
+                .context("no llm harness is configured (run `clipborg init` to detect them)"),
+        }
     }
 
     pub fn provider(&self, id: &str) -> Result<&Provider> {
-        self.providers
+        self.all_providers()
             .iter()
             .find(|p| p.id == id)
             .with_context(|| format!("no such llm provider: {id}"))
@@ -479,7 +519,7 @@ impl LlmConfig {
     /// picker until it answers.
     pub fn refresh_discovered(&self) {
         let timeout = Duration::from_secs(self.timeout_secs);
-        for provider in self.providers.iter().filter(|p| p.discover) {
+        for provider in self.all_providers().iter().filter(|p| p.discover) {
             match provider.refresh_models(timeout) {
                 // The provider id and the count, never a key and never a model
                 // list the user didn't ask to see.
@@ -520,9 +560,19 @@ impl LlmConfig {
     /// Everything about `[llm]` that serde can't express, checked once at load
     /// so a broken reference surfaces on startup rather than on the keypress
     /// that would have used it.
+    ///
+    /// Checks are skipped for whatever is switched off. This is the "subtractive, not an
+    /// error" rule at its load-bearing point: a committed base config can name providers and
+    /// api prompts for every machine, and the laptop whose local layer sets
+    /// `[features.llm] api = false` still loads it — the api config is ignored, not rejected.
+    /// Validating it anyway would cap the shared base at the least-capable machine.
     pub fn validate(&self) -> Result<()> {
-        for (i, p) in self.providers.iter().enumerate() {
-            if self.providers[..i].iter().any(|q| q.id == p.id) {
+        if !self.features.enabled {
+            return Ok(());
+        }
+        let providers = self.all_providers();
+        for (i, p) in providers.iter().enumerate() {
+            if providers[..i].iter().any(|q| q.id == p.id) {
                 bail!("duplicate llm provider id: {}", p.id);
             }
             if p.api_key.is_empty() {
@@ -555,8 +605,15 @@ impl LlmConfig {
                     prompt.id
                 );
             }
-            self.check_api_spec(spec)
-                .with_context(|| format!("llm prompt {}", prompt.id))?;
+            // The two checks above are about the prompt contradicting *itself*, so they hold
+            // whatever is switched on. This one resolves the spec against the providers, and
+            // with the api backend off there are none to resolve against — the prompt is
+            // simply not offered. Checking anyway would turn "this machine has no API keys"
+            // into a startup failure.
+            if self.features.api {
+                self.check_api_spec(spec)
+                    .with_context(|| format!("llm prompt {}", prompt.id))?;
+            }
         }
         Ok(())
     }
@@ -570,11 +627,28 @@ impl LlmConfig {
     }
 
     /// Prompts whose `categories` match this entry's category, in config order.
+    ///
+    /// A prompt whose backend has been switched off is not offered: an `api = "anthropic"`
+    /// prompt with `[features.llm] api = false` has nothing to run on, and listing it would
+    /// only be a menu entry that errors when chosen.
     pub fn prompts_for(&self, entry: &Entry) -> Vec<&Prompt> {
+        if !self.features.enabled {
+            return Vec::new();
+        }
         self.prompts
             .iter()
             .filter(|p| crate::actions::category_matches(&p.categories, &entry.category))
+            .filter(|p| self.prompt_is_runnable(p))
             .collect()
+    }
+
+    /// Whether some backend exists for this prompt right now. An `api` prompt needs the api
+    /// backend; anything else runs on a harness, so it needs at least one harness to exist.
+    fn prompt_is_runnable(&self, prompt: &Prompt) -> bool {
+        if prompt.api.is_some() {
+            return self.features.api;
+        }
+        !self.all_harnesses().is_empty()
     }
 }
 
@@ -1084,9 +1158,21 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// A harness to run on. Every test that resolves a backend needs one now: clipborg ships
+    /// no harnesses, so a config that declares none can't run a non-api prompt at all.
+    fn harness(id: &str) -> Harness {
+        Harness {
+            id: id.into(),
+            label: Some(id.into()),
+            argv: vec![id.into()],
+            argv_tmux: None,
+        }
+    }
+
     #[test]
     fn prompts_filter_by_category() {
         let cfg = LlmConfig {
+            harnesses: vec![harness("claude")],
             prompts: vec![
                 Prompt {
                     id: "all".into(),
@@ -1210,7 +1296,11 @@ mod tests {
 
     #[test]
     fn effective_harness_precedence() {
-        let cfg = LlmConfig::default();
+        let cfg = LlmConfig {
+            harnesses: vec![harness("claude"), harness("opencode")],
+            default_harness: Some("claude".into()),
+            ..Default::default()
+        };
         // no override, no prompt harness -> default_harness
         let p = prompt_with(None);
         assert_eq!(cfg.effective_harness(&p, None).unwrap().id, "claude");
@@ -1224,6 +1314,47 @@ mod tests {
         );
         // unknown id errors
         assert!(cfg.effective_harness(&p, Some("nope")).is_err());
+    }
+
+    /// With one harness configured there is nothing to choose between, so naming it in
+    /// `default_harness` as well would be pure ceremony.
+    #[test]
+    fn an_unset_default_harness_falls_back_to_the_first_configured() {
+        let cfg = LlmConfig {
+            harnesses: vec![harness("opencode"), harness("claude")],
+            default_harness: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_harness(&prompt_with(None), None).unwrap().id,
+            "opencode"
+        );
+    }
+
+    /// The point of the whole exercise: clipborg knows no harness it wasn't told about. A
+    /// config that lists none has none — there is no builtin `claude` waiting behind it.
+    #[test]
+    fn no_harness_is_builtin() {
+        let cfg = LlmConfig::default();
+        assert!(cfg.all_harnesses().is_empty());
+        assert!(cfg.harness("claude").is_err());
+        assert!(cfg.effective_harness(&prompt_with(None), None).is_err());
+    }
+
+    /// Deleting a harness from config actually removes it, rather than unmasking a builtin of
+    /// the same id.
+    #[test]
+    fn harnesses_are_exactly_what_config_lists() {
+        let cfg = LlmConfig {
+            harnesses: vec![Harness {
+                argv: vec!["my-claude".into()],
+                ..harness("claude")
+            }],
+            ..Default::default()
+        };
+        assert_eq!(cfg.harness("claude").unwrap().argv, vec!["my-claude"]);
+        assert_eq!(cfg.all_harnesses().len(), 1);
+        assert!(cfg.harness("opencode").is_err());
     }
 
     #[test]
@@ -1281,6 +1412,7 @@ mod tests {
     #[test]
     fn api_prompt_resolves_to_the_api_backend() {
         let cfg = LlmConfig {
+            harnesses: vec![harness("claude")],
             providers: vec![provider("anthropic")],
             prompts: vec![api_prompt("anthropic")],
             ..Default::default()
@@ -1438,19 +1570,119 @@ mod tests {
         assert!(LlmConfig::default().validate().is_ok());
     }
 
+    // --- features ------------------------------------------------------------------------
+    //
+    // The rule under test throughout: disabling is *subtractive*. A config that names a
+    // disabled thing still loads; the thing is simply not offered.
+
+    fn featured(features: crate::config::LlmFeatures) -> LlmConfig {
+        LlmConfig {
+            features,
+            harnesses: vec![harness("claude")],
+            providers: vec![provider("anthropic")],
+            prompts: vec![
+                Prompt {
+                    id: "harness-prompt".into(),
+                    ..prompt_with(None)
+                },
+                Prompt {
+                    id: "api-prompt".into(),
+                    ..api_prompt("anthropic")
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn offered(cfg: &LlmConfig) -> Vec<String> {
+        cfg.prompts_for(&entry("text", "x"))
+            .iter()
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
     #[test]
-    fn user_harness_overrides_builtin() {
+    fn disabling_a_backend_hides_its_prompts_but_still_loads() {
+        let no_api = featured(crate::config::LlmFeatures {
+            api: false,
+            ..Default::default()
+        });
+        // The `[[llm.providers]]` and the api prompt are still *in* the config...
+        no_api.validate().unwrap();
+        // ...they are just not on offer, and no api backend can be picked.
+        assert_eq!(offered(&no_api), vec!["harness-prompt"]);
+        assert!(no_api.provider("anthropic").is_err());
+        assert!(
+            !no_api
+                .backends()
+                .iter()
+                .any(|b| matches!(b, BackendRef::Api { .. }))
+        );
+
+        let no_harness = featured(crate::config::LlmFeatures {
+            harnesses: false,
+            ..Default::default()
+        });
+        no_harness.validate().unwrap();
+        assert_eq!(offered(&no_harness), vec!["api-prompt"]);
+        assert!(no_harness.all_harnesses().is_empty());
+    }
+
+    /// The master switch outranks the sub-flags: nothing is offered, whatever they say.
+    #[test]
+    fn disabling_llm_entirely_offers_nothing() {
+        let off = featured(crate::config::LlmFeatures {
+            enabled: false,
+            ..Default::default()
+        });
+        off.validate().unwrap();
+        assert!(offered(&off).is_empty());
+        assert!(off.backends().is_empty());
+    }
+
+    /// A base config that pins a prompt to tmux must still run on the machine whose local
+    /// layer switched tmux off — it degrades to capture rather than failing the run.
+    #[test]
+    fn a_disabled_mode_degrades_to_capture() {
         let cfg = LlmConfig {
-            harnesses: vec![Harness {
-                id: "claude".into(),
-                label: None,
-                argv: vec!["my-claude".into()],
-                argv_tmux: None,
-            }],
+            features: crate::config::LlmFeatures {
+                tmux: false,
+                ..Default::default()
+            },
+            harnesses: vec![harness("claude")],
             ..Default::default()
         };
-        assert_eq!(cfg.harness("claude").unwrap().argv, vec!["my-claude"]);
-        assert!(cfg.harness("opencode").is_ok()); // builtin still present
-        assert!(cfg.harness("nope").is_err());
+        let pinned = Prompt {
+            mode: Some(LlmMode::Tmux),
+            ..prompt_with(None)
+        };
+        assert_eq!(cfg.effective_mode(&pinned, None), LlmMode::Capture);
+        assert_eq!(
+            cfg.effective_mode(&prompt_with(None), Some(LlmMode::Tmux)),
+            LlmMode::Capture
+        );
+        assert!(!cfg.mode_enabled(LlmMode::Tmux));
+        // Capture is not switchable — a run has to degrade *to* something.
+        assert!(cfg.mode_enabled(LlmMode::Capture));
+    }
+
+    #[test]
+    fn edit_before_send_needs_both_the_prompt_and_the_feature() {
+        let prompt = Prompt {
+            edit_before_send: true,
+            ..prompt_with(None)
+        };
+        let on = LlmConfig::default();
+        assert!(on.effective_edit_before_send(&prompt));
+
+        let off = LlmConfig {
+            features: crate::config::LlmFeatures {
+                edit_before_send: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!off.effective_edit_before_send(&prompt));
+        assert!(!on.effective_edit_before_send(&prompt_with(None)));
     }
 }

@@ -76,11 +76,31 @@ PanelWindow {
     property string query: ""
     property var results: []
 
+    // ---- what clipborg can do (the `config` op) ----
+    //
+    // Fetched once on connect. This is the *only* config the dialog reads, and it is
+    // deliberately capability-only: what's switched on, not how anything looks. The
+    // terminal's `[tui]` section — its tab bar, its glyph table — is none of our business,
+    // and reading it is what would drag the two front-ends back into lockstep drift.
+    //
+    // Defaults are all-on so the dialog is fully functional in the window between opening
+    // the socket and the answer landing.
+    property var features: ({
+        registers: true,
+        pinning: true,
+        actions: true,
+        filters: true,
+        llm: { enabled: true, harnesses: true, api: true, tmux: true, foreground: true, edit_before_send: true, backend_picker: true }
+    })
+    readonly property bool llmEnabled: root.features.llm && root.features.llm.enabled
+
     // ---- content-type tabs (Alt+[ / Alt+] / Alt+1-9, or click) ----
     //
-    // This table mirrors the TUI's `TABS` (src/tui/mod.rs): same order, same category
-    // lists. The two front-ends are the same tool wearing different clothes, so a tab that
-    // exists in one exists in the other — adding a tab means adding it to both.
+    // The dialog's own tab bar. It is *not* a copy of the TUI's: presentation is each
+    // front-end's own call, and the two genuinely differ — the terminal reaches nvim
+    // registers through an `R` popup because they render nothing like a clipboard list,
+    // while here they are a tab. What the two must agree on is `[features]`, which is why
+    // the registers tab below is gated on the capability rather than hardcoded in.
     //
     // `categories` is a comma-list the daemon's `list` op matches with `category IN (...)`.
     // Some tabs span several: "images" means a pasted bitmap *and* a path to an image file,
@@ -88,7 +108,7 @@ PanelWindow {
     //
     // The registers tab is the odd one out: nvim registers are not clipboard entries and
     // never will be, so it queries a different op entirely (see runQuery).
-    readonly property var tabs: [
+    readonly property var allTabs: [
         { label: "all",         categories: "",                 byHost: false, registers: false },
         { label: "📝 text",     categories: "text",             byHost: false, registers: false },
         { label: "💻 code",     categories: "code",             byHost: false, registers: false },
@@ -99,8 +119,9 @@ PanelWindow {
         { label: "✉ emails",    categories: "email",            byHost: false, registers: false },
         { label: "⌨ registers", categories: "",                 byHost: false, registers: true }
     ]
+    readonly property var tabs: root.allTabs.filter(t => !t.registers || root.features.registers)
     property int tabIndex: 0
-    readonly property var tab: root.tabs[root.tabIndex]
+    readonly property var tab: root.tabs[Math.min(root.tabIndex, root.tabs.length - 1)]
 
     function switchTab(i) {
         if (i < 0 || i >= root.tabs.length || i === root.tabIndex)
@@ -253,7 +274,14 @@ PanelWindow {
                 root.reqQueue = [];
                 socketRespawn.restart();
             }
-            onConnectedChanged: if (connected && root.visible) root.runQuery()
+            onConnectedChanged: {
+                if (connected) {
+                    // Capabilities first: the answer decides which affordances exist at all.
+                    root.sendReq({ kind: "config" }, { op: "config" });
+                    if (root.visible)
+                        root.runQuery();
+                }
+            }
             parser: SplitParser {
                 splitMarker: "\n"
                 onRead: function (line) {
@@ -266,7 +294,10 @@ PanelWindow {
                 } catch (e) {
                     return;
                 }
-                if (desc.kind === "list") {
+                if (desc.kind === "config") {
+                    if (msg.features)
+                        root.features = msg.features;
+                } else if (desc.kind === "list") {
                     root.clipData = msg.entries || [];
                     root.rebuild();
                 } else if (desc.kind === "registers") {
@@ -1138,10 +1169,12 @@ PanelWindow {
                             } else if (e.key === Qt.Key_T) {
                                 // background tmux session — the answer lands in the
                                 // session, not here
-                                if (p)
+                                if (p && root.features.llm.tmux)
                                     root.runLlm(p.id, p.label, "tmux", null);
                             } else if (e.key === Qt.Key_H) {
-                                if (p)
+                                // No picker when the backend override is off: the prompt runs
+                                // on the backend it configures, and nothing else is offered.
+                                if (p && root.features.llm.backend_picker)
                                     root.openLlmBackend(p.id, p.label, "");
                             }
                             e.accepted = true;
@@ -1337,7 +1370,7 @@ PanelWindow {
                             e.accepted = true;
                         } else if (e.key === Qt.Key_P && (e.modifiers & Qt.AltModifier)) {
                             const item = root.results[list.currentIndex];
-                            if (item && item.kind === "clip") {
+                            if (root.features.pinning && item && item.kind === "clip") {
                                 root.pinPickerFor = item;
                                 root.pinPickerIndex = Math.max(0, root.pinModes.indexOf(item.pin_mode || "none"));
                                 root.pinPickerOpen = true;
@@ -1345,12 +1378,12 @@ PanelWindow {
                             e.accepted = true;
                         } else if (e.key === Qt.Key_A && (e.modifiers & Qt.ControlModifier)) {
                             const item = root.results[list.currentIndex];
-                            if (item && item.kind === "clip")
+                            if (root.features.actions && item && item.kind === "clip")
                                 root.openActions(item.id);
                             e.accepted = true;
                         } else if (e.key === Qt.Key_L && (e.modifiers & Qt.ControlModifier)) {
                             const item = root.results[list.currentIndex];
-                            if (item && item.kind === "clip")
+                            if (root.llmEnabled && item && item.kind === "clip")
                                 root.openLlm(item.id);
                             e.accepted = true;
                         }
