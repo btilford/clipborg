@@ -18,12 +18,16 @@
 //!    first, and a password is never read at all — no bytes, and no alert for a clip we were
 //!    always going to throw away.
 
+mod titles;
+
+pub use titles::warn_if_titles_unavailable;
+
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use objc2::rc::Retained;
 use objc2_app_kit::{NSPasteboard, NSWorkspace};
 use objc2_foundation::NSString;
-use objc2::rc::Retained;
 use tracing::warn;
 
 use crate::platform::{ClipboardWatcher, Hints, Selection};
@@ -143,13 +147,18 @@ impl MacSelection {
         Self {
             pasteboard: pasteboard.clone(),
             change,
-            mimes: types.iter().filter_map(|t| mime_for_uti(t)).map(String::from).collect(),
+            mimes: types
+                .iter()
+                .filter_map(|t| mime_for_uti(t))
+                .map(String::from)
+                .collect(),
             hints,
             app,
-            // Window titles need the Accessibility permission and are not wired up yet. Empty is
-            // a supported value everywhere above here — the TUI renders `(no title)` and the tree
-            // view groups by app — so this degrades rather than breaks.
-            title: String::new(),
+            // Empty when Accessibility isn't granted, which is a supported value everywhere above
+            // here: the TUI renders `(no title)` and tree view groups by app alone.
+            title: frontmost_pid()
+                .and_then(titles::focused_window_title)
+                .unwrap_or_default(),
         }
     }
 }
@@ -160,6 +169,14 @@ fn frontmost_app() -> String {
         .and_then(|a| a.bundleIdentifier())
         .map(|s| s.to_string())
         .unwrap_or_default()
+}
+
+/// The pid of the frontmost app, which is what the Accessibility API keys off — an `AXUIElement`
+/// is created per process, not per window.
+fn frontmost_pid() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|a| a.processIdentifier())
 }
 
 impl Selection for MacSelection {

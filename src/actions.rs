@@ -18,6 +18,7 @@ use std::process::{Command, Stdio};
 
 use crate::copyback;
 use crate::db::Entry;
+use crate::platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,7 +64,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "open-browser".into(),
             label: "Open in browser".into(),
             categories: vec!["url".into()],
-            template: vec!["xdg-open".into(), "{content}".into()],
+            template: vec![platform::open_command().into(), "{content}".into()],
             mode: Exec,
             cwd: None,
         },
@@ -110,7 +111,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "mailto".into(),
             label: "Open in mail client".into(),
             categories: vec!["email".into()],
-            template: vec!["xdg-open".into(), "mailto:{content}".into()],
+            template: vec![platform::open_command().into(), "mailto:{content}".into()],
             mode: Exec,
             cwd: None,
         },
@@ -119,7 +120,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "open-file".into(),
             label: "Open file".into(),
             categories: vec!["file-path".into()],
-            template: vec!["xdg-open".into(), "{path}".into()],
+            template: vec![platform::open_command().into(), "{path}".into()],
             mode: Exec,
             cwd: None,
         },
@@ -141,7 +142,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "reveal-file".into(),
             label: "Reveal in file manager".into(),
             categories: vec!["file-path".into()],
-            template: vec!["xdg-open".into(), "{dir}".into()],
+            template: vec![platform::open_command().into(), "{dir}".into()],
             mode: Exec,
             cwd: None,
         },
@@ -173,7 +174,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "open-first-file".into(),
             label: "Open first file".into(),
             categories: vec!["files".into()],
-            template: vec!["xdg-open".into(), "{path}".into()],
+            template: vec![platform::open_command().into(), "{path}".into()],
             mode: Exec,
             cwd: None,
         },
@@ -181,7 +182,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "reveal-files-dir".into(),
             label: "Reveal in file manager".into(),
             categories: vec!["files".into()],
-            template: vec!["xdg-open".into(), "{dir}".into()],
+            template: vec![platform::open_command().into(), "{dir}".into()],
             mode: Exec,
             cwd: None,
         },
@@ -206,7 +207,7 @@ pub fn builtin_actions() -> Vec<Action> {
             label: "Web search".into(),
             categories: vec!["text".into()],
             template: vec![
-                "xdg-open".into(),
+                platform::open_command().into(),
                 "https://duckduckgo.com/?q={content_urlenc}".into(),
             ],
             mode: Exec,
@@ -240,7 +241,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "open-image".into(),
             label: "Open in viewer".into(),
             categories: vec!["image".into()],
-            template: vec!["xdg-open".into(), "{path}".into()],
+            template: vec![platform::open_command().into(), "{path}".into()],
             mode: Exec,
             cwd: None,
         },
@@ -248,7 +249,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "reveal-image".into(),
             label: "Reveal in file manager".into(),
             categories: vec!["image".into()],
-            template: vec!["xdg-open".into(), "{dir}".into()],
+            template: vec![platform::open_command().into(), "{dir}".into()],
             mode: Exec,
             cwd: None,
         },

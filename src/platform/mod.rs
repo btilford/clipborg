@@ -24,6 +24,8 @@
 //! poll accelerated by a `CGEventTap` (see `docs/PLAN-macos-capture.md`) — selectable at
 //! runtime by config. That is a real choice at a real call site, which is what a trait is for.
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 
 use crate::config::Config;
@@ -122,7 +124,99 @@ pub fn watcher(_config: &Config) -> Result<wayland::WaylandWatcher> {
 #[cfg(target_os = "macos")]
 pub fn watcher(config: &Config) -> Result<macos::MacWatcher> {
     macos::warn_if_denied();
+    macos::warn_if_titles_unavailable();
     macos::MacWatcher::new(config.capture.poll_interval_ms)
+}
+
+/// The command that hands a file or URL to whatever the desktop thinks should open it.
+///
+/// Only the *builtin* actions go through this. A user who writes `xdg-open` into their own
+/// `[[actions]]` has said what they meant, and gets it.
+pub const fn open_command() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "open"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "xdg-open"
+    }
+}
+
+/// XDG first, platform default second.
+///
+/// `dirs` knows the platform-correct answer (`~/Library/Application Support` on macOS) but on
+/// macOS it *ignores* `XDG_*` — and a person who syncs one set of dotfiles across a Linux box and
+/// a Mac has `XDG_CONFIG_HOME` exported on both. Silently filing their config somewhere they
+/// didn't ask for is the kind of surprise that ends with two divergent configs.
+fn xdg_or(var: &str, fallback: Option<PathBuf>) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or(fallback)
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    xdg_or("XDG_CONFIG_HOME", dirs::config_dir())
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    xdg_or("XDG_DATA_HOME", dirs::data_dir())
+}
+
+/// Where the IPC socket lives. macOS has no runtime dir, so it lands beside the data.
+pub fn runtime_dir() -> Option<PathBuf> {
+    xdg_or(
+        "XDG_RUNTIME_DIR",
+        dirs::runtime_dir().or_else(dirs::data_dir),
+    )
+}
+
+/// Directories that may contain a running Neovim's RPC socket (`nvim.<pid>.0`).
+///
+/// The filename shape is the same on both platforms; only where nvim puts it differs. On Linux
+/// it's flat in `$XDG_RUNTIME_DIR`. On macOS there is no runtime dir, so nvim uses
+/// `$TMPDIR/nvim.<user>/<random>/nvim.<pid>.0` — one directory level deeper, and the `<random>`
+/// segment is why this returns a list rather than a root to scan.
+pub fn nvim_socket_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = std::env::temp_dir();
+        let Ok(entries) = std::fs::read_dir(&tmp) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("nvim."))
+            })
+            .filter_map(|p| std::fs::read_dir(p).ok())
+            .flat_map(|inner| {
+                inner
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        runtime_dir()
+            .or_else(|| Some(PathBuf::from(format!("/run/user/{}", current_uid()))))
+            .into_iter()
+            .collect()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_uid() -> u32 {
+    // SAFETY: getuid() cannot fail and touches no memory we own.
+    unsafe { libc::getuid() }
 }
 
 #[cfg(test)]

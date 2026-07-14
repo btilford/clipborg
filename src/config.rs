@@ -515,19 +515,20 @@ impl CompiledFilters {
 }
 
 fn data_dir() -> Result<PathBuf> {
-    Ok(dirs::data_dir()
-        .context("no XDG data dir")?
+    Ok(crate::platform::data_dir()
+        .context("no data dir")?
         .join("clipborg"))
 }
 
-/// `$CLIPBORG_CONFIG`, else the XDG default. The local layer is always `config.local.toml`
-/// beside whatever this resolves to.
+/// `$CLIPBORG_CONFIG`, else the platform default (which honors `XDG_CONFIG_HOME` even on macOS —
+/// see `platform::config_dir`). The local layer is always `config.local.toml` beside whatever
+/// this resolves to.
 fn base_path() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("CLIPBORG_CONFIG") {
         return Ok(PathBuf::from(p));
     }
-    Ok(dirs::config_dir()
-        .context("no XDG config dir")?
+    Ok(crate::platform::config_dir()
+        .context("no config dir")?
         .join("clipborg/config.toml"))
 }
 

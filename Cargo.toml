@@ -37,3 +37,5 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSWorkspace", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData"] }
+objc2-core-foundation = { version = "0.3", features = ["CFString"] }
+objc2-application-services = { version = "0.3", features = ["AXUIElement", "AXError"] }

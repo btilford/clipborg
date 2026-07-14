@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The daemon's app bundle.
+
+  Not because clipborg wants to be a Mac app — it doesn't, there is no window and no dock icon —
+  but because TCC identity *is* a bundle id. A bare CLI has none, so the pasteboard permission
+  (and the System Settings row the user needs in order to grant it permanently) would attach to
+  whatever launched the daemon: Terminal, or launchd, or nothing coherent. This plist is the
+  cheapest way to be a thing the OS can name.
+
+  LSUIElement is what keeps it a daemon: no dock icon, no menu bar, no app switcher entry.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.clipborg.daemon</string>
+    <key>CFBundleName</key>
+    <string>clipborg</string>
+    <key>CFBundleDisplayName</key>
+    <string>clipborg</string>
+    <key>CFBundleExecutable</key>
+    <string>clipborg-daemon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+
+    <!-- A daemon, not an app: no dock icon, no menu bar, no app-switcher entry. -->
+    <key>LSUIElement</key>
+    <true/>
+
+    <!-- Shown in the Accessibility prompt. The user is being asked to hand a clipboard manager
+         the ability to read window titles, and deserves to be told that's all it's for. -->
+    <key>NSAccessibilityUsageDescription</key>
+    <string>clipborg reads the title of the focused window so it can tell you where a clip came from. Without this, clips are still captured — they are simply labelled by app instead of by window.</string>
+</dict>
+</plist>
