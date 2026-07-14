@@ -8,6 +8,10 @@
 #
 # The canonical repo is GitLab; this file exists because GitHub is where the free macOS runners
 # are. Mirror, don't migrate.
+#
+# DORMANT: there is no GitHub mirror yet, and there won't be until clipborg is ready to be
+# published there. Until then this file runs nowhere and the macOS backend is defended only by
+# scripts/check-macos.sh, which proves it compiles and nothing more.
 name: ci
 
 on:
