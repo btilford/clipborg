@@ -1663,7 +1663,7 @@ PanelWindow {
                             anchors.fill: parent
                             onClicked: {
                                 list.currentIndex = index;
-                                if (modelData.kind === "header-app" || modelData.kind === "header-window") {
+                                if (root.isHeader(modelData)) {
                                     if (modelData.collapsed)
                                         root.expandOrInto();
                                     else
