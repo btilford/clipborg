@@ -50,6 +50,12 @@ dedup_window_secs = 5
 text = true
 images = true
 files = true
+# macOS only, and it really is a poll: NSPasteboard has no change notification of any kind, so
+# the daemon asks the pasteboard's changeCount on a timer. (Wayland gets a real selection event
+# and ignores this.) Lower notices a clip sooner and is less likely to miss one that gets
+# replaced quickly; higher means fewer wakeups. It's an integer read, not a content read, so
+# neither end of the range is expensive.
+poll_interval_ms = 400
 
 # ── Features ──────────────────────────────────────────────────────────────────────────
 # What clipborg can *do*. These are capabilities, so they are global: both the TUI and the

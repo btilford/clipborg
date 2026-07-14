@@ -265,6 +265,14 @@ pub struct Capture {
     pub text: bool,
     pub images: bool,
     pub files: bool,
+    /// **macOS only, and it really is a poll.** `NSPasteboard` has no change notification —
+    /// none, not a private one — so the daemon asks `changeCount` on a timer. Wayland gets a
+    /// real selection event and ignores this value entirely.
+    ///
+    /// Lower means a clip is noticed sooner and is less likely to be missed if an app replaces
+    /// the clipboard twice in quick succession; higher means fewer wakeups. `changeCount` is an
+    /// integer read, not a content read, so the cost is small either way.
+    pub poll_interval_ms: u64,
 }
 
 impl Default for Capture {
@@ -274,6 +282,7 @@ impl Default for Capture {
             text: true,
             images: true,
             files: true,
+            poll_interval_ms: 400,
         }
     }
 }

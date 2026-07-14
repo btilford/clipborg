@@ -27,7 +27,7 @@ pub fn run(config: &Config) -> Result<()> {
         [],
     )?;
 
-    let mut watcher = platform::watcher()?;
+    let mut watcher = platform::watcher(config)?;
 
     let subs = crate::ipc::Subscribers::new();
     {

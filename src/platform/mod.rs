@@ -26,6 +26,10 @@
 
 use anyhow::Result;
 
+use crate::config::Config;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
@@ -108,9 +112,17 @@ pub trait ClipboardWatcher {
 }
 
 /// Connect to the running platform's clipboard.
+///
+/// Wayland ignores `poll_interval_ms` — it gets a real selection event. macOS has no such luxury.
 #[cfg(target_os = "linux")]
-pub fn watcher() -> Result<wayland::WaylandWatcher> {
+pub fn watcher(_config: &Config) -> Result<wayland::WaylandWatcher> {
     wayland::WaylandWatcher::connect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn watcher(config: &Config) -> Result<macos::MacWatcher> {
+    macos::warn_if_denied();
+    macos::MacWatcher::new(config.capture.poll_interval_ms)
 }
 
 #[cfg(test)]

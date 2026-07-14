@@ -30,3 +30,10 @@ ureq = { version = "3.3.0", features = ["json", "rustls"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31.14"
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+
+# The macOS backend is developed on Linux: `cargo check --target aarch64-apple-darwin` typechecks
+# all of it without an Apple SDK, because checking doesn't link. See docs/PLAN-macos-capture.md.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData"] }
