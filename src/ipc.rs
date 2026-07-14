@@ -309,6 +309,24 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
     };
 
     match op {
+        // What clipborg can *do*, for a front-end that can't read config.toml. The quickshell
+        // dialog calls this once at startup and hides the affordances it gets back as off.
+        //
+        // Deliberately global-only: no `[tui]` key is served here. The dialog draws its own
+        // UI from its own QML — the terminal's tab bar and glyph table are none of its
+        // business, and serving them would only invite the two to drift into each other.
+        "config" => (
+            json!({
+                "features": config.features,
+                "capture": {
+                    "text": config.capture.text,
+                    "images": config.capture.images,
+                    "files": config.capture.files,
+                },
+                "theme": config.theme,
+            }),
+            false,
+        ),
         "list" => {
             let r: ListReq = match serde_json::from_value(req.clone()) {
                 Ok(r) => r,
@@ -405,6 +423,9 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             }
         }
         "pin" => {
+            if !config.features.pinning {
+                return (json!({"error": "pinning is disabled"}), false);
+            }
             let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
             let (Some(id), Some(mode_str)) = (r.id, r.pin_mode) else {
                 return (json!({"error": "missing id/pin_mode"}), false);
@@ -543,7 +564,14 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     Ok(p) => config.llm.default_backend_key(p),
                     Err(e) => return (json!({"error": e.to_string()}), false),
                 },
-                None => config.llm.default_harness.clone(),
+                // No prompt named: the default is what a prompt with no opinion would get —
+                // `default_harness`, or the first harness configured. Empty when none is.
+                None => config
+                    .llm
+                    .default_harness
+                    .clone()
+                    .or_else(|| config.llm.all_harnesses().first().map(|h| h.id.clone()))
+                    .unwrap_or_default(),
             };
             let out: Vec<Value> = config
                 .llm
@@ -573,6 +601,9 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
         // No nvim running is an empty list, not an error: "nothing to show" is the honest
         // answer, and it keeps the caller from having to special-case the common case.
         "registers" => {
+            if !config.features.registers {
+                return (json!({"registers": []}), false);
+            }
             let regs: Vec<Value> = crate::registers::query_live_registers_with_timeout()
                 .into_iter()
                 .map(|(register, content)| {

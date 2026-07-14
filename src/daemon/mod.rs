@@ -184,11 +184,20 @@ fn handle_selection(
         debug!(title, "skipping: title filter");
         return Ok(());
     }
-    let Some(mime) = pick_mime(mimes) else {
+    // Drop the kinds we don't capture *before* choosing a mime, so an offer carrying both an
+    // image and its text fallback still yields the text when images are off. Doing it after
+    // `pick_mime` — which prefers images over text — would discard the whole offer instead.
+    let offered: Vec<String> = mimes
+        .iter()
+        .filter(|m| config.capture.allows_mime(m))
+        .cloned()
+        .collect();
+    let Some(mime) = pick_mime(&offered) else {
         debug!(?mimes, "skipping: no supported mime");
         return Ok(());
     };
 
+    // Nothing of a disabled kind is ever read: the bytes don't enter the process at all.
     let bytes = watch::read_offer(conn, offer, mime)?;
     if bytes.is_empty() {
         return Ok(());
