@@ -1,0 +1,55 @@
+# CI, and specifically: the macOS half of clipborg has never run on a Mac.
+#
+# clipborg is developed on Linux. The macOS backend is written and typechecked here
+# (scripts/check-macos.sh, which uses zig to cross-compile the C deps), but a typecheck is not a
+# test — it does not link, and nothing macOS-specific executes. These runners are the cheapest
+# real Macs available, and they are GUI sessions, not bare shells: `pbcopy` works, so the daemon
+# can be watched actually capturing a clip.
+#
+# The canonical repo is GitLab; this file exists because GitHub is where the free macOS runners
+# are. Mirror, don't migrate.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test
+      - run: cargo clippy --all-targets
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        # 15 is where pasteboard privacy exists (accessBehavior, the alert, "Paste from Other
+        # Apps"); 14 is where it doesn't. Running both is how we find out whether the backend
+        # degrades on an older OS instead of dying on an unrecognized selector — which is exactly
+        # the bug the respondsToSelector guard in warn_if_denied exists to prevent.
+        os: [macos-15, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: What are we actually on
+        run: |
+          sw_vers
+          uname -m
+
+      # The first time this crate has ever been compiled *and linked* for macOS.
+      - run: cargo build
+      - run: cargo test
+
+      - name: Capture smoke test
+        run: ./scripts/smoke-macos.sh

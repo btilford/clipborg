@@ -225,10 +225,28 @@ impl Selection for MacSelection {
 ///
 /// `alwaysDeny` is a state a user can select in System Settings, and a daemon that silently
 /// captures nothing forever is worse than one that says why.
+///
+/// **`accessBehavior` is macOS 15.4+, and `objc2` does not check availability for us.** Calling it
+/// on an older system is not a compile error and not a `None` — it is `doesNotRecognizeSelector:`,
+/// an Objective-C exception, which in Rust is an abort. So ask the object whether it knows the
+/// selector before sending it. Every other call in this backend (`changeCount`, `types`,
+/// `dataForType:`, `clearContents`) predates 10.15 and needs no such guard; this is the only new
+/// API we touch, and the guard is the difference between "runs on an old Mac" and "dies on
+/// launch".
 pub fn warn_if_denied() {
+    use objc2::{msg_send, sel};
     use objc2_app_kit::NSPasteboardAccessBehavior;
+    use objc2_foundation::NSObjectProtocol;
+
     let pb = NSPasteboard::generalPasteboard();
-    if pb.accessBehavior() == NSPasteboardAccessBehavior::AlwaysDeny {
+    if !pb.respondsToSelector(sel!(accessBehavior)) {
+        // Pre-15.4: there is no pasteboard privacy, so there is nothing to be denied. Reads just
+        // work, the way they did for the last twenty years.
+        return;
+    }
+    // SAFETY: guarded by respondsToSelector above; the selector returns an NSInteger-backed enum.
+    let behavior: NSPasteboardAccessBehavior = unsafe { msg_send![&pb, accessBehavior] };
+    if behavior == NSPasteboardAccessBehavior::AlwaysDeny {
         warn!(
             "macOS pasteboard access is set to Deny for clipborg; nothing will be captured. \
              System Settings → Privacy & Security → Paste from Other Apps"
