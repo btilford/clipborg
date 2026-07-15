@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use crate::platform;
+
 /// Display order for the register browser: unnamed first, then the numbered yank/delete
 /// history, then named registers, then the two clipboard-backed registers.
 const REGISTER_ORDER: &[&str] = &[
@@ -17,41 +19,27 @@ const REGISTER_ORDER: &[&str] = &[
 /// per register (39 of them) in favor of one per running nvim instance.
 const QUERY_LUA: &str = r#"luaeval('vim.json.encode((function() local regs={[["]],"0","1","2","3","4","5","6","7","8","9","a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","+","*"} local out={} for _,r in ipairs(regs) do local ok,v=pcall(vim.fn.getreg,r) if ok and v and v~="" then out[r]=v end end return out end)())')"#;
 
-/// Finds Neovim RPC server sockets for currently running instances. Neovim always creates
-/// one of these by default (no `serverstart()` config needed) at
-/// `$XDG_RUNTIME_DIR/nvim.<pid>.0`.
+/// Finds Neovim RPC server sockets for currently running instances. Neovim always creates one of
+/// these by default (no `serverstart()` config needed); the filename is `nvim.<pid>.0` on every
+/// platform, and only the directory it lands in differs — see [`platform::nvim_socket_dirs`].
 fn discover_sockets() -> Vec<PathBuf> {
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{}", current_uid())));
-    let Ok(read_dir) = std::fs::read_dir(&runtime_dir) else {
-        return Vec::new();
-    };
-    let mut sockets: Vec<PathBuf> = read_dir
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("nvim.") && n.ends_with(".0"))
+    let mut sockets: Vec<PathBuf> = platform::nvim_socket_dirs()
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|read_dir| {
+            read_dir
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("nvim.") && n.ends_with(".0"))
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     sockets.sort();
     sockets
-}
-
-// Avoids a `libc` crate dependency just for getuid — read it from `/proc/self/status`
-// instead (Linux-only, matches the rest of this project's target).
-fn current_uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(0)
 }
 
 /// Queries the first live Neovim instance's registers. Returns an empty list (not an error)

@@ -52,6 +52,10 @@ Requires a Wayland compositor with `wlr-data-control` support. Foreign-toplevel
 support is optional — without it, entries are stored without app/title
 attribution.
 
+If you work inside tmux, the title the compositor reports is tmux's
+`set-titles-string`, so all clips share one title unless it names the session —
+see [examples/tmux.conf](examples/tmux.conf).
+
 ## Usage
 
 Run the daemon (add to your compositor's autostart):

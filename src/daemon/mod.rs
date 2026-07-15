@@ -1,60 +1,16 @@
-mod watch;
-mod windows;
+//! The capture loop: platform-neutral.
+//!
+//! Everything OS-specific — how a clipboard change arrives, how content is read, who was
+//! focused — lives behind [`crate::platform`]. What's left here is the part that is the same
+//! everywhere: decide whether to keep a clip, and if so, what to make of it.
 
-use std::collections::HashMap;
-
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use tracing::{debug, info, warn};
-use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle,
-    backend::ObjectId,
-    globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_registry::WlRegistry, wl_seat::WlSeat},
-};
-use wayland_protocols_wlr::data_control::v1::client::{
-    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
-    zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
-};
-use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 
 use crate::categorize;
 use crate::config::{CompiledFilters, Config};
 use crate::db::{self, InsertOutcome, NewEntry};
-
-pub struct State {
-    offers: HashMap<ObjectId, Vec<String>>,
-    pending_selection: Option<ZwlrDataControlOfferV1>,
-    device_finished: bool,
-    toplevels: HashMap<ObjectId, windows::ToplevelInfo>,
-    active_app: String,
-    active_title: String,
-}
-
-impl Dispatch<WlRegistry, GlobalListContents> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as wayland_client::Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlSeat, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlSeat,
-        _: <WlSeat as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
+use crate::platform::{self, ClipboardWatcher, Selection};
 
 pub fn run(config: &Config) -> Result<()> {
     let filters = config.compiled_filters()?;
@@ -71,32 +27,7 @@ pub fn run(config: &Config) -> Result<()> {
         [],
     )?;
 
-    let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
-    let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
-    let qh = queue.handle();
-
-    let seat: WlSeat = globals
-        .bind(&qh, 1..=1, ())
-        .context("no wl_seat advertised")?;
-    let data_manager: ZwlrDataControlManagerV1 = globals
-        .bind(&qh, 1..=2, ())
-        .context("compositor does not support zwlr_data_control_manager_v1 (wlr-data-control)")?;
-    let toplevel_manager: Result<ZwlrForeignToplevelManagerV1, _> = globals.bind(&qh, 1..=3, ());
-    if toplevel_manager.is_err() {
-        warn!(
-            "compositor lacks zwlr_foreign_toplevel_management_v1; entries will have no app/title attribution"
-        );
-    }
-    let _device = data_manager.get_data_device(&seat, &qh, ());
-
-    let mut state = State {
-        offers: HashMap::new(),
-        pending_selection: None,
-        device_finished: false,
-        toplevels: HashMap::new(),
-        active_app: String::new(),
-        active_title: String::new(),
-    };
+    let mut watcher = platform::watcher(config)?;
 
     let subs = crate::ipc::Subscribers::new();
     {
@@ -122,87 +53,93 @@ pub fn run(config: &Config) -> Result<()> {
     info!(db = %db_path.display(), "clipborg daemon started");
 
     loop {
-        queue.blocking_dispatch(&mut state)?;
-        if state.device_finished {
-            bail!("data control device finished (seat gone?)");
-        }
-        if let Some(offer) = state.pending_selection.take() {
-            let mimes = state.offers.remove(&offer.id()).unwrap_or_default();
-            let app = state.active_app.clone();
-            let title = state.active_title.clone();
-            match handle_selection(
-                &conn, &conn_db, config, &filters, &image_dir, &offer, &mimes, &app, &title,
-            ) {
-                Ok(()) => subs.notify_all(),
-                Err(e) => warn!("capture failed: {e:#}"),
-            }
-            offer.destroy();
+        let selection = watcher.next_selection()?;
+        match capture(&selection, &conn_db, config, &filters, &image_dir) {
+            Ok(()) => subs.notify_all(),
+            Err(e) => warn!("capture failed: {e:#}"),
         }
     }
 }
 
-fn pick_mime(mimes: &[String]) -> Option<&str> {
-    if mimes.iter().any(|m| m == "text/uri-list") {
-        return Some("text/uri-list");
+fn pick_mime<'m>(mimes: &[&'m str]) -> Option<&'m str> {
+    if let Some(m) = mimes.iter().find(|m| **m == "text/uri-list") {
+        return Some(m);
     }
-    if mimes.iter().any(|m| m == "image/png") {
-        return Some("image/png");
+    if let Some(m) = mimes.iter().find(|m| **m == "image/png") {
+        return Some(m);
     }
     if let Some(img) = mimes.iter().find(|m| m.starts_with("image/")) {
         return Some(img);
     }
-    if mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
-        return Some("text/plain;charset=utf-8");
+    if let Some(m) = mimes.iter().find(|m| **m == "text/plain;charset=utf-8") {
+        return Some(m);
     }
-    if mimes.iter().any(|m| m == "text/plain") {
-        return Some("text/plain");
+    if let Some(m) = mimes.iter().find(|m| **m == "text/plain") {
+        return Some(m);
     }
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_selection(
-    conn: &Connection,
-    conn_db: &rusqlite::Connection,
+/// Everything that can be decided about a clip *before* reading it.
+///
+/// Which is: the platform's own don't-keep-this hints, the app and title filters, and whether
+/// any mime on offer is one we capture at all. Ordered so that the cheapest and most
+/// consequential check — a password manager saying "not this one" — happens first.
+///
+/// `Ok(None)` means "don't capture this", which is a normal outcome, not a failure.
+fn choose_mime<'m>(
+    selection: &'m impl Selection,
     config: &Config,
     filters: &CompiledFilters,
-    image_dir: &std::path::Path,
-    offer: &ZwlrDataControlOfferV1,
-    mimes: &[String],
-    app: &str,
-    title: &str,
-) -> Result<()> {
-    if mimes.iter().any(|m| m == PASSWORD_HINT_MIME) {
-        debug!("skipping: password manager hint");
-        return Ok(());
+) -> Option<&'m str> {
+    if let Some(reason) = selection.hints().skip_reason() {
+        debug!(reason, "skipping: platform hint");
+        return None;
     }
-    if filters.blocks_app(app) {
-        debug!(app, "skipping: app filter");
-        return Ok(());
+    if filters.blocks_app(selection.app()) {
+        debug!(app = selection.app(), "skipping: app filter");
+        return None;
     }
-    if filters.blocks_title(title) {
-        debug!(title, "skipping: title filter");
-        return Ok(());
+    if filters.blocks_title(selection.title()) {
+        debug!(title = selection.title(), "skipping: title filter");
+        return None;
     }
     // Drop the kinds we don't capture *before* choosing a mime, so an offer carrying both an
     // image and its text fallback still yields the text when images are off. Doing it after
     // `pick_mime` — which prefers images over text — would discard the whole offer instead.
-    let offered: Vec<String> = mimes
+    let offered: Vec<&str> = selection
+        .mimes()
         .iter()
+        .map(String::as_str)
         .filter(|m| config.capture.allows_mime(m))
-        .cloned()
         .collect();
-    let Some(mime) = pick_mime(&offered) else {
-        debug!(?mimes, "skipping: no supported mime");
+    let picked = pick_mime(&offered);
+    if picked.is_none() {
+        debug!(mimes = ?selection.mimes(), "skipping: no supported mime");
+    }
+    picked
+}
+
+fn capture(
+    selection: &impl Selection,
+    conn_db: &rusqlite::Connection,
+    config: &Config,
+    filters: &CompiledFilters,
+    image_dir: &std::path::Path,
+) -> Result<()> {
+    let Some(mime) = choose_mime(selection, config, filters) else {
         return Ok(());
     };
 
-    // Nothing of a disabled kind is ever read: the bytes don't enter the process at all.
-    let bytes = watch::read_offer(conn, offer, mime)?;
+    // The first and only point at which the content exists. Nothing skipped above — a password,
+    // a blocked app, a disabled kind — was ever read: the bytes don't enter the process at all.
+    let bytes = selection.read(mime)?;
     if bytes.is_empty() {
         return Ok(());
     }
     let hash = blake3::hash(&bytes).to_hex().to_string();
+    let app = selection.app();
+    let title = selection.title();
 
     let entry = if mime.starts_with("image/") {
         let ext = categorize::ext_for_mime(mime);
@@ -287,4 +224,97 @@ fn handle_selection(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Hints;
+    use crate::platform::fake::FakeSelection;
+
+    fn cfg() -> Config {
+        Config::default()
+    }
+
+    fn chosen(selection: &impl Selection, config: &Config) -> Option<String> {
+        let filters = config.compiled_filters().unwrap();
+        choose_mime(selection, config, &filters).map(str::to_string)
+    }
+
+    #[test]
+    fn a_sensitive_clip_is_never_read() {
+        let sel = FakeSelection::text("hunter2").with_hints(Hints {
+            sensitive: true,
+            ..Default::default()
+        });
+        assert_eq!(chosen(&sel, &cfg()), None);
+        // The property. Not "no db row" — no *read*. A clipboard manager that reads a password
+        // and then discards it has still read the password.
+        assert_eq!(sel.reads(), 0);
+    }
+
+    #[test]
+    fn transient_and_auto_generated_are_skipped_too() {
+        for hints in [
+            Hints {
+                transient: true,
+                ..Default::default()
+            },
+            Hints {
+                auto_generated: true,
+                ..Default::default()
+            },
+        ] {
+            let sel = FakeSelection::text("whatever").with_hints(hints);
+            assert_eq!(chosen(&sel, &cfg()), None);
+            assert_eq!(sel.reads(), 0);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_clip_picks_its_mime() {
+        let sel = FakeSelection::text("hello");
+        assert_eq!(chosen(&sel, &cfg()).as_deref(), Some("text/plain;charset=utf-8"));
+    }
+
+    #[test]
+    fn a_blocked_app_is_never_read() {
+        let mut config = cfg();
+        config.filters.apps = vec!["secretapp".into()];
+        let sel = FakeSelection::text("hello").with_app("secretapp");
+        assert_eq!(chosen(&sel, &config), None);
+        assert_eq!(sel.reads(), 0);
+    }
+
+    #[test]
+    fn a_disabled_kind_falls_back_to_the_text_the_offer_also_carried() {
+        let mut config = cfg();
+        config.capture.images = false;
+        let sel = FakeSelection::text("a caption")
+            .with_mimes(&["image/png", "text/plain;charset=utf-8"]);
+        // Not None: the image is dropped, but the offer's text fallback still captures.
+        assert_eq!(chosen(&sel, &config).as_deref(), Some("text/plain;charset=utf-8"));
+    }
+
+    #[test]
+    fn an_image_only_offer_is_skipped_when_images_are_off() {
+        let mut config = cfg();
+        config.capture.images = false;
+        let sel = FakeSelection::text("").with_mimes(&["image/png"]);
+        assert_eq!(chosen(&sel, &config), None);
+        assert_eq!(sel.reads(), 0);
+    }
+
+    #[test]
+    fn hints_report_why_they_skip() {
+        assert_eq!(Hints::default().skip_reason(), None);
+        assert!(
+            Hints {
+                sensitive: true,
+                ..Default::default()
+            }
+            .skip_reason()
+            .is_some()
+        );
+    }
 }

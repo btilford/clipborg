@@ -11,6 +11,7 @@ mod imagepreview;
 mod init;
 mod ipc;
 mod llm;
+mod platform;
 mod registers;
 mod theme;
 mod tui;

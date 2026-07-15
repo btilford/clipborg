@@ -265,6 +265,14 @@ pub struct Capture {
     pub text: bool,
     pub images: bool,
     pub files: bool,
+    /// **macOS only, and it really is a poll.** `NSPasteboard` has no change notification —
+    /// none, not a private one — so the daemon asks `changeCount` on a timer. Wayland gets a
+    /// real selection event and ignores this value entirely.
+    ///
+    /// Lower means a clip is noticed sooner and is less likely to be missed if an app replaces
+    /// the clipboard twice in quick succession; higher means fewer wakeups. `changeCount` is an
+    /// integer read, not a content read, so the cost is small either way.
+    pub poll_interval_ms: u64,
 }
 
 impl Default for Capture {
@@ -274,6 +282,7 @@ impl Default for Capture {
             text: true,
             images: true,
             files: true,
+            poll_interval_ms: 400,
         }
     }
 }
@@ -506,19 +515,20 @@ impl CompiledFilters {
 }
 
 fn data_dir() -> Result<PathBuf> {
-    Ok(dirs::data_dir()
-        .context("no XDG data dir")?
+    Ok(crate::platform::data_dir()
+        .context("no data dir")?
         .join("clipborg"))
 }
 
-/// `$CLIPBORG_CONFIG`, else the XDG default. The local layer is always `config.local.toml`
-/// beside whatever this resolves to.
+/// `$CLIPBORG_CONFIG`, else the platform default (which honors `XDG_CONFIG_HOME` even on macOS —
+/// see `platform::config_dir`). The local layer is always `config.local.toml` beside whatever
+/// this resolves to.
 fn base_path() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("CLIPBORG_CONFIG") {
         return Ok(PathBuf::from(p));
     }
-    Ok(dirs::config_dir()
-        .context("no XDG config dir")?
+    Ok(crate::platform::config_dir()
+        .context("no config dir")?
         .join("clipborg/config.toml"))
 }
 

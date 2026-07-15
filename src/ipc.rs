@@ -51,8 +51,7 @@ impl Default for Subscribers {
 }
 
 pub fn socket_path() -> PathBuf {
-    dirs::runtime_dir()
-        .or_else(dirs::data_dir)
+    crate::platform::runtime_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("clipborg.sock")
 }
