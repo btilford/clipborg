@@ -1,0 +1,53 @@
+# systemd user unit for the clipborg clipboard daemon.
+#
+# This is a USER unit, not a system unit: the daemon watches the clipboard of your
+# graphical session and must run as you, inside that session. Do not install it under
+# /etc/systemd/system.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/linux/clipborg.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now clipborg.service
+#
+# THE WAYLAND ENVIRONMENT (read this — it is the one thing that breaks)
+#
+# A systemd user service does not inherit WAYLAND_DISPLAY / XDG_RUNTIME_DIR unless your
+# compositor exports them into the systemd user environment at login. Most do, or can:
+#
+#   sway / Hyprland:  add to the compositor config, before other autostart --
+#     exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+#   uwsm-managed sessions:  handled for you; `WantedBy=graphical-session.target` just works.
+#
+# Without that import, the daemon starts but cannot reach the compositor. If your setup
+# can't import, uncomment the Environment= line below and hardcode the socket name (find
+# it with `echo $WAYLAND_DISPLAY` inside the session) — brittle, since the name can vary.
+#
+# Once installed, restart after a config change (works over SSH too, unlike the script,
+# because the unit carries the session env):
+#   systemctl --user restart clipborg.service
+# Over SSH you must point at the user bus first:
+#   XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart clipborg.service
+
+[Unit]
+Description=clipborg clipboard history daemon
+Documentation=https://github.com/btilford/clipborg
+# Tie lifecycle to the graphical session: start after it is up, stop when it goes away.
+After=graphical-session.target
+PartOf=graphical-session.target
+# Don't thrash if it keeps failing (e.g. no compositor reachable).
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# %h is the user's home. Adjust if clipborg is installed elsewhere (e.g. /usr/bin/clipborg
+# from a distro package), or drop the path and rely on PATH if the user manager has it.
+ExecStart=%h/.cargo/bin/clipborg daemon
+Restart=on-failure
+RestartSec=2
+# Uncomment ONLY if your compositor cannot import-environment (see header):
+# Environment=WAYLAND_DISPLAY=wayland-1
+
+[Install]
+WantedBy=graphical-session.target

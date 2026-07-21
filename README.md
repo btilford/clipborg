@@ -64,6 +64,46 @@ Run the daemon (add to your compositor's autostart):
 clipborg daemon
 ```
 
+The daemon reads its config once at startup and has no reload signal, so a config
+change (e.g. new `[filters]`) needs a restart to take effect. There is also no
+single-instance lock — a second daemon clobbers the control socket and you get
+double captures — so always stop the running one before starting another.
+
+### Run it under systemd (recommended)
+
+A user unit is shipped in [packaging/linux/clipborg.service](packaging/linux/clipborg.service).
+It survives logout, restarts on failure, and — unlike the script below — can be
+restarted from an SSH session, because the unit carries your graphical-session
+environment.
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp packaging/linux/clipborg.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now clipborg.service
+```
+
+The daemon needs `WAYLAND_DISPLAY` in the systemd user environment; most
+compositors export it, or add
+`exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP` to
+your compositor config. See the unit's header comment for details.
+
+Restart after a config change:
+
+```sh
+systemctl --user restart clipborg.service
+# over SSH, point at the user bus first:
+XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart clipborg.service
+```
+
+### Restart without systemd
+
+[scripts/restart-daemon.sh](scripts/restart-daemon.sh) stops every running daemon
+and relaunches exactly one. It must run **inside** your Wayland session — it
+refuses if `WAYLAND_DISPLAY` is unset, because it cannot relaunch a daemon that
+can reach the compositor from a bare SSH shell. Use the systemd unit for
+restart-over-SSH.
+
 List recent entries:
 
 ```sh
