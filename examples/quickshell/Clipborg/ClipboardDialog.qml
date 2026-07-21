@@ -517,6 +517,22 @@ PanelWindow {
         llmOpen = false;
         llmList = [];
     }
+    // A greyed prompt (`available === false`) can't run: show its reason in the result overlay
+    // — the same surface a run error uses — instead of dispatching a run that would only fail.
+    // Returns true when it handled (blocked) the prompt. `h` (backend override) stays allowed as
+    // a recovery path: picking a configured backend makes the run go through.
+    function guardUnavailable(p) {
+        if (!p || p.available !== false)
+            return false;
+        root.closeLlm();
+        root.llmRunLabel = p.label || p.id;
+        root.llmResultBody = p.reason || "this prompt can't run with the current config";
+        root.llmResultEntryId = -1;
+        root.llmResultCopied = false;
+        root.llmRunning = false;
+        root.llmResultOpen = true;
+        return true;
+    }
     // `h` on a prompt: ask the daemon which backends exist and which one this
     // prompt would resolve to, then let the user send this run somewhere else —
     // another harness, or a provider/model.
@@ -1164,12 +1180,12 @@ PanelWindow {
                             } else if (e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
                                 root.llmIndex = Math.max(root.llmIndex - 1, 0);
                             } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                if (p)
+                                if (p && !root.guardUnavailable(p))
                                     root.runLlm(p.id, p.label, "", null);
                             } else if (e.key === Qt.Key_T) {
                                 // background tmux session — the answer lands in the
                                 // session, not here
-                                if (p && root.features.llm.tmux)
+                                if (p && root.features.llm.tmux && !root.guardUnavailable(p))
                                     root.runLlm(p.id, p.label, "tmux", null);
                             } else if (e.key === Qt.Key_H) {
                                 // No picker when the backend override is off: the prompt runs
@@ -1889,8 +1905,9 @@ PanelWindow {
         visible: root.llmOpen
         z: 10
         anchors.centerIn: parent
-        width: 340
-        height: Math.min(root.llmList.length, 8) * 32 + theme.pad * 2 + llmHeader.height + 4
+        // Wider than 340: a greyed row shows its reason on a second line, which needs the room.
+        width: 460
+        height: Math.min(root.llmList.length, 8) * 40 + theme.pad * 2 + llmHeader.height + 4
         radius: theme.radius
         color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
         border.color: theme.accent
@@ -1921,22 +1938,46 @@ PanelWindow {
                     positionViewAtIndex(currentIndex, ListView.Contain)
                 delegate: Rectangle {
                     readonly property bool current: index === root.llmIndex
+                    // `available` is omitted by older daemons; treat missing as available so an
+                    // un-updated daemon still runs prompts rather than greying them all out.
+                    readonly property bool unavailable: modelData.available === false
                     width: llmPopup.width - theme.pad * 2
-                    height: 28
+                    height: 36
                     radius: 4
                     color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.25) : "transparent"
-                    Text {
+                    Column {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 8
-                        text: modelData.label
-                        color: theme.fg
-                        font.family: theme.fontUi
-                        font.pixelSize: theme.fontSize - 1
+                        anchors.right: parent.right
+                        anchors.rightMargin: 8
+                        spacing: 1
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideRight
+                            text: modelData.label
+                            // Greyed label so a misconfigured prompt reads as inactive.
+                            color: unavailable ? theme.subtext : theme.fg
+                            font.family: theme.fontUi
+                            font.pixelSize: theme.fontSize - 1
+                        }
+                        Text {
+                            width: parent.width
+                            visible: unavailable && modelData.reason
+                            elide: Text.ElideRight
+                            text: modelData.reason || ""
+                            color: theme.urgent
+                            font.family: theme.fontMono
+                            font.pixelSize: theme.fontSize - 4
+                        }
                     }
                     MouseArea {
                         anchors.fill: parent
-                        onClicked: root.runLlm(modelData.id, modelData.label)
+                        // Clicking a greyed row explains why rather than firing a run that errors.
+                        onClicked: {
+                            if (!root.guardUnavailable(modelData))
+                                root.runLlm(modelData.id, modelData.label);
+                        }
                     }
                 }
             }

@@ -483,11 +483,21 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             };
             match db::get(&conn, id) {
                 Ok(e) => {
+                    // `available` + `reason` travel with each prompt so the QS dialog greys a
+                    // misconfigured prompt (api on, no provider) exactly as the TUI does,
+                    // instead of it silently vanishing from the list.
                     let out: Vec<Value> = config
                         .llm
                         .prompts_for(&e)
                         .iter()
-                        .map(|p| json!({"id": p.id, "label": p.label}))
+                        .map(|o| {
+                            json!({
+                                "id": o.prompt.id,
+                                "label": o.prompt.label,
+                                "available": o.unavailable.is_none(),
+                                "reason": o.unavailable.as_ref().map(|u| u.reason()),
+                            })
+                        })
                         .collect();
                     (json!({"prompts": out}), false)
                 }

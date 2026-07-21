@@ -485,16 +485,35 @@ pub fn run() -> Result<()> {
             if list {
                 let prompts = config.llm.prompts_for(&e);
                 if json {
+                    // `available` + `reason` so a scripting caller sees the same greyed state
+                    // the interactive front-ends do, rather than a silently shorter list.
                     let out: Vec<_> = prompts
                         .iter()
-                        .map(|p| serde_json::json!({"id": p.id, "label": p.label}))
+                        .map(|o| {
+                            serde_json::json!({
+                                "id": o.prompt.id,
+                                "label": o.prompt.label,
+                                "available": o.unavailable.is_none(),
+                                "reason": o.unavailable.as_ref().map(|u| u.reason()),
+                            })
+                        })
                         .collect();
                     println!("{}", serde_json::to_string(&out)?);
                 } else if prompts.is_empty() {
                     eprintln!("no llm prompts for category {:?}", e.category);
                 } else {
-                    for p in &prompts {
-                        println!("{:<20} {}", p.id, p.label);
+                    for o in &prompts {
+                        match &o.unavailable {
+                            None => println!("{:<20} {}", o.prompt.id, o.prompt.label),
+                            // Greyed: mark it and say why, so `--list` shows a misconfigured
+                            // prompt instead of quietly dropping it.
+                            Some(u) => println!(
+                                "{:<20} {}  (unavailable: {})",
+                                o.prompt.id,
+                                o.prompt.label,
+                                u.reason()
+                            ),
+                        }
                     }
                 }
                 return Ok(());
