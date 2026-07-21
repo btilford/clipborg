@@ -69,9 +69,11 @@ enum Mode {
         entries: Vec<(String, String)>,
         selected: usize,
     },
-    /// LLM prompt picker (`i`), filtered to prompts matching the entry's category.
+    /// LLM prompt picker (`i`), filtered to prompts matching the entry's category. Each prompt
+    /// carries its availability: `None` is runnable, `Some` is greyed with a reason (a config
+    /// mistake — an api prompt with no provider, a harness prompt with no harness).
     LlmPicker {
-        prompts: Vec<crate::llm::Prompt>,
+        prompts: Vec<(crate::llm::Prompt, Option<crate::llm::Unavailable>)>,
         selected: usize,
     },
     /// Per-invocation backend override (`h` from `LlmPicker`): every harness and
@@ -973,8 +975,12 @@ fn run_app(
                 }
                 KeyCode::Char('i') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
-                        let prompts: Vec<crate::llm::Prompt> =
-                            app.llm.prompts_for(e).into_iter().cloned().collect();
+                        let prompts: Vec<(crate::llm::Prompt, Option<crate::llm::Unavailable>)> =
+                            app.llm
+                                .prompts_for(e)
+                                .into_iter()
+                                .map(|o| (o.prompt.clone(), o.unavailable))
+                                .collect();
                         if prompts.is_empty() {
                             app.status = format!(
                                 "no llm prompts for category {:?} (add [[llm.prompts]] to config)",
@@ -1236,13 +1242,19 @@ fn run_app(
                 // refused (not silently downgraded) when the prompt pins a
                 // different `mode` in config.
                 KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('t') | KeyCode::Char('T') => {
+                    // A greyed prompt can't run — say why and stay in the picker rather than
+                    // dispatching a run that would only error.
+                    if let Some(reason) = prompts[*selected].1.as_ref().map(|u| u.reason()) {
+                        app.status = format!("llm: {reason}");
+                        return Ok(None);
+                    }
                     let force_edit = matches!(key.code, KeyCode::Char('e'));
                     let requested = match key.code {
                         KeyCode::Char('t') => Some(crate::llm::LlmMode::Tmux),
                         KeyCode::Char('T') => Some(crate::llm::LlmMode::Foreground),
                         _ => None,
                     };
-                    let prompt = prompts[*selected].clone();
+                    let prompt = prompts[*selected].0.clone();
                     app.mode = Mode::Normal;
                     if let Some(req) = requested
                         && app.llm.mode_pinned_against(&prompt, req)
@@ -1261,7 +1273,7 @@ fn run_app(
                     app.status = "llm: the backend picker is disabled".into();
                 }
                 KeyCode::Char('h') => {
-                    let prompt = prompts[*selected].clone();
+                    let prompt = prompts[*selected].0.clone();
                     let choices = app.llm.backends();
                     let default_key = app.llm.default_backend_key(&prompt);
                     let sel = choices
@@ -2042,11 +2054,12 @@ fn draw_action_picker(
 fn draw_llm_picker(
     f: &mut ratatui::Frame,
     area: Rect,
-    prompts: &[crate::llm::Prompt],
+    prompts: &[(crate::llm::Prompt, Option<crate::llm::Unavailable>)],
     selected: usize,
     theme: &Theme,
 ) {
-    let width = 50.min(area.width.saturating_sub(4));
+    // Wider than the old 50: a greyed row appends "— <reason>", which needs the room.
+    let width = 68.min(area.width.saturating_sub(4));
     let height = (prompts.len() as u16 + 2).min(area.height.saturating_sub(4));
     let popup = Rect {
         x: (area.width.saturating_sub(width)) / 2,
@@ -2058,13 +2071,35 @@ fn draw_llm_picker(
     let items: Vec<ListItem> = prompts
         .iter()
         .enumerate()
-        .map(|(i, p)| {
-            let style = if i == selected {
-                Style::default().bg(theme.accent).fg(theme.bg)
-            } else {
-                Style::default().fg(theme.fg)
-            };
-            ListItem::new(Line::from(Span::styled(p.label.clone(), style)))
+        .map(|(i, (p, unavailable))| {
+            let selected_row = i == selected;
+            match unavailable {
+                // Runnable: normal styling, highlight when selected.
+                None => {
+                    let style = if selected_row {
+                        Style::default().bg(theme.accent).fg(theme.bg)
+                    } else {
+                        Style::default().fg(theme.fg)
+                    };
+                    ListItem::new(Line::from(Span::styled(p.label.clone(), style)))
+                }
+                // Greyed: dim label in `subtext`, plus the reason in `urgent` so the fix is
+                // right there. Still selectable (so `h` can override to a working backend), but
+                // Enter is refused with the reason.
+                Some(u) => {
+                    let base = theme.subtext;
+                    let label_style = if selected_row {
+                        Style::default().bg(theme.surface).fg(base)
+                    } else {
+                        Style::default().fg(base)
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(p.label.clone(), label_style),
+                        Span::styled("  — ", Style::default().fg(base)),
+                        Span::styled(u.reason(), Style::default().fg(theme.urgent)),
+                    ]))
+                }
+            }
         })
         .collect();
     let list = List::new(items).block(

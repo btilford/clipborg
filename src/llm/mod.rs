@@ -537,6 +537,39 @@ impl LlmConfig {
         }
     }
 
+    /// Why running this prompt on its *own configured* backend would fail right now, as a
+    /// user-facing sentence with the fix in it. `None` when it can run. This is the direct-run
+    /// counterpart to the greying `prompts_for` does for a menu: a caller that resolves a named
+    /// prompt (the CLI, IPC) gets the same explanation instead of a raw "no such provider".
+    ///
+    /// Only the prompt's own backend is judged — a per-run override (`--harness`/`--api`) picks
+    /// a different one, so `effective_backend` skips this check when an override is present.
+    pub fn prompt_run_blocker(&self, prompt: &Prompt) -> Option<String> {
+        match &prompt.api {
+            Some(spec) => {
+                if !self.features.api {
+                    return Some(
+                        "the llm api backend is disabled ([features.llm] api = false)".into(),
+                    );
+                }
+                let id = spec.split_once('/').map(|(id, _)| id).unwrap_or(spec);
+                (!self.providers.iter().any(|p| p.id == id))
+                    .then(|| Unavailable::NoProvider { provider: id.into() }.reason())
+            }
+            None => {
+                if !self.features.harnesses {
+                    return Some(
+                        "the llm harness backend is disabled ([features.llm] harnesses = false)"
+                            .into(),
+                    );
+                }
+                self.harnesses
+                    .is_empty()
+                    .then(|| Unavailable::NoHarness.reason())
+            }
+        }
+    }
+
     /// Resolve the backend a run should use. An explicit runtime override wins
     /// over the prompt's own choice, which wins over `default_harness`.
     pub fn effective_backend(
@@ -545,6 +578,16 @@ impl LlmConfig {
         harness_id: Option<&str>,
         api_spec: Option<&str>,
     ) -> Result<Backend> {
+        // With no override the prompt runs on the backend it configures — so if that backend
+        // is missing, fail with the same reason the menu would have greyed it with, rather
+        // than the cryptic downstream "no such llm provider". An override skips this: the whole
+        // point of `--harness`/`--api` is to run somewhere the prompt didn't configure.
+        if harness_id.is_none()
+            && api_spec.is_none()
+            && let Some(reason) = self.prompt_run_blocker(prompt)
+        {
+            bail!("{reason}");
+        }
         if let Some(spec) = api_spec {
             return Ok(Backend::Api(self.api_target(spec)?));
         }
@@ -626,30 +669,89 @@ impl LlmConfig {
         prompt.insert_result.unwrap_or(self.insert_result)
     }
 
-    /// Prompts whose `categories` match this entry's category, in config order.
+    /// Prompts whose `categories` match this entry's category, in config order, each paired
+    /// with why it can't run — `None` when it can.
     ///
-    /// A prompt whose backend has been switched off is not offered: an `api = "anthropic"`
-    /// prompt with `[features.llm] api = false` has nothing to run on, and listing it would
-    /// only be a menu entry that errors when chosen.
-    pub fn prompts_for(&self, entry: &Entry) -> Vec<&Prompt> {
+    /// Two different states, kept apart on purpose:
+    ///
+    /// * A backend switched **off** (`[features.llm] api = false`) is a deliberate subtraction.
+    ///   Its prompts are dropped entirely — the shared-base-config design turns capabilities
+    ///   off per-machine, and a machine that disabled api should not see greyed api prompts it
+    ///   never intends to run. `offer` returns `None` and they never reach this list.
+    ///
+    /// * A backend switched **on but not configured** (api on, no matching `[[llm.providers]]`;
+    ///   or harnesses on with no `[[llm.harnesses]]`) is a *config mistake*. The prompt is
+    ///   offered with an `Unavailable` reason so a front-end can grey it out and tell the user
+    ///   what's missing, rather than silently hiding a prompt they wrote and expect to see.
+    pub fn prompts_for(&self, entry: &Entry) -> Vec<PromptOffer<'_>> {
         if !self.features.enabled {
             return Vec::new();
         }
         self.prompts
             .iter()
             .filter(|p| crate::actions::category_matches(&p.categories, &entry.category))
-            .filter(|p| self.prompt_is_runnable(p))
+            .filter_map(|p| self.offer(p))
             .collect()
     }
 
-    /// Whether some backend exists for this prompt right now. An `api` prompt needs the api
-    /// backend; anything else runs on a harness, so it needs at least one harness to exist.
-    fn prompt_is_runnable(&self, prompt: &Prompt) -> bool {
-        if prompt.api.is_some() {
-            return self.features.api;
-        }
-        !self.all_harnesses().is_empty()
+    /// Resolve one matched prompt to an offer, or `None` when its backend is switched off
+    /// (hidden, not greyed — see `prompts_for`). Network-free: an api prompt is checked against
+    /// the provider *id* it names, never a model, so a `discover` provider is never contacted.
+    fn offer<'a>(&self, prompt: &'a Prompt) -> Option<PromptOffer<'a>> {
+        let unavailable = match &prompt.api {
+            Some(spec) => {
+                // Off is hidden; on-but-absent is greyed with the id it couldn't find.
+                if !self.features.api {
+                    return None;
+                }
+                let id = spec.split_once('/').map(|(id, _)| id).unwrap_or(spec);
+                (!self.providers.iter().any(|p| p.id == id)).then(|| Unavailable::NoProvider {
+                    provider: id.to_string(),
+                })
+            }
+            None => {
+                if !self.features.harnesses {
+                    return None;
+                }
+                self.harnesses.is_empty().then_some(Unavailable::NoHarness)
+            }
+        };
+        Some(PromptOffer { prompt, unavailable })
     }
+}
+
+/// Why a category-matched prompt can't run right now — the thing a front-end greys it out
+/// with. Carries enough to name the fix: which provider is missing, or that no harness exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Unavailable {
+    /// A harness prompt, but no `[[llm.harnesses]]` is configured.
+    NoHarness,
+    /// An api prompt naming a provider that has no `[[llm.providers]]` entry.
+    NoProvider { provider: String },
+}
+
+impl Unavailable {
+    /// A one-line, user-facing explanation with the config fix in it.
+    pub fn reason(&self) -> String {
+        match self {
+            Unavailable::NoHarness => {
+                "no llm harness configured — run `clipborg init` or add [[llm.harnesses]]".into()
+            }
+            Unavailable::NoProvider { provider } => {
+                format!("llm provider `{provider}` is not configured — add [[llm.providers]]")
+            }
+        }
+    }
+}
+
+/// A category-matched prompt with why it can't run, if it can't. `unavailable == None` means
+/// runnable; `Some` means offered-but-greyed with a reason. Borrows the prompt; a caller that
+/// needs to keep it past the config borrow (the TUI picker) clones both fields.
+#[derive(Debug, Clone)]
+pub struct PromptOffer<'a> {
+    pub prompt: &'a Prompt,
+    pub unavailable: Option<Unavailable>,
 }
 
 /// Resolve a prompt's `file` to an absolute path: absolute and `~` paths as-is
@@ -1202,7 +1304,11 @@ mod tests {
             ..Default::default()
         };
         let e = entry("text", "x");
-        let ids: Vec<&str> = cfg.prompts_for(&e).iter().map(|p| p.id.as_str()).collect();
+        let ids: Vec<&str> = cfg
+            .prompts_for(&e)
+            .iter()
+            .map(|o| o.prompt.id.as_str())
+            .collect();
         assert_eq!(ids, vec!["all"]);
     }
 
@@ -1594,13 +1700,34 @@ mod tests {
         }
     }
 
+    /// Every prompt on offer — runnable or greyed — by id. Feature-toggled-off prompts are
+    /// not on offer at all, so they never appear here.
     fn offered(cfg: &LlmConfig) -> Vec<String> {
         cfg.prompts_for(&entry("text", "x"))
             .iter()
-            .map(|p| p.id.clone())
+            .map(|o| o.prompt.id.clone())
             .collect()
     }
 
+    /// Only the runnable prompts (`unavailable == None`), by id.
+    fn runnable(cfg: &LlmConfig) -> Vec<String> {
+        cfg.prompts_for(&entry("text", "x"))
+            .iter()
+            .filter(|o| o.unavailable.is_none())
+            .map(|o| o.prompt.id.clone())
+            .collect()
+    }
+
+    /// The greyed prompts, as (id, reason).
+    fn greyed(cfg: &LlmConfig) -> Vec<(String, Unavailable)> {
+        cfg.prompts_for(&entry("text", "x"))
+            .iter()
+            .filter_map(|o| o.unavailable.clone().map(|u| (o.prompt.id.clone(), u)))
+            .collect()
+    }
+
+    /// A backend switched *off* is a deliberate subtraction, so its prompts are dropped
+    /// entirely — not greyed. A machine that disabled api should not see api prompts at all.
     #[test]
     fn disabling_a_backend_hides_its_prompts_but_still_loads() {
         let no_api = featured(crate::config::LlmFeatures {
@@ -1609,8 +1736,10 @@ mod tests {
         });
         // The `[[llm.providers]]` and the api prompt are still *in* the config...
         no_api.validate().unwrap();
-        // ...they are just not on offer, and no api backend can be picked.
+        // ...they are just not on offer at all — hidden, not greyed — and no api backend can
+        // be picked.
         assert_eq!(offered(&no_api), vec!["harness-prompt"]);
+        assert!(greyed(&no_api).is_empty());
         assert!(no_api.provider("anthropic").is_err());
         assert!(
             !no_api
@@ -1625,7 +1754,146 @@ mod tests {
         });
         no_harness.validate().unwrap();
         assert_eq!(offered(&no_harness), vec!["api-prompt"]);
+        assert!(greyed(&no_harness).is_empty());
         assert!(no_harness.all_harnesses().is_empty());
+    }
+
+    /// The api feature being *on* with no provider configured is a config mistake, not a
+    /// deliberate subtraction: the prompt is offered but greyed, with a reason naming the fix.
+    /// This is the "bad config" case — default `api = true`, empty `[[llm.providers]]` — that
+    /// a user should see rather than have silently disappear.
+    #[test]
+    fn an_api_prompt_is_greyed_when_no_provider_is_configured() {
+        let cfg = LlmConfig {
+            // api feature on (default), but providers is empty.
+            harnesses: vec![harness("claude")],
+            prompts: vec![
+                Prompt {
+                    id: "harness-prompt".into(),
+                    ..prompt_with(None)
+                },
+                Prompt {
+                    id: "api-prompt".into(),
+                    ..api_prompt("anthropic")
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(cfg.features.api);
+        // Both are on offer; only the harness one is runnable.
+        assert_eq!(offered(&cfg), vec!["harness-prompt", "api-prompt"]);
+        assert_eq!(runnable(&cfg), vec!["harness-prompt"]);
+        assert_eq!(
+            greyed(&cfg),
+            vec![(
+                "api-prompt".to_string(),
+                Unavailable::NoProvider {
+                    provider: "anthropic".into()
+                }
+            )]
+        );
+    }
+
+    /// A harness prompt with the harness feature on but no `[[llm.harnesses]]` is the mirror
+    /// case: greyed with `NoHarness`, not hidden.
+    #[test]
+    fn a_harness_prompt_is_greyed_when_no_harness_is_configured() {
+        let cfg = LlmConfig {
+            prompts: vec![Prompt {
+                id: "harness-prompt".into(),
+                ..prompt_with(None)
+            }],
+            ..Default::default()
+        };
+        assert!(cfg.features.harnesses && cfg.harnesses.is_empty());
+        assert!(runnable(&cfg).is_empty());
+        assert_eq!(
+            greyed(&cfg),
+            vec![("harness-prompt".to_string(), Unavailable::NoHarness)]
+        );
+    }
+
+    /// An api prompt naming a provider that isn't configured is greyed, even when *other*
+    /// providers exist — the check is per-prompt against the provider it actually names, and
+    /// the reason names that provider.
+    #[test]
+    fn an_api_prompt_naming_an_absent_provider_is_greyed() {
+        let cfg = LlmConfig {
+            providers: vec![provider("anthropic")],
+            prompts: vec![
+                Prompt {
+                    id: "known".into(),
+                    ..api_prompt("anthropic/claude-haiku-4-5")
+                },
+                Prompt {
+                    id: "unknown".into(),
+                    ..api_prompt("local/qwen")
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(runnable(&cfg), vec!["known"]);
+        assert_eq!(
+            greyed(&cfg),
+            vec![(
+                "unknown".to_string(),
+                Unavailable::NoProvider {
+                    provider: "local".into()
+                }
+            )]
+        );
+    }
+
+    /// A direct run of a greyed prompt fails with the greying reason, not the cryptic
+    /// downstream error — and a per-run override skips the check so `h`-picking a real backend
+    /// still runs.
+    #[test]
+    fn resolving_a_greyed_prompts_own_backend_fails_with_its_reason() {
+        // api prompt, api on, no provider configured.
+        let cfg = LlmConfig {
+            harnesses: vec![harness("claude")],
+            prompts: vec![api_prompt("anthropic")],
+            ..Default::default()
+        };
+        let p = &cfg.prompts[0];
+        let err = cfg.effective_backend(p, None, None).unwrap_err().to_string();
+        assert!(err.contains("anthropic") && err.contains("[[llm.providers]]"), "{err}");
+        // Overriding to a configured harness runs — the block is only on the prompt's own
+        // backend.
+        assert!(matches!(
+            cfg.effective_backend(p, Some("claude"), None).unwrap(),
+            Backend::Harness(_)
+        ));
+
+        // harness prompt, harnesses on, none configured.
+        let no_harness = LlmConfig {
+            prompts: vec![prompt_with(None)],
+            ..Default::default()
+        };
+        let err = no_harness
+            .effective_backend(&no_harness.prompts[0], None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("clipborg init") || err.contains("[[llm.harnesses]]"), "{err}");
+    }
+
+    /// A disabled backend blocks a direct run with a message that names the toggle.
+    #[test]
+    fn a_disabled_backend_blocks_a_direct_run_by_name() {
+        let cfg = LlmConfig {
+            features: crate::config::LlmFeatures {
+                api: false,
+                ..Default::default()
+            },
+            providers: vec![provider("anthropic")],
+            prompts: vec![api_prompt("anthropic")],
+            ..Default::default()
+        };
+        let err = cfg
+            .effective_backend(&cfg.prompts[0], None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("api = false"), "{err}");
     }
 
     /// The master switch outranks the sub-flags: nothing is offered, whatever they say.
