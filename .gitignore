@@ -1,1 +1,6 @@
 /target
+
+# Claude Code: machine-local settings and worktree state.
+# A shared .claude/settings.json is intentionally still committable.
+.claude/settings.local.json
+.claude/worktrees/
