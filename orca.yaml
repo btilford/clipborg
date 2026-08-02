@@ -1,0 +1,51 @@
+# Orca worktree lifecycle scripts — kept in sync with worktrunk (`wt`).
+#
+# Orca creates worktrees with native `git worktree`, not `wt`, so these
+# scripts replicate worktrunk's post-create / pre-remove hooks. Both tools
+# then produce equivalent worktrees (same gitignored config, same tmux
+# session naming: {{branch|sanitize}}-{{repo}}).
+#
+# All steps are guarded: if the personal worktrunk helpers aren't on PATH
+# (e.g. a teammate's checkout), the script no-ops instead of failing.
+#
+# Orca runs these with cwd = the new worktree and exports ORCA_WORKTREE_PATH.
+scripts:
+  # Runs when Orca creates a new worktree.
+  setup: |
+    set -eu
+
+    # 1. Copy gitignored secrets/config from the primary worktree
+    #    (.env, .claude/settings.local.json, ...). worktrunk's post-create hook.
+    if command -v wt-setup-worktree >/dev/null 2>&1; then
+      wt-setup-worktree || true
+    fi
+
+    # 2. Create a detached tmux session matching worktrunk's post-start naming.
+    if command -v tmux >/dev/null 2>&1; then
+      branch="$(git branch --show-current 2>/dev/null | tr '/\\' '-' || true)"
+      repo="$(basename "$(git worktree list 2>/dev/null | head -1 | awk '{print $1}')" || true)"
+      wt="${ORCA_WORKTREE_PATH:-$(pwd)}"
+      session="${branch}-${repo}"
+      if [ -n "$branch" ] && ! tmux has-session -t "$session" 2>/dev/null; then
+        tmux new-session -d -s "$session" -c "$wt" -n dev
+        tmux set-window-option -t "$session:dev" monitor-activity on
+        echo "✓ tmux session '$session' — attach: tmux attach -t $session"
+      fi
+    fi
+
+  # Runs when Orca archives/removes a worktree.
+  archive: |
+    set -eu
+
+    # Sync gitignored config changes back to the primary worktree,
+    # non-interactively. worktrunk's pre-remove hook.
+    if command -v wt-sync-primary >/dev/null 2>&1; then
+      NONINTERACTIVE=1 wt-sync-primary || true
+    fi
+
+    # Tear down the matching tmux session.
+    if command -v tmux >/dev/null 2>&1; then
+      branch="$(git branch --show-current 2>/dev/null | tr '/\\' '-' || true)"
+      repo="$(basename "$(git worktree list 2>/dev/null | head -1 | awk '{print $1}')" || true)"
+      [ -n "$branch" ] && tmux kill-session -t "${branch}-${repo}" 2>/dev/null || true
+    fi
