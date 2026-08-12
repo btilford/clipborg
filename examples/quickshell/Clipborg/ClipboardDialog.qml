@@ -1858,7 +1858,12 @@ PanelWindow {
                 id: actionsHeader
                 width: actionsPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
-                text: "actions  ·  j/k, Enter, Esc"
+                // Key hints are held together with NBSP (\u00a0) and separated by real spaces:
+                // this Text wraps, and with plain spaces throughout a break lands INSIDE a hint
+                // ("Enter run" split across two lines reads as two hints) or strands the "·" at
+                // the start of a line. The escape is deliberate — a literal NBSP in source is
+                // invisible and the next editor to touch this line would silently undo it.
+                text: "actions\u00a0\u00a0·  j/k,\u00a0Enter,\u00a0Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
                 font.pixelSize: theme.fontSize - 3
@@ -1922,7 +1927,12 @@ PanelWindow {
                 id: llmHeader
                 width: llmPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
-                text: "llm  ·  Enter run  ·  t tmux (background)  ·  h backend  ·  Esc"
+                // Key hints are held together with NBSP (\u00a0) and separated by real spaces:
+                // this Text wraps, and with plain spaces throughout a break lands INSIDE a hint
+                // ("Enter run" split across two lines reads as two hints) or strands the "·" at
+                // the start of a line. The escape is deliberate — a literal NBSP in source is
+                // invisible and the next editor to touch this line would silently undo it.
+                text: "llm\u00a0\u00a0·  Enter\u00a0run\u00a0\u00a0·  t\u00a0tmux\u00a0(background)\u00a0\u00a0·  h\u00a0backend\u00a0\u00a0·  Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
                 font.pixelSize: theme.fontSize - 3
@@ -2006,7 +2016,12 @@ PanelWindow {
                 id: llmBackendHeader
                 width: llmBackendPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
-                text: "backend for this run  ·  j/k, Enter, Esc"
+                // Key hints are held together with NBSP (\u00a0) and separated by real spaces:
+                // this Text wraps, and with plain spaces throughout a break lands INSIDE a hint
+                // ("Enter run" split across two lines reads as two hints) or strands the "·" at
+                // the start of a line. The escape is deliberate — a literal NBSP in source is
+                // invisible and the next editor to touch this line would silently undo it.
+                text: "backend for this run\u00a0\u00a0·  j/k,\u00a0Enter,\u00a0Esc"
                 color: theme.subtext
                 font.family: theme.fontMono
                 font.pixelSize: theme.fontSize - 3
