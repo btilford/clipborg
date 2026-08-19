@@ -2,6 +2,19 @@
 name = "clipborg"
 version = "0.1.0"
 edition = "2024"
+description = "Clipboard history daemon, CLI and TUI for Wayland and macOS, with source-app attribution, categorization, SQLite storage and full-text search."
+license = "MIT"
+readme = "README.md"
+keywords = ["clipboard", "wayland", "tui", "clipboard-manager", "sqlite"]
+categories = ["command-line-utilities"]
+# No `repository` key yet, deliberately. The canonical remote is a private host and
+# putting its URL here would publish that hostname in the crate manifest, in
+# `cargo metadata` output, and on crates.io. Add it pointing at the public mirror,
+# once the mirror exists. Same reason there is no `homepage` or `documentation`.
+#
+# No `rust-version` yet either: edition 2024 needs >= 1.85, but nothing has verified
+# that the dependency tree still builds on 1.85, and an MSRV nobody tests is a claim,
+# not a guarantee. Pin it together with a CI job that builds on it.
 
 [dependencies]
 anyhow = "1.0.103"
