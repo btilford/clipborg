@@ -1,0 +1,50 @@
+name: Bug report
+description: Something clipborg does wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before you paste anything:** clipborg handles clipboard content, so its logs and
+        `clipborg list` output contain whatever you copied. Redact before posting — nobody
+        needs your actual clips to fix a bug.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: clipborg version
+      description: "`clipborg --version`, or the commit you built from."
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux / Wayland
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: compositor
+    attributes:
+      label: Compositor and version (Wayland only)
+      description: "Hyprland, sway, river… `hyprctl version` / `swaymsg -t get_version`. The clipboard and window-attribution protocols are compositor-implemented, so this is usually the deciding detail."
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "`RUST_LOG=clipborg=debug clipborg daemon`. Redact clip content."
+      render: shell
