@@ -88,20 +88,23 @@ apps = []                    # e.g. ["org.keepassxc.KeePassXC"]
 content_regex = []           # e.g. ["(?i)api[_-]?key", "-----BEGIN .*PRIVATE KEY"]
 title_regex = []             # e.g. ["(?i)incognito"]
 
-# Drop a clip that is literally a forge token: every documented GitHub and GitLab format
-# (ghp_/gho_/ghu_/ghs_/ghr_/github_pat_, glpat-/glrt-/gldt-/gloas-/glptt-/GR1348941…),
-# taken from gitleaks' own rule set. On by default — copying a token out of a settings
-# page is completely ordinary, and nobody writes the blocklist entry until after the
-# token has already been stored.
+# Drop a clip that is literally a credential: ~110 token formats — GitHub, GitLab, AWS,
+# Google/GCP, Azure, Cloudflare, Slack, Stripe, Docker, npm, PyPI, Anthropic, OpenAI,
+# HuggingFace, DigitalOcean, Vault, 1Password, PEM private keys and more — taken from
+# gitleaks' own rule set. On by default: copying a token out of a settings page is
+# completely ordinary, and nobody writes the blocklist entry until after the token has
+# already been stored.
 #
 # It is a switch rather than seeded entries in content_regex above, because that array
 # replaces wholesale: adding one pattern of your own there would otherwise silently
 # delete every built-in.
 #
 # These are shapes, not guesses. A prefixed, fixed-length token format cannot plausibly
-# be anything else, so there is no false-positive tax: `GITHUB_TOKEN` the variable name
-# is not `ghp_…` the value. Anything fuzzier belongs in content_regex, where a false
-# positive is your call rather than clipborg's.
+# be anything else, so there is no false-positive tax: `GITHUB_TOKEN` the variable name is
+# not `ghp_…` the value, and a git SHA is not a secret. gitleaks' keyword-plus-entropy
+# rules (`aws_secret… = <40 chars>`) are deliberately excluded — right for scanning a
+# repository, wrong for a clipboard. Anything fuzzier belongs in content_regex, where a
+# false positive is your call rather than clipborg's.
 #
 # Unaffected by `features.filters = false` — that switch governs your lists, not this.
 # A skipped clip logs its rule id (never its content) at info level.

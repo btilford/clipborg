@@ -43,3 +43,21 @@ regexes = ['''\*\*\*REMOVED\*\*\*''']
 # NO `paths` allowlists here, deliberately. A path allowlist matches in EVERY scan mode,
 # so allowlisting a path to silence a live working-tree file also blinds the gate to
 # every secret that file ever contained IN HISTORY. Exempt by form, never by path.
+
+[[allowlists]]
+description = "test fixtures — a token whose body is one character repeated is not a credential"
+# clipborg's own credential filter (src/secrets.rs) has to contain a sample of every shape
+# it blocks, or nothing tests it. Every sample is built from a run of identical characters,
+# which no issued token is. Exempting that FORM keeps a real key of the same shape caught,
+# in that file and in every other. RE2 has no backreferences, so the runs are spelled out.
+regexTarget = "line"
+regexes = ['''0{16,}|1{16,}|a{16,}|A{16,}|z{16,}|Z{16,}''']
+
+[[allowlists]]
+description = "pattern definitions in the generated table — rule text, never a value"
+# src/secrets_generated.rs enumerates the shapes clipborg refuses to store, and a few of
+# those rules ARE literal strings (`bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29t`). A file
+# listing token formats will always look like a file full of tokens. Exempt the line form
+# `regex: r"…"`, which by construction holds a pattern and never a captured value.
+regexTarget = "line"
+regexes = ['''^\s*regex: r#?".*"#?,$''', '''^\s*prefilter: &\[.*\],$''']

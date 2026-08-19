@@ -507,14 +507,7 @@ impl Config {
         // governs the user's own blocklists, and a token is not something anyone meant to
         // keep. `skip_secrets = false` is the way to turn this off.
         let secrets = if self.filters.skip_secrets {
-            crate::secrets::PATTERNS
-                .iter()
-                .map(|p| {
-                    Regex::new(p.regex)
-                        .map(|re| (p.id, re))
-                        .with_context(|| format!("built-in secret pattern {}", p.id))
-                })
-                .collect::<Result<Vec<_>>>()?
+            crate::secrets::PATTERNS.iter().map(LazySecret::new).collect()
         } else {
             Vec::new()
         };
@@ -543,9 +536,8 @@ pub struct CompiledFilters {
     pub apps: Vec<String>,
     pub content: Vec<Regex>,
     pub title: Vec<Regex>,
-    /// Built-in credential shapes, paired with the rule id that matched. The id is the
-    /// only part that may ever be logged.
-    pub secrets: Vec<(&'static str, Regex)>,
+    /// Built-in credential shapes. Compiled on demand — see [`LazySecret`].
+    pub secrets: Vec<LazySecret>,
 }
 
 impl CompiledFilters {
@@ -563,11 +555,66 @@ impl CompiledFilters {
     /// Returns the id rather than a bool so the caller can say *which* shape it was
     /// without ever touching the content — a log line naming the clip would recreate the
     /// leak the filter exists to prevent.
+    ///
+    /// The lowercase copy is made once here rather than once per pattern, and only when
+    /// there is a case-insensitive pattern to serve.
     pub fn secret_shape(&self, content: &str) -> Option<&'static str> {
+        if self.secrets.is_empty() {
+            return None;
+        }
+        let lowered = if self.secrets.iter().any(|s| s.pattern.fold_case) {
+            content.to_lowercase()
+        } else {
+            String::new()
+        };
         self.secrets
             .iter()
-            .find(|(_, re)| re.is_match(content))
-            .map(|(id, _)| *id)
+            .find(|s| s.matches(content, &lowered))
+            .map(|s| s.pattern.id)
+    }
+}
+
+/// A built-in credential pattern whose regex is compiled the first time a clip could
+/// plausibly match it.
+///
+/// Compiling all ~110 patterns eagerly measured 150 ms, which is unnoticeable once in a
+/// daemon and unacceptable in `clipborg insert` — the nvim yank hook runs it on every `y`.
+/// The literal prefilter answers "could this match" without touching a regex engine, so
+/// ordinary text compiles nothing; a clip that does carry a token pays for exactly the one
+/// pattern it tripped.
+///
+/// A pattern that fails to compile is treated as non-matching and reported once, rather
+/// than failing the capture: `secrets::tests::every_pattern_compiles` is what actually
+/// guarantees the table is valid, and losing a whole clip at runtime over a bad regex
+/// would be a worse trade than losing one rule.
+#[derive(Debug)]
+pub struct LazySecret {
+    pattern: &'static crate::secrets::SecretPattern,
+    compiled: std::sync::OnceLock<Option<Regex>>,
+}
+
+impl LazySecret {
+    fn new(pattern: &'static crate::secrets::SecretPattern) -> Self {
+        Self {
+            pattern,
+            compiled: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn matches(&self, content: &str, lowered: &str) -> bool {
+        if !self.pattern.could_match(content, lowered) {
+            return false;
+        }
+        self.compiled
+            .get_or_init(|| match Regex::new(self.pattern.regex) {
+                Ok(re) => Some(re),
+                Err(e) => {
+                    tracing::warn!(rule = self.pattern.id, "built-in secret pattern is invalid: {e}");
+                    None
+                }
+            })
+            .as_ref()
+            .is_some_and(|re| re.is_match(content))
     }
 }
 
@@ -1181,7 +1228,8 @@ mod tests {
 
     #[test]
     fn skip_secrets_false_is_the_way_to_turn_it_off() {
-        let cfg = load_files(&[("config.toml", Some("[filters]\nskip_secrets = false\n"))]).unwrap();
+        let cfg =
+            load_files(&[("config.toml", Some("[filters]\nskip_secrets = false\n"))]).unwrap();
         let f = cfg.compiled_filters().unwrap();
         assert_eq!(f.secret_shape(&format!("ghp_{}", "a".repeat(36))), None);
     }
@@ -1191,8 +1239,14 @@ mod tests {
         // The reason skip_secrets is a switch and not seeded entries in content_regex:
         // arrays replace wholesale, so this local file would have deleted every built-in.
         let cfg = load_files(&[
-            ("config.toml", Some("[filters]\ncontent_regex = [\"^base$\"]\n")),
-            ("config.local.toml", Some("[filters]\ncontent_regex = [\"^local$\"]\n")),
+            (
+                "config.toml",
+                Some("[filters]\ncontent_regex = [\"^base$\"]\n"),
+            ),
+            (
+                "config.local.toml",
+                Some("[filters]\ncontent_regex = [\"^local$\"]\n"),
+            ),
         ])
         .unwrap();
         let f = cfg.compiled_filters().unwrap();

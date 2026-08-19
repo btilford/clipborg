@@ -41,3 +41,7 @@ CLAUDE.local.md
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Python bytecode from scripts/.
+__pycache__/
+*.pyc
