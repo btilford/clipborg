@@ -1,0 +1,51 @@
+# Security gates. Split from ci.yml because these answer a different question — not "does it
+# build" but "is it safe to publish and safe to depend on" — and because they must keep running
+# on a schedule after the last commit, which a push-triggered build does not.
+#
+# DORMANT until the GitHub mirror exists, same as ci.yml. `mise run lint:secrets` and the
+# lefthook pre-commit hook are what actually gate this repo today.
+name: security
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # A dependency advisory lands on a day nobody pushed. Weekly, Monday 06:00 UTC.
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  secrets:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history: the point of this job is that a secret committed months ago and
+          # deleted from the tip is still published. A shallow clone would read clean.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          # Free for personal accounts. An organization-owned repo additionally needs
+          # GITLEAKS_LICENSE; if clipborg ever moves under an org, set that secret or swap
+          # this step for the release binary.
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  deps:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # cargo-deny is installed by the action, not assumed present — there is no local
+      # cargo-deny on the dev box either, and a job that silently skips is worse than none.
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check advisories bans licenses sources

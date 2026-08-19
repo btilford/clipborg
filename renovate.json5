@@ -1,0 +1,44 @@
+{
+  // Renovate config. Dormant alongside the workflows — it only runs once the GitHub mirror
+  // exists and the app is installed. Committed now so the pins added in this branch have
+  // something keeping them current; an unmaintained pin is a stale dependency wearing a
+  // security hat.
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    // Rewrites `uses: owner/action@v1` into `owner/action@<sha> # v1` and then bumps the
+    // SHA in place. This is what makes the SHA pins maintainable rather than a one-off.
+    "helpers:pinGitHubActionDigests",
+  ],
+  timezone: "America/Denver",
+  schedule: ["before 9am on monday"],
+  // Security fixes do not wait for Monday.
+  vulnerabilityAlerts: {
+    enabled: true,
+    schedule: ["at any time"],
+  },
+  osvVulnerabilityAlerts: true,
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["before 9am on the first day of the month"],
+  },
+  packageRules: [
+    {
+      description: "Exact versions in Cargo.toml, not carets — the lockfile is committed and CI should test what ships.",
+      matchManagers: ["cargo"],
+      rangeStrategy: "bump",
+    },
+    {
+      description: "Patch/minor crate updates land as one PR; majors get reviewed one at a time.",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "cargo minor/patch",
+    },
+    {
+      description: "Action digest bumps together — they are mechanical and reviewed as a set.",
+      matchManagers: ["github-actions"],
+      groupName: "github actions",
+      pinDigests: true,
+    },
+  ],
+}
