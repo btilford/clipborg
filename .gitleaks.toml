@@ -1,0 +1,45 @@
+title = "clipborg gitleaks config"
+
+# Inherit gitleaks' full default rule set, then narrow with the allowlists below.
+# Modelled on ~/dotfiles/.gitleaks.toml; the custom rules there are kept because each
+# one caught something the default rules scanned straight past.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "npmrc-authtoken"
+description = "npm registry _authToken (Nexus/Artifactory/npmjs)"
+regex = '''_authToken\s*=\s*\S+'''
+
+[[rules]]
+id = "google-app-password"
+description = "Google app password — four lowercase 4-char groups"
+regex = '''(?i)(password|passwd|pwd)\s*[:=]\s*["']?[a-z]{4}( [a-z]{4}){3}["']?'''
+
+[[rules]]
+id = "bare-secret-export"
+description = "export SECRET=/PASSWORD=/TOKEN= with a literal value"
+# The [^"'$] guard permits `export SECRET="$FROM_ENV"` and catches literals.
+regex = '''export\s+(SECRET|PASSWORD|TOKEN|API_KEY)\s*=\s*["'][^"'$][^"']*["']'''
+
+# clipborg is a clipboard manager, so its own source, docs and example config talk about
+# API keys constantly. Every allowlist below exempts a *form* that cannot carry a value.
+
+[[allowlists]]
+description = "`${VAR}` placeholders — config.toml names a variable, never its value"
+regexTarget = "line"
+regexes = ['''\$\{[A-Z0-9_]+\}''']
+
+[[allowlists]]
+description = "Ollama/llama.cpp/vLLM take any non-empty key; the docs use a literal stub"
+regexTarget = "line"
+regexes = ['''(?i)api_key\s*=\s*"(not-needed|missing-[A-Z0-9_]+|dummy|unused)"''']
+
+[[allowlists]]
+description = "filter-repo redaction marker — a scrubbed secret, never a real one"
+regexTarget = "line"
+regexes = ['''\*\*\*REMOVED\*\*\*''']
+
+# NO `paths` allowlists here, deliberately. A path allowlist matches in EVERY scan mode,
+# so allowlisting a path to silence a live working-tree file also blinds the gate to
+# every secret that file ever contained IN HISTORY. Exempt by form, never by path.

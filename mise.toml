@@ -1,0 +1,40 @@
+# Dev tooling for this repo — the non-cargo half. Optional for building clipborg
+# (`cargo build` needs nothing here); required for the git hooks and the local
+# secret scan, so CI and a dev box run the same versions.
+#
+#   mise install        install the tools below
+#   mise run hooks      install the lefthook git hooks into this clone
+#   mise run lint:secrets   scan TRACKED content for secrets, same as CI
+
+[tools]
+gitleaks = "latest"
+# ubi (direct GitHub binary) — aqua's lefthook build fails attestation in CI.
+"ubi:evilmartians/lefthook" = "latest"
+
+[tasks.hooks]
+description = "Install git hooks (lefthook) into this clone"
+run = "lefthook install"
+
+[tasks."lint:secrets"]
+description = "gitleaks over TRACKED content only"
+# Tracked-only, via `git archive HEAD`, for the reason spelled out in .gitleaks.toml:
+# the alternative is a path allowlist, and a path allowlist also hides whatever that
+# path contained in history. Scanning an export of HEAD means untracked local files
+# (target/, .claude/, .mcp.json) are never seen and need no exemption at all.
+run = '''
+set -eu
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+git archive HEAD | tar -x -C "$tmp"
+cp .gitleaks.toml "$tmp/.gitleaks.toml"
+gitleaks dir "$tmp" -c "$tmp/.gitleaks.toml" --no-banner --redact
+'''
+
+[tasks."lint:history"]
+description = "gitleaks over the FULL git history of every PUSHABLE ref"
+# `--not --glob=refs/spice/*` excludes git-spice's local state ref. That ref holds a
+# metadata blob whose cache key trips the generic-api-key rule, it exists only on a
+# machine that has run git-spice here, and it is never pushed — so the finding is noise
+# that no clone or mirror can ever see. Excluded by REF, not by an allowlist: an
+# allowlist entry would blind the scan to a real key of the same shape everywhere.
+run = "gitleaks git . -c .gitleaks.toml --no-banner --redact --log-opts='--all --not --glob=refs/spice/*'"

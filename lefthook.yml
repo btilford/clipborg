@@ -1,0 +1,18 @@
+# Git hooks, managed by lefthook.
+# Install once per clone:  lefthook install
+#
+# Deliberately narrow: this repo's gate is *secrets*, not formatting. `cargo fmt` is not
+# run here because the tree is not currently rustfmt-clean (see docs/publish-audit.md);
+# wiring a formatter in before that decision is made would reflow files on every commit.
+
+pre-commit:
+  parallel: true
+  commands:
+    gitleaks:
+      run: gitleaks protect --staged -c .gitleaks.toml --no-banner --redact
+    clippy:
+      glob: "*.rs"
+      # No `-D warnings`: the tree carries 8 pre-existing clippy warnings (see
+      # docs/publish-audit.md), so denying them would fail every commit from day one.
+      # Matches what CI runs. Tighten both together, after the backlog is cleared.
+      run: cargo clippy --all-targets
