@@ -171,6 +171,15 @@ fn capture(
             debug!(len = text.len(), "skipping: exceeds max_text_bytes");
             return Ok(());
         }
+        // Before the user's own list, not after: someone whose `content_regex` already
+        // covers forge tokens would otherwise get the silent generic message for the case
+        // most worth naming. Deliberately `info!` too — a clip vanishing without
+        // explanation is the one way this feature becomes a bug report. Only the rule id
+        // is logged; logging the content would rebuild the leak inside the journal.
+        if let Some(rule) = filters.secret_shape(&text) {
+            info!(rule, "skipping: content is a credential");
+            return Ok(());
+        }
         if filters.blocks_content(&text) {
             debug!("skipping: content filter");
             return Ok(());

@@ -20,7 +20,8 @@ replacement with richer metadata and management tooling.
   clipboard and an nvim yank hook merges into one entry.
 - Configurable retention caps per kind, with pinned entries exempt.
 - Configurable capture-blocking filters (app, title, content regex);
-  password-manager clipboard offers are always skipped.
+  password-manager clipboard offers are always skipped, and clips that are
+  literally a GitHub or GitLab token are dropped by default.
 - Full management CLI: list/search/filter, get, copy-back, edit, pin/unpin,
   delete (by id/app/category/kind/age/regex/query), prune.
 - Per-category actions (open in browser, edit file, tmux session, curl,
@@ -254,6 +255,9 @@ dedup_window_secs = 5
 apps          = []   # app_id/class blocklist, e.g. ["org.keepassxc.KeePassXC"]
 content_regex = []   # e.g. ["(?i)api[_-]?key", "-----BEGIN .*PRIVATE KEY"]
 title_regex   = []   # e.g. ["(?i)incognito"]
+skip_secrets  = true # drop clips matching a known GitHub/GitLab token shape. A switch,
+                     # not entries in content_regex above, because that array replaces
+                     # wholesale — one pattern of your own would delete every built-in.
 
 # Nerd Font glyph shown per source app in the TUI list (on the row in flat view, on the
 # app header in tree view). TUI-only: a glyph stands in for an icon a terminal can't
@@ -357,10 +361,19 @@ Worth knowing before you run a clipboard manager at all:
   carrying `x-kde-passwordManagerHint` is skipped before the content is fetched, and the
   macOS backend does the same for `org.nspasteboard.ConcealedType`. A clipboard manager that
   reads a secret and then discards it has still read the secret.
-- **Nothing else is filtered by default.** Tokens, one-time codes and private messages are
-  ordinary clipboard text and will be captured. Use `[filters]` (`apps`, `content_regex`,
-  `title_regex`) to block sources or shapes you never want stored, and `clipborg delete
-  --pattern` to remove what already is.
+- **Forge tokens are dropped before they are stored.** `[filters] skip_secrets` (on by
+  default) matches every documented GitHub and GitLab token format — `ghp_`, `gho_`,
+  `ghu_`/`ghs_`, `ghr_`, `github_pat_`, `glpat-`, `glrt-`, `gldt-`, `gloas-`, `glptt-`,
+  `GR1348941…` and the rest — using the patterns from
+  [gitleaks](https://github.com/gitleaks/gitleaks)' own rule set. Copying a token out of a
+  settings page is completely ordinary, and nobody writes a blocklist entry until after
+  the token has already been captured. These are *shapes*, not guesses: `GITHUB_TOKEN` the
+  variable name is not `ghp_…` the value. A skipped clip logs the rule id that matched —
+  never the content.
+- **Everything else is still captured.** Other providers' keys, one-time codes and private
+  messages are ordinary clipboard text. Use `[filters]` (`apps`, `content_regex`,
+  `title_regex`) for shapes you never want stored, and `clipborg delete --pattern` to
+  remove what already is.
 - **LLM prompt actions send entry content to whatever backend you configured.** A harness is
   a local subprocess; an `[[llm.providers]]` entry is an HTTPS request to a third party.
   Nothing is sent anywhere unless you run a prompt.

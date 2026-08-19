@@ -49,7 +49,13 @@ pub struct Features {
     pub pinning: bool,
     /// The action menu. Off means `[[actions]]` is ignored entirely.
     pub actions: bool,
-    /// App/content/title blocklists. Off means nothing is filtered from capture.
+    /// App/content/title blocklists. Off means the user's own lists are ignored.
+    ///
+    /// It does NOT disable the two protections clipborg applies on its own behalf: a
+    /// password manager's offer is never read, and `filters.skip_secrets` still drops a
+    /// clip that is literally a forge token. Both have their own switch — the second is
+    /// `skip_secrets = false` — so turning either off stays an explicit act rather than a
+    /// side effect of disabling a feature.
     pub filters: bool,
     pub llm: LlmFeatures,
 }
@@ -321,12 +327,30 @@ impl Default for ThemeConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Filters {
     pub apps: Vec<String>,
     pub content_regex: Vec<String>,
     pub title_regex: Vec<String>,
+    /// Drop clips matching a known credential shape (GitHub and GitLab token formats —
+    /// see [`crate::secrets`]). On by default.
+    ///
+    /// Separate from `content_regex` rather than seeded into it, because that array
+    /// replaces wholesale when a local config restates it: anyone adding one pattern of
+    /// their own would silently delete every built-in. This is a switch, not a list.
+    pub skip_secrets: bool,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Self {
+            apps: Vec::new(),
+            content_regex: Vec::new(),
+            title_regex: Vec::new(),
+            skip_secrets: true,
+        }
+    }
 }
 
 impl Config {
@@ -479,8 +503,26 @@ impl Config {
     /// Compiled blocklists, or nothing at all when the feature is off. Still compiles the
     /// regexes when it's on, so a bad pattern is a load error either way it's used.
     pub fn compiled_filters(&self) -> Result<CompiledFilters> {
+        // The built-in credential shapes are not part of the `filters` feature: that flag
+        // governs the user's own blocklists, and a token is not something anyone meant to
+        // keep. `skip_secrets = false` is the way to turn this off.
+        let secrets = if self.filters.skip_secrets {
+            crate::secrets::PATTERNS
+                .iter()
+                .map(|p| {
+                    Regex::new(p.regex)
+                        .map(|re| (p.id, re))
+                        .with_context(|| format!("built-in secret pattern {}", p.id))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         if !self.features.filters {
-            return Ok(CompiledFilters::default());
+            return Ok(CompiledFilters {
+                secrets,
+                ..CompiledFilters::default()
+            });
         }
         let compile = |pats: &[String]| -> Result<Vec<Regex>> {
             pats.iter()
@@ -491,6 +533,7 @@ impl Config {
             apps: self.filters.apps.clone(),
             content: compile(&self.filters.content_regex)?,
             title: compile(&self.filters.title_regex)?,
+            secrets,
         })
     }
 }
@@ -500,6 +543,9 @@ pub struct CompiledFilters {
     pub apps: Vec<String>,
     pub content: Vec<Regex>,
     pub title: Vec<Regex>,
+    /// Built-in credential shapes, paired with the rule id that matched. The id is the
+    /// only part that may ever be logged.
+    pub secrets: Vec<(&'static str, Regex)>,
 }
 
 impl CompiledFilters {
@@ -511,6 +557,17 @@ impl CompiledFilters {
     }
     pub fn blocks_content(&self, content: &str) -> bool {
         self.content.iter().any(|r| r.is_match(content))
+    }
+    /// The id of the first built-in credential shape `content` matches, if any.
+    ///
+    /// Returns the id rather than a bool so the caller can say *which* shape it was
+    /// without ever touching the content — a log line naming the clip would recreate the
+    /// leak the filter exists to prevent.
+    pub fn secret_shape(&self, content: &str) -> Option<&'static str> {
+        self.secrets
+            .iter()
+            .find(|(_, re)| re.is_match(content))
+            .map(|(id, _)| *id)
     }
 }
 
@@ -1094,6 +1151,58 @@ mod tests {
         // The blocklist is still *in* the config; it just stops blocking anything.
         assert_eq!(cfg.filters.apps, ["keepassxc"]);
         assert!(!cfg.compiled_filters().unwrap().blocks_app("keepassxc"));
+    }
+
+    #[test]
+    fn secret_shapes_are_filtered_by_default() {
+        let cfg = Config::default();
+        let f = cfg.compiled_filters().unwrap();
+        let token = format!("glpat-{}", "x".repeat(20));
+        assert_eq!(f.secret_shape(&token), Some("gitlab-pat"));
+        assert_eq!(f.secret_shape("GITLAB_TOKEN"), None);
+    }
+
+    #[test]
+    fn disabling_the_filters_feature_does_not_disable_the_secret_shapes() {
+        // `features.filters` governs the user's own blocklists. A token is not something
+        // anyone meant to keep, so it survives that switch — see Features::filters.
+        let cfg = load_files(&[(
+            "config.toml",
+            Some("[features]\nfilters = false\n[filters]\napps = [\"ghostty\"]\n"),
+        )])
+        .unwrap();
+        let f = cfg.compiled_filters().unwrap();
+        assert!(!f.blocks_app("ghostty"), "user list should be off");
+        assert_eq!(
+            f.secret_shape(&format!("ghp_{}", "a".repeat(36))),
+            Some("github-pat")
+        );
+    }
+
+    #[test]
+    fn skip_secrets_false_is_the_way_to_turn_it_off() {
+        let cfg = load_files(&[("config.toml", Some("[filters]\nskip_secrets = false\n"))]).unwrap();
+        let f = cfg.compiled_filters().unwrap();
+        assert_eq!(f.secret_shape(&format!("ghp_{}", "a".repeat(36))), None);
+    }
+
+    #[test]
+    fn a_local_content_regex_does_not_wipe_the_built_in_shapes() {
+        // The reason skip_secrets is a switch and not seeded entries in content_regex:
+        // arrays replace wholesale, so this local file would have deleted every built-in.
+        let cfg = load_files(&[
+            ("config.toml", Some("[filters]\ncontent_regex = [\"^base$\"]\n")),
+            ("config.local.toml", Some("[filters]\ncontent_regex = [\"^local$\"]\n")),
+        ])
+        .unwrap();
+        let f = cfg.compiled_filters().unwrap();
+        assert!(f.blocks_content("local"));
+        assert!(!f.blocks_content("base"), "arrays replace wholesale");
+        assert_eq!(
+            f.secret_shape(&format!("glpat-{}", "x".repeat(20))),
+            Some("gitlab-pat"),
+            "built-ins must survive a local content_regex"
+        );
     }
 
     /// A disabled kind's bytes must never be read, so the check happens on the offered mime
