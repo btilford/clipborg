@@ -13,6 +13,7 @@ mod ipc;
 mod llm;
 mod platform;
 mod registers;
+mod secure_fs;
 mod theme;
 mod tui;
 
