@@ -1,52 +1,81 @@
 #!/usr/bin/env python3
-"""Regenerate src/secrets_generated.rs from gitleaks' rule set.
+"""Regenerate src/secrets_generated.rs from gitleaks' published rule set.
 
-clipborg blocks a clip that is literally a credential. The shapes come from gitleaks
-(github.com/gitleaks/gitleaks), which curates them properly and updates them when a
-provider changes format — the same source this repo's .gitleaks.toml uses via
+clipborg refuses to store a clip that is literally a credential. The shapes come from
+gitleaks (github.com/gitleaks/gitleaks, MIT), which curates them properly and updates them
+when a provider changes format — the same source this repo's .gitleaks.toml uses via
 `[extend] useDefault = true`.
 
 Two different surfaces, though: that config gates what enters *this git repo*, and the
-generated table gates what enters *the user's clipboard database*. There is no way to
-share a Go tool's compiled rules with a Rust binary, hence this script rather than a
-dependency.
+generated table gates what enters *the user's clipboard database*. No Rust crate publishes
+a rule set of this size as a library — noseyparker's and kingfisher's rule crates are both
+`publish = false`, and the crates.io options are either ~17 patterns or too new to lean on
+for a security control — so the rules are vendored as data.
 
-Run it after a gitleaks release, then run `cargo test` — the tests are what actually
-decide whether the new table is acceptable:
+Source of truth is `config/gitleaks.toml`, the generated config gitleaks commits to its own
+repo. Earlier versions of this script parsed `cmd/generate/config/rules/*.go` instead; the
+TOML is the committed *output* of that same generator, so it says the same thing without a
+hand-rolled Go parser to break on the next refactor. It also ships each rule's `keywords`,
+which is precisely the prefilter this table needs (see PREFILTER below).
 
-    ./scripts/gen-secret-patterns.py
+Run after a gitleaks release, then run the tests — they are what decide whether the new
+table is acceptable:
+
+    ./scripts/gen-secret-patterns.py              # the pinned release below
+    ./scripts/gen-secret-patterns.py --tag v8.31.0
     cargo test secrets
 
 Requires network access. Writes src/secrets_generated.rs; review the diff.
 
 WHAT THIS TAKES, AND WHAT IT LEAVES
 
-Only gitleaks rules whose pattern stands on its own: a documented prefix and a fixed
-shape, matched without needing a nearby keyword. Those cannot plausibly be anything but a
-credential, so they can be dropped silently.
+Only rules whose pattern stands on its own: a documented prefix and a fixed shape, matched
+without needing a nearby keyword. Those cannot plausibly be anything but a credential, so a
+clip carrying one can be dropped silently.
 
-Deliberately NOT taken: gitleaks' `GenerateSemiGenericRegex` rules, which match on an
-identifier near a high-entropy string (`aws_secret… = <40 chars>`). They are right for
-scanning a source file and wrong for a clipboard, where the identifier is usually absent
-and the 40 chars alone are indistinguishable from a hash. Blocking on entropy would eat
-ordinary clips, and a clipboard manager that silently drops things is worse than one that
-stores too much. Anyone who wants that tradeoff has `[filters] content_regex`.
+Deliberately NOT taken: gitleaks' semi-generic rules, which match an identifier near a
+high-entropy string (`aws_secret… = <40 chars>`). They are right for scanning a source file
+and wrong for a clipboard, where the identifier is usually absent and the 40 characters are
+indistinguishable from a hash. Blocking on entropy would eat ordinary clips, and a
+clipboard manager that silently drops things is worse than one that stores too much. Anyone
+who wants that tradeoff has `[filters] content_regex`.
 
-The per-rule exclusions below are the judgement calls; each carries its reason.
+Those rules are recognised by the identifier-proximity idiom `[\\w.-]{0,50}?(?:…)` that
+gitleaks' GenerateSemiGenericRegex helper emits — 101 of 222 rules at v8.30.1. That is a
+shape test rather than the constructor name the old Go-parsing version could read, so IDIOM
+below is the one thing to re-check if upstream changes that helper.
+
+PREFILTER
+
+Each rule's `keywords` are strings the pattern cannot match without, which is exactly what
+the Rust side needs: compiling all ~110 patterns costs ~150 ms — fine once in a daemon,
+absurd in `clipborg insert`, which runs on every nvim yank. The regex is compiled only when
+a clip contains one of the keywords, so ordinary text compiles nothing. gitleaks matches
+keywords case-insensitively and emits them lowercase, so the Rust side folds case for all
+of them.
+
+A rule with no keywords is emitted with an empty prefilter, meaning "always compile" —
+slower, never wrong.
 """
 
-import io
-import json
+import argparse
 import pathlib
 import re
 import subprocess
 import sys
-import tarfile
+import tomllib
 import urllib.request
 
-TARBALL = "https://github.com/gitleaks/gitleaks/archive/refs/heads/master.tar.gz"
-RULES_DIR = "cmd/generate/config/rules/"
+# Pinned rather than `master`: this table is a security control, so it should change when
+# someone runs this script and reads the diff, not when upstream merges a PR.
+DEFAULT_TAG = "v8.30.1"
+CONFIG_URL = "https://raw.githubusercontent.com/gitleaks/gitleaks/{tag}/config/gitleaks.toml"
 OUT = pathlib.Path(__file__).resolve().parent.parent / "src" / "secrets_generated.rs"
+
+# The signature of gitleaks' GenerateSemiGenericRegex: match an identifier, skip up to 50
+# characters, then the secret. Everything carrying it needs context a clipboard does not
+# have.
+IDIOM = r"[\w.-]{0,50}?"
 
 # Rules that are the right shape for a repo scan and the wrong shape for a clipboard.
 EXCLUDE = {
@@ -60,32 +89,43 @@ EXCLUDE = {
     "gitlab-runner-authentication-token-routable": "same, versus gitlab-runner-authentication-token",
 }
 
-# Rules kept, but with a weak alternative removed. A prefix that also occurs inside
-# ordinary base64 is fine for a repo scan (a human triages the hit) and not fine for a
-# clipboard (the clip just disappears).
+# Rules kept, but with a weak alternative removed. A prefix that also occurs inside ordinary
+# base64 is fine for a repo scan (a human triages the hit) and not fine for a clipboard (the
+# clip just disappears).
 OVERRIDE = {
-    # Upstream is `(?:EAAA|sq0atp-)[\w-]{22,60}`. `EAAA` is four base64 characters, and a
-    # run of zero bytes encodes to exactly that — every OpenSSH private key body contains
-    # one, as does most encoded binary. Verified: the `EAAA` alternative claimed an ssh key
-    # before the private-key rule could. Square's own `sq0atp-` prefix is kept.
-    "square-access-token": r"sq0atp-[\w-]{22,60}",
+    # Upstream is `(?:EAAA|sq0atp-)[\w-]{22,60}`, keyword `eaaa`. `EAAA` is four base64
+    # characters, and a run of zero bytes encodes to exactly that — every OpenSSH private
+    # key body contains one, as does most encoded binary. Verified: the `EAAA` alternative
+    # claimed an ssh key before the private-key rule could. Square's `sq0atp-` is kept.
+    "square-access-token": (r"sq0atp-[\w-]{22,60}", ["sq0atp-"]),
 }
 
-# Documented prefixes with no unique-token rule upstream. Kept here rather than in the
-# hand-written module so there is exactly one table, and one place to look.
+# Documented prefixes with no rule upstream. Kept here rather than in the hand-written
+# module so there is exactly one table, and one place to look.
 EXTRA = {
     # Google issues these constantly and gitleaks only covers the AIza… API key.
-    "google-oauth-access-token": r"ya29\.[\w.-]{20,}",
-    "google-oauth-client-secret": r"GOCSPX-[\w-]{28}",
-    "docker-hub-pat": r"dckr_pat_[A-Za-z0-9_-]{27}",
+    "google-oauth-access-token": (r"ya29\.[\w.-]{20,}", ["ya29."]),
+    "google-oauth-client-secret": (r"GOCSPX-[\w-]{28}", ["gocspx-"]),
+    "docker-hub-pat": (r"dckr_pat_[A-Za-z0-9_-]{27}", ["dckr_pat_"]),
     # Google account app passwords: four lowercase quads. The bare form is a real English
-    # sentence often enough ("this that then when") to be unusable, so it is anchored to
-    # the assignment it is nearly always copied with.
-    "google-app-password": r"(?i)(?:password|passwd|pwd)\s*[:=]\s*[\x22']?[a-z]{4}(?: [a-z]{4}){3}",
-    "npmrc-auth-token": r"_authToken\s*=\s*\S{20,}",
+    # sentence often enough ("this that then when") to be unusable, so it is anchored to the
+    # assignment it is nearly always copied with.
+    "google-app-password": (
+        r"(?i)(?:password|passwd|pwd)\s*[:=]\s*[\x22']?[a-z]{4}(?: [a-z]{4}){3}",
+        ["password", "passwd", "pwd"],
+    ),
+    "npmrc-auth-token": (r"_authToken\s*=\s*\S{20,}", ["_authtoken"]),
+    # A GCP service-account key is a JSON blob, and people copy the whole thing. gitleaks
+    # v8.30.1 carries this as a filename rule, which is no use to a clipboard — so it is
+    # matched on the marker every one of those files contains, with the spacing relaxed
+    # because a pretty-printer will have moved it.
+    "gcp-service-account": (
+        r'"type"\s*:\s*"service_account"',
+        ["service_account"],
+    ),
 }
 
-# Presentation only — grouping keeps a 100-line table readable. Order is first-match.
+# Presentation only — grouping keeps a 110-line table readable. Order is first-match.
 GROUPS = [
     # First on purpose. A PEM block is the least ambiguous thing in this table, and its
     # base64 body will incidentally contain other providers' prefixes; first-match order is
@@ -115,48 +155,10 @@ GROUPS = [
     ),
 ]
 
-# `Regex: regexp.MustCompile(`…`)` — a literal, taken as-is.
-LITERAL = re.compile(r"Regex:\s*regexp\.MustCompile\(`([^`]*)`\)")
-# `utils.GenerateUniqueTokenRegex(pattern, ci)` — wrapped in \b(…)(?:['"\s;]|\\[nr]|$)
-# upstream. Only the inner pattern is taken: a clip is usually the bare token with no
-# trailing delimiter, and Rust's regex crate needs no help finding it mid-string.
-UNIQUE = re.compile(r'GenerateUniqueTokenRegex\(\s*(?:`([^`]*)`|"((?:[^"\\]|\\.)*)")', re.S)
-RULE_ID = re.compile(r'RuleID:\s*"([^"]+)"')
-
-
-def fetch_rules() -> dict[str, str]:
-    print(f"fetching {TARBALL}", file=sys.stderr)
-    with urllib.request.urlopen(TARBALL, timeout=120) as r:
-        blob = r.read()
-    rules: dict[str, str] = {}
-    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
-        for member in tar.getmembers():
-            if RULES_DIR not in member.name or not member.name.endswith(".go"):
-                continue
-            f = tar.extractfile(member)
-            if f is None:
-                continue
-            src = f.read().decode()
-            # Split on the struct literal so a RuleID is paired with its own Regex.
-            for block in re.split(r"config\.Rule\{", src)[1:]:
-                rid = RULE_ID.search(block)
-                if not rid:
-                    continue
-                if m := LITERAL.search(block):
-                    rules[rid.group(1)] = m.group(1)
-                elif m := UNIQUE.search(block):
-                    raw = m.group(1)
-                    if raw is None:
-                        raw = m.group(2).encode().decode("unicode_escape")
-                    rules[rid.group(1)] = raw
-    return rules
-
-
-# Rust's regex crate compiles to a DFA with a hard size budget, and a bounded repetition
-# with a large ceiling expands to that many states: `[\w-]{50,1000}` alone blows past
-# 10 MB. Go's RE2 does not care, so upstream writes these freely. An open-ended `{50,}`
-# matches exactly the same strings here — the ceiling only ever mattered as a performance
-# hint — and costs nothing to compile.
+# Rust's regex crate compiles to a DFA with a hard size budget, and a bounded repetition with
+# a large ceiling expands to that many states: `[\w-]{50,1000}` alone blows past 10 MB. Go's
+# RE2 does not care, so upstream writes these freely. An open-ended `{50,}` matches exactly
+# the same strings here — the ceiling only ever mattered as a performance hint.
 BIG_REPEAT = re.compile(r"\{(\d+),(\d{3,})\}")
 
 
@@ -166,121 +168,28 @@ def relax_big_repeats(pattern: str) -> str:
     )
 
 
-# --- literal prefilters -------------------------------------------------------------
-#
-# Compiling all ~110 patterns costs ~150 ms, which is fine once in a daemon and absurd in
-# `clipborg insert` — that runs on every nvim yank. So each pattern also carries the
-# literal string(s) it cannot match without, extracted here, and the regex is compiled
-# lazily only when the clip contains one of them. Ordinary text contains none, so the
-# common path compiles nothing at all.
-#
-# Correctness rests on the extraction being *conservative*: emit a prefilter only when the
-# literal is genuinely required, and emit nothing when that cannot be established. An
-# empty prefilter means "always compile", which is slow but never wrong. The Rust tests
-# check the whole table against both corpora, so an over-eager prefilter shows up as a
-# missed detection there.
+def fetch_rules(tag: str) -> dict[str, tuple[str, list[str]]]:
+    url = CONFIG_URL.format(tag=tag)
+    print(f"fetching {url}", file=sys.stderr)
+    with urllib.request.urlopen(url, timeout=120) as r:
+        config = tomllib.loads(r.read().decode())
 
-METACHARS = set("[]{}()^$|?*+.")
-ESCAPED_LITERAL = set(".-+*?[]{}()^$|/\\\"'")
-
-
-def literal_run(p: str, i: int) -> tuple[str, int]:
-    """Longest literal string starting at i, and where it stopped."""
-    out = []
-    while i < len(p):
-        c = p[i]
-        if c == "\\" and i + 1 < len(p) and p[i + 1] in ESCAPED_LITERAL:
-            out.append(p[i + 1])
-            i += 2
+    rules: dict[str, tuple[str, list[str]]] = {}
+    semi_generic = 0
+    for rule in config["rules"]:
+        # `pkcs12-file` and friends match on path, not content — nothing here to run.
+        if "regex" not in rule:
             continue
-        if c == "\\" or c in METACHARS:
-            break
-        out.append(c)
-        i += 1
-    return "".join(out), i
-
-
-def split_alternatives(body: str) -> list[str]:
-    """Split on `|` at depth 0 — a `|` inside a group or class is not an alternative."""
-    parts, depth, cls, cur = [], 0, False, []
-    i = 0
-    while i < len(body):
-        c = body[i]
-        if c == "\\":
-            cur.append(body[i : i + 2])
-            i += 2
+        if IDIOM in rule["regex"]:
+            semi_generic += 1
             continue
-        if cls:
-            cls = c != "]"
-        elif c == "[":
-            cls = True
-        elif c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-        elif c == "|" and depth == 0:
-            parts.append("".join(cur))
-            cur = []
-            i += 1
-            continue
-        cur.append(c)
-        i += 1
-    parts.append("".join(cur))
-    return parts
-
-
-def prefilter_for(pattern: str) -> tuple[list[str], bool]:
-    """Literals the pattern cannot match without (any-of), and whether to fold case.
-
-    Conservative by construction: anything not clearly a required literal yields `[]`,
-    which means "always compile" — slower, never wrong.
-    """
-    ci = False
-    i = 0
-    alternation = False
-    # Skip leading constructs that consume no characters.
-    while i < len(pattern):
-        if pattern.startswith("(?i)", i):
-            ci = True
-            i += 4
-        elif pattern.startswith("\\b", i):
-            i += 2
-        elif pattern.startswith("(?:", i):
-            i += 3
-            alternation = True
-            break
-        elif pattern[i] == "(":
-            i += 1
-        else:
-            break
-
-    if alternation:
-        # Take the group body, so `(?:ghu|ghs)_…` yields both prefixes.
-        depth, j = 1, i
-        while j < len(pattern) and depth:
-            if pattern[j] == "\\":
-                j += 2
-                continue
-            if pattern[j] == "(":
-                depth += 1
-            elif pattern[j] == ")":
-                depth -= 1
-            j += 1
-        if depth:
-            return [], ci
-        alts = split_alternatives(pattern[i : j - 1])
-    else:
-        alts = [pattern[i:]]
-
-    lits = []
-    for alt in alts:
-        lit, _ = literal_run(alt, 0)
-        # Two characters is the floor: shorter is a weak filter and more likely a
-        # mis-parse than a genuinely required literal.
-        if len(lit) < 2:
-            return [], ci
-        lits.append(lit.lower() if ci else lit)
-    return sorted(set(lits)), ci
+        rules[rule["id"]] = (rule["regex"], sorted(set(rule.get("keywords", []))))
+    print(
+        f"{len(config['rules'])} rules upstream: {len(rules)} self-standing, "
+        f"{semi_generic} semi-generic (skipped)",
+        file=sys.stderr,
+    )
+    return rules
 
 
 def rust_raw(s: str) -> str:
@@ -288,33 +197,38 @@ def rust_raw(s: str) -> str:
 
 
 def main() -> int:
-    rules = fetch_rules()
+    ap = argparse.ArgumentParser(description="Regenerate src/secrets_generated.rs.")
+    ap.add_argument(
+        "--tag", default=DEFAULT_TAG, help=f"gitleaks release tag (default {DEFAULT_TAG})"
+    )
+    args = ap.parse_args()
+
+    rules = fetch_rules(args.tag)
     if len(rules) < 80:
-        print(f"only {len(rules)} rules parsed — upstream layout probably changed", file=sys.stderr)
+        print(f"only {len(rules)} usable rules — upstream layout probably changed", file=sys.stderr)
         return 1
-    print(f"{len(rules)} rules parsed", file=sys.stderr)
 
     for rid in EXCLUDE:
         if rid not in rules:
-            print(f"note: exclusion '{rid}' no longer exists upstream — drop it", file=sys.stderr)
+            print(f"note: exclusion '{rid}' is no longer taken upstream — drop it", file=sys.stderr)
 
-    merged = {k: relax_big_repeats(v) for k, v in rules.items() if k not in EXCLUDE}
-    for rid, pattern in OVERRIDE.items():
+    merged = {
+        rid: (relax_big_repeats(rx), kw) for rid, (rx, kw) in rules.items() if rid not in EXCLUDE
+    }
+    for rid, entry in OVERRIDE.items():
         if rid not in merged:
-            print(f"note: override '{rid}' no longer exists upstream — drop it", file=sys.stderr)
-        merged[rid] = pattern
+            print(f"note: override '{rid}' is no longer taken upstream — drop it", file=sys.stderr)
+        merged[rid] = entry
     merged.update(EXTRA)
 
-    def emit(rid: str, pattern: str) -> str:
-        lits, ci = prefilter_for(pattern)
-        pre = "&[" + ", ".join(rust_raw(l) for l in lits) + "]"
-        return (
-            f'    SecretPattern {{ id: "{rid}", regex: {rust_raw(pattern)}, '
-            f"prefilter: {pre}, fold_case: {str(ci).lower()} }},"
-        )
+    def emit(rid: str) -> str:
+        pattern, keywords = merged[rid]
+        pre = "&[" + ", ".join(rust_raw(k) for k in keywords) + "]"
+        return f'    SecretPattern {{ id: "{rid}", regex: {rust_raw(pattern)}, prefilter: {pre} }},'
 
     out: list[str] = [
         "// @generated by scripts/gen-secret-patterns.py — DO NOT EDIT BY HAND.",
+        f"// Source: gitleaks {args.tag}, config/gitleaks.toml (MIT).",
         "//",
         "// Regenerate after a gitleaks release:  ./scripts/gen-secret-patterns.py",
         "// The curation — what is taken, what is left, and why — lives in that script.",
@@ -330,17 +244,17 @@ def main() -> int:
             continue
         used |= set(ids)
         out.append(f"    // --- {title} " + "-" * max(3, 74 - len(title)))
-        out += [emit(i, merged[i]) for i in ids]
+        out += [emit(i) for i in ids]
     if rest := sorted(set(merged) - used):
         out.append("    // --- Other " + "-" * 67)
-        out += [emit(i, merged[i]) for i in rest]
+        out += [emit(i) for i in rest]
     out += ["];", ""]
 
     OUT.write_text("\n".join(out))
     print(f"wrote {OUT} — {len(merged)} patterns", file=sys.stderr)
     # rustfmt directly, NOT `cargo fmt -- <file>`: that formats every target in the crate
-    # regardless of the paths given, and this tree is not rustfmt-clean (docs/publish-audit.md
-    # 7b). One run of it reflowed 8 unrelated files into a security commit.
+    # regardless of the paths given, and this tree is not rustfmt-clean. One run of it
+    # reflowed 8 unrelated files into a security commit.
     subprocess.run(["rustfmt", "--edition", "2024", str(OUT)], check=False)
     print("now run: cargo test secrets", file=sys.stderr)
     return 0

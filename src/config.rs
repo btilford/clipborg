@@ -562,11 +562,7 @@ impl CompiledFilters {
         if self.secrets.is_empty() {
             return None;
         }
-        let lowered = if self.secrets.iter().any(|s| s.pattern.fold_case) {
-            content.to_lowercase()
-        } else {
-            String::new()
-        };
+        let lowered = content.to_lowercase();
         self.secrets
             .iter()
             .find(|s| s.matches(content, &lowered))
@@ -602,7 +598,7 @@ impl LazySecret {
     }
 
     fn matches(&self, content: &str, lowered: &str) -> bool {
-        if !self.pattern.could_match(content, lowered) {
+        if !self.pattern.could_match(lowered) {
             return false;
         }
         self.compiled
