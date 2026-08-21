@@ -441,10 +441,17 @@ everything you need:
 
 ## Contributing
 
-Build/test instructions, the source-tree map, how the macOS backend is developed from Linux,
-and the local hooks are in [docs/DEVELOPING.md](docs/DEVELOPING.md). The design documents in
-[`docs/`](docs/) are the rationale record — read the relevant `PLAN-*.md` before changing that
-subsystem.
+```sh
+cargo build
+cargo test                      # no external services, no real clipboard, ~1s
+cargo clippy --all-targets
+mise install && mise run hooks  # gitleaks + the pre-commit hook
+```
+
+The macOS backend is developed on Linux — `./scripts/check-macos.sh` typechecks it without
+an Apple SDK, which proves it compiles and nothing more. Commits follow
+[Conventional Commits](https://www.conventionalcommits.org/); a new config key needs a line
+in `examples/config.toml` or a test fails the build.
 
 ## License
 

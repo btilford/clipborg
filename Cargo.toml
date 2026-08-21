@@ -5,7 +5,7 @@ edition = "2024"
 description = "Clipboard history daemon, CLI and TUI for Wayland and macOS, with source-app attribution, categorization, SQLite storage and full-text search."
 license = "MIT"
 readme = "README.md"
-keywords = ["clipboard", "wayland", "tui", "clipboard-manager", "sqlite"]
+keywords = ["clipboard", "wayland", "tui", "clipboard-manager"]
 categories = ["command-line-utilities"]
 # No `repository` key yet, deliberately. The canonical remote is a private host and
 # putting its URL here would publish that hostname in the crate manifest, in
@@ -39,13 +39,13 @@ ureq = { version = "3.3.0", features = ["json", "rustls"] }
 
 # Wayland is one platform's clipboard backend, not clipborg's clipboard. Keeping these here
 # rather than in [dependencies] is what makes `cargo check` on a non-Linux host tell the truth
-# about which code is still tied to wlroots — see docs/PLAN-macos.md.
+# about which code is still tied to wlroots.
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31.14"
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 
 # The macOS backend is developed on Linux: `cargo check --target aarch64-apple-darwin` typechecks
-# all of it without an Apple SDK, because checking doesn't link. See docs/PLAN-macos-capture.md.
+# all of it without an Apple SDK, because checking doesn't link.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSWorkspace", "NSRunningApplication"] }

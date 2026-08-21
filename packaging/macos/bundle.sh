@@ -1,7 +1,7 @@
 #!/bin/sh
 # Assemble clipborg.app around the daemon. Run this on a Mac.
 #
-# The bundle exists for one reason: TCC identity is a bundle id (see docs/PLAN-macos-capture.md,
+# The bundle exists for one reason: TCC identity is a bundle id (see the macOS capture notes,
 # Decision 2). A bare CLI cannot be granted "Paste from Other Apps" or Accessibility in any way
 # that survives a restart, because there is nothing stable for the OS to attach the grant to.
 #

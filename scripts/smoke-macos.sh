@@ -10,7 +10,7 @@
 #
 # What it CANNOT prove, and must not be read as proving: whether the pasteboard permission alert
 # appears. A CI runner has no one to look at a dialog, and an unattended machine may be granted
-# access implicitly. The alert questions in docs/PLAN-macos-capture.md still need a human at a
+# access implicitly. The open questions about that alert still need a human at a
 # real Mac. This test failing means the backend is broken; this test passing means only that it
 # works *here*.
 set -eu
