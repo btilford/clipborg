@@ -1,0 +1,3 @@
+# No blank issues: every path below asks for the one thing that otherwise costs a
+# round trip (compositor, or clipborg version).
+blank_issues_enabled: false

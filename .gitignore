@@ -1,6 +1,43 @@
 /target
 
+# Agent + editor machine-local state. These are currently invisible here only because
+# this machine's global core.excludesfile lists them — on a fresh clone anywhere else
+# they show up untracked and one `git add -A` publishes them. Ignore them in the repo,
+# where the rule travels with the code.
+#
 # Claude Code: machine-local settings and worktree state.
 # A shared .claude/settings.json is intentionally still committable.
 .claude/settings.local.json
 .claude/worktrees/
+.mcp.json
+.aider*
+.opencode/
+CLAUDE.local.md
+
+# Local config the daemon reads. `examples/config.local.toml` is a documented sample and
+# stays tracked; a real one anywhere in the tree is machine-local by definition and is
+# where an API key would sit.
+/config.toml
+/config.local.toml
+
+# Editor scratch and backups — the classic way a secret-bearing file gets committed
+# under a name nobody greps for.
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+
+# Environment files. Never tracked, no exceptions: `.env` is the single most common
+# committed-credential filename there is.
+.env
+.env.*
+!.env.example
+.envrc
+.direnv/
+
+# Logs and local databases — clipborg's own db is real clipboard content.
+*.log
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

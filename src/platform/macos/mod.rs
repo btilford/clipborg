@@ -1,7 +1,7 @@
 //! The macOS (`NSPasteboard`) clipboard backend.
 //!
 //! Written and typechecked on Linux (`cargo check --target aarch64-apple-darwin`); the behavioral
-//! questions it cannot answer are listed as a checklist in `docs/PLAN-macos-capture.md`. Anything
+//! questions it cannot answer are tracked outside the repo, in the macOS capture notes. Anything
 //! in here marked "unverified" means exactly that: it compiles, and no one has watched it run.
 //!
 //! Three things make this different from the Wayland backend, and all three are the OS's doing:

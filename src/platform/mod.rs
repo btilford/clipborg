@@ -21,7 +21,7 @@
 //!   consumer wants it anyway.
 //!
 //! The **watcher** does earn one, because macOS will have *two* — a `changeCount` poll, and a
-//! poll accelerated by a `CGEventTap` (see `docs/PLAN-macos-capture.md`) — selectable at
+//! poll accelerated by a `CGEventTap` — selectable at
 //! runtime by config. That is a real choice at a real call site, which is what a trait is for.
 
 use std::path::PathBuf;

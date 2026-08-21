@@ -1,7 +1,7 @@
 #!/bin/sh
 # Typecheck the macOS build from Linux.
 #
-# The macOS backend is written and compiler-verified on Linux (see docs/PLAN-macos-capture.md);
+# The macOS backend is written and compiler-verified on Linux;
 # the Mac is reserved for the questions a compiler can't answer. This is what keeps that honest:
 # a stray `use` in ipc.rs or a wrong AppKit signature fails here, not on a borrowed laptop.
 #

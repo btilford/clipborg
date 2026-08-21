@@ -1,7 +1,8 @@
 # clipborg
 
 Clipboard history daemon + CLI + TUI for Wayland, with source-app attribution,
-categorization, SQLite storage, and full-text search. Built as a
+categorization, SQLite storage, and full-text search. A macOS backend exists but has
+never run on a Mac — see [Platform support](#platform-support). Built as a
 [clipse](https://github.com/savedra1/clipse)/[cliphist](https://github.com/sentriz/cliphist)
 replacement with richer metadata and management tooling.
 
@@ -42,15 +43,22 @@ replacement with richer metadata and management tooling.
   answer, `llm` for tmux runs, plus `llm_prompts`, `llm_backends`,
   `llm_insert`).
 
+## Platform support
+
+| Platform | State |
+|---|---|
+| Linux / Wayland (wlroots: Hyprland, sway, river, …) | Supported. This is where clipborg is developed and used daily. |
+| macOS | **Compiles, never verified on a Mac.** The NSPasteboard backend is written and typechecked from Linux (`scripts/check-macos.sh`), which proves it builds and nothing more — no macOS code has ever executed. Treat it as unreleased. |
+| X11, Windows | Not implemented. |
+
+Wayland needs a compositor with `wlr-data-control`. Foreign-toplevel support is optional —
+without it, entries are stored without app/title attribution.
+
 ## Install
 
 ```sh
 cargo install --path .
 ```
-
-Requires a Wayland compositor with `wlr-data-control` support. Foreign-toplevel
-support is optional — without it, entries are stored without app/title
-attribution.
 
 If you work inside tmux, the title the compositor reports is tmux's
 `set-titles-string`, so all clips share one title unless it names the session —
@@ -332,6 +340,29 @@ screen, which documents all of this.
 Database: `~/.local/share/clipborg/db.sqlite3`. Images:
 `~/.local/share/clipborg/images/`.
 
+## Privacy and data at rest
+
+Worth knowing before you run a clipboard manager at all:
+
+- **The database is a plain, unencrypted SQLite file** at `~/.local/share/clipborg/db.sqlite3`,
+  with copied images beside it in `images/`. Anything you copied and did not delete is in
+  there in the clear.
+- **It is currently created with the process umask** — `0644` on a typical Linux install,
+  which means any other local user on the machine can read it. On a single-user desktop this
+  is moot; on a shared or multi-account machine it is not. Tightening this to `0600` is a
+  known open item (`docs/publish-audit.md` §7a).
+- **Password-manager offers are never read**, not merely not stored: on Wayland an offer
+  carrying `x-kde-passwordManagerHint` is skipped before the content is fetched, and the
+  macOS backend does the same for `org.nspasteboard.ConcealedType`. A clipboard manager that
+  reads a secret and then discards it has still read the secret.
+- **Nothing else is filtered by default.** Tokens, one-time codes and private messages are
+  ordinary clipboard text and will be captured. Use `[filters]` (`apps`, `content_regex`,
+  `title_regex`) to block sources or shapes you never want stored, and `clipborg delete
+  --pattern` to remove what already is.
+- **LLM prompt actions send entry content to whatever backend you configured.** A harness is
+  a local subprocess; an `[[llm.providers]]` entry is an HTTPS request to a third party.
+  Nothing is sent anywhere unless you run a prompt.
+
 ## Integrations
 
 Ready-to-use setups live in [`examples/`](examples/):
@@ -407,6 +438,20 @@ everything you need:
    compositor's autostart config.
 2. Rebind whatever key opened clipse to open `clipborg tui` instead.
 3. Optionally backfill history from cliphist's database before removing it.
+
+## Contributing
+
+```sh
+cargo build
+cargo test                      # no external services, no real clipboard, ~1s
+cargo clippy --all-targets
+mise install && mise run hooks  # gitleaks + the pre-commit hook
+```
+
+The macOS backend is developed on Linux — `./scripts/check-macos.sh` typechecks it without
+an Apple SDK, which proves it compiles and nothing more. Commits follow
+[Conventional Commits](https://www.conventionalcommits.org/); a new config key needs a line
+in `examples/config.toml` or a test fails the build.
 
 ## License
 
