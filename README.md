@@ -347,10 +347,12 @@ Worth knowing before you run a clipboard manager at all:
 - **The database is a plain, unencrypted SQLite file** at `~/.local/share/clipborg/db.sqlite3`,
   with copied images beside it in `images/`. Anything you copied and did not delete is in
   there in the clear.
-- **It is currently created with the process umask** — `0644` on a typical Linux install,
-  which means any other local user on the machine can read it. On a single-user desktop this
-  is moot; on a shared or multi-account machine it is not. Tightening this to `0600` is a
-  known open item (`docs/publish-audit.md` §7a).
+- **Its permissions are set by clipborg, not by your umask**: the data directory is `0700`
+  and the database, its `-wal`/`-shm` sidecars and every stored image are `0600`. No other
+  local user can read them. Existing installs are tightened in place the next time any
+  clipborg command runs, so upgrading is enough — there is nothing to chmod by hand.
+- **`clipborg edit` round-trips through a temp file**, created `0600` and exclusively, so a
+  clip being edited is not readable by other users of a shared `/tmp` either.
 - **Password-manager offers are never read**, not merely not stored: on Wayland an offer
   carrying `x-kde-passwordManagerHint` is skipped before the content is fetched, and the
   macOS backend does the same for `org.nspasteboard.ConcealedType`. A clipboard manager that

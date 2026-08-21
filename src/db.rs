@@ -13,16 +13,41 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
+/// Open (creating if needed) the clipboard database, private to the user.
+///
+/// Ordering here is load-bearing. The database file is tightened to `0600` *before* WAL is
+/// enabled, because SQLite derives the `-wal` and `-shm` permissions from the database
+/// file's own mode at the moment it creates them. Set the pragma first and the sidecars —
+/// which hold committed clipboard rows just like the main file — are born world-readable.
+/// They are re-checked afterwards anyway; it costs a stat and does not depend on that
+/// SQLite behaviour staying true.
+///
+/// Every CLI subcommand calls this, so an existing 0644 database is tightened by the next
+/// `clipborg list`, not only by a fresh install.
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::secure_fs::create_dir_private(parent)?;
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    crate::secure_fs::tighten_file(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    for sidecar in wal_sidecars(path) {
+        crate::secure_fs::tighten_file(&sidecar)?;
+    }
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     migrate(&conn)?;
     Ok(conn)
+}
+
+/// The two files SQLite puts beside the database in WAL mode. Named by appending to the
+/// full filename, not by replacing an extension: `db.sqlite3` becomes `db.sqlite3-wal`.
+fn wal_sidecars(path: &Path) -> [std::path::PathBuf; 2] {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    [wal.into(), shm.into()]
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
