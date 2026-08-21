@@ -20,7 +20,9 @@ replacement with richer metadata and management tooling.
   clipboard and an nvim yank hook merges into one entry.
 - Configurable retention caps per kind, with pinned entries exempt.
 - Configurable capture-blocking filters (app, title, content regex);
-  password-manager clipboard offers are always skipped.
+  password-manager clipboard offers are always skipped, and a clip that is
+  literally a credential — ~110 token shapes across GitHub, GitLab, AWS,
+  Google, Azure, Cloudflare and more — is dropped by default.
 - Full management CLI: list/search/filter, get, copy-back, edit, pin/unpin,
   delete (by id/app/category/kind/age/regex/query), prune.
 - Per-category actions (open in browser, edit file, tmux session, curl,
@@ -254,6 +256,9 @@ dedup_window_secs = 5
 apps          = []   # app_id/class blocklist, e.g. ["org.keepassxc.KeePassXC"]
 content_regex = []   # e.g. ["(?i)api[_-]?key", "-----BEGIN .*PRIVATE KEY"]
 title_regex   = []   # e.g. ["(?i)incognito"]
+skip_secrets  = true # drop clips matching any of ~110 known credential shapes. A switch,
+                     # not entries in content_regex above, because that array replaces
+                     # wholesale — one pattern of your own would delete every built-in.
 
 # Nerd Font glyph shown per source app in the TUI list (on the row in flat view, on the
 # app header in tree view). TUI-only: a glyph stands in for an icon a terminal can't
@@ -357,10 +362,26 @@ Worth knowing before you run a clipboard manager at all:
   carrying `x-kde-passwordManagerHint` is skipped before the content is fetched, and the
   macOS backend does the same for `org.nspasteboard.ConcealedType`. A clipboard manager that
   reads a secret and then discards it has still read the secret.
-- **Nothing else is filtered by default.** Tokens, one-time codes and private messages are
-  ordinary clipboard text and will be captured. Use `[filters]` (`apps`, `content_regex`,
-  `title_regex`) to block sources or shapes you never want stored, and `clipborg delete
-  --pattern` to remove what already is.
+- **Credentials are dropped before they are stored.** `[filters] skip_secrets` (on by
+  default) recognises ~110 token formats — GitHub, GitLab, AWS, Google/GCP, Azure,
+  Cloudflare, Slack, Stripe, Docker, npm, PyPI, Anthropic, OpenAI, HuggingFace,
+  DigitalOcean, Vault, 1Password, PEM private keys, and more — from
+  [gitleaks](https://github.com/gitleaks/gitleaks)' own rule set. Copying a token out of a
+  settings page is completely ordinary, and nobody writes a blocklist entry until after the
+  token has already been captured. A skipped clip logs the rule id that matched — never the
+  content.
+
+  These are *shapes*, not guesses: a documented prefix and a fixed length, recognisable with
+  no surrounding context. `GITHUB_TOKEN` the variable name is not `ghp_…` the value, and a
+  git SHA is not a secret. gitleaks' keyword-plus-entropy rules (`aws_secret… = <40 chars>`)
+  are deliberately **not** included — they are right for scanning a repository and wrong for
+  a clipboard, where the keyword is usually absent and the 40 characters are
+  indistinguishable from a hash. If you want that tradeoff, `content_regex` is where it
+  goes.
+- **Everything else is still captured.** Other providers' keys, one-time codes and private
+  messages are ordinary clipboard text. Use `[filters]` (`apps`, `content_regex`,
+  `title_regex`) for shapes you never want stored, and `clipborg delete --pattern` to
+  remove what already is.
 - **LLM prompt actions send entry content to whatever backend you configured.** A harness is
   a local subprocess; an `[[llm.providers]]` entry is an HTTPS request to a third party.
   Nothing is sent anywhere unless you run a prompt.

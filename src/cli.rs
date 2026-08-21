@@ -452,6 +452,13 @@ pub fn run() -> Result<()> {
                 bail!("content exceeds max_text_bytes");
             }
             let filters = config.compiled_filters()?;
+            // Same gate as the clipboard path, and in the same order: a yank of a token
+            // out of a config file in nvim is at least as likely as copying one from a
+            // browser, and the named reason beats the silent one.
+            if let Some(rule) = filters.secret_shape(&content) {
+                tracing::info!(rule, "skipping: content is a credential");
+                return Ok(());
+            }
             if filters.blocks_content(&content) {
                 return Ok(());
             }
