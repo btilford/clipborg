@@ -52,7 +52,18 @@ targetRules = [
   "generic-password",
 ]
 regexTarget = "line"
-regexes = ['''^[ \t]*regex: r"''']
+regexes = [
+  # The leading `+?` matters: in `betterleaks git` (history) mode the scanned
+  # line is a diff line, so it carries a `+`. Without it this allowlist held
+  # for the working tree and the history scan still failed.
+  '''^\+?[ \t]*regex: r"''',
+  # Same table, the prefilter literal beside it (older generated revisions spelled
+  # the prefilter out in full rather than truncating it to the prefix).
+  '''^\+?[ \t]*prefilter: &\[r"''',
+  # scripts/gen-secret-patterns.py EXCLUDE map: a kebab-case rule ID mapped to a
+  # prose reason. `nuget-config-password` plus a sentence is not a credential.
+  '''^\+?[ \t]*"[a-z0-9]+(-[a-z0-9]+)+": r?"[a-z][^"]*",''',
+]
 
 [[allowlists]]
 description = "filter-repo redaction marker — a scrubbed secret, never a real one"
