@@ -363,17 +363,17 @@ Worth knowing before you run a clipboard manager at all:
   macOS backend does the same for `org.nspasteboard.ConcealedType`. A clipboard manager that
   reads a secret and then discards it has still read the secret.
 - **Credentials are dropped before they are stored.** `[filters] skip_secrets` (on by
-  default) recognises ~110 token formats — GitHub, GitLab, AWS, Google/GCP, Azure,
+  default) recognises ~210 token formats — GitHub, GitLab, AWS, Google/GCP, Azure,
   Cloudflare, Slack, Stripe, Docker, npm, PyPI, Anthropic, OpenAI, HuggingFace,
   DigitalOcean, Vault, 1Password, PEM private keys, and more — from
-  [gitleaks](https://github.com/gitleaks/gitleaks)' own rule set. Copying a token out of a
-  settings page is completely ordinary, and nobody writes a blocklist entry until after the
-  token has already been captured. A skipped clip logs the rule id that matched — never the
+  [betterleaks](https://github.com/betterleaks/betterleaks)' own rule set. Copying a
+  token out of a settings page is completely ordinary, and nobody writes a blocklist
+  entry until after the token has already been captured. A skipped clip logs the rule id that matched — never the
   content.
 
   These are *shapes*, not guesses: a documented prefix and a fixed length, recognisable with
   no surrounding context. `GITHUB_TOKEN` the variable name is not `ghp_…` the value, and a
-  git SHA is not a secret. gitleaks' keyword-plus-entropy rules (`aws_secret… = <40 chars>`)
+  git SHA is not a secret. Upstream's identifier-proximity rules (`aws_secret… = <40 chars>`)
   are deliberately **not** included — they are right for scanning a repository and wrong for
   a clipboard, where the keyword is usually absent and the 40 characters are
   indistinguishable from a hash. If you want that tradeoff, `content_regex` is where it
