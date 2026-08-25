@@ -468,7 +468,7 @@ everything you need:
 cargo build
 cargo test                      # no external services, no real clipboard, ~1s
 cargo clippy --all-targets
-mise install && mise run hooks  # gitleaks + the pre-commit hook
+mise install && mise run hooks  # betterleaks + the pre-commit hook
 ```
 
 The macOS backend is developed on Linux — `./scripts/check-macos.sh` typechecks it without

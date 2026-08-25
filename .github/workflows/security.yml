@@ -3,7 +3,7 @@
 # on a schedule after the last commit, which a push-triggered build does not.
 #
 # DORMANT until the GitHub mirror exists, same as ci.yml. `mise run lint:secrets` and the
-# lefthook pre-commit hook are what actually gate this repo today.
+# hk pre-commit hook are what actually gate this repo today.
 name: security
 
 on:
@@ -21,7 +21,7 @@ env:
 
 jobs:
   secrets:
-    name: gitleaks
+    name: betterleaks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,12 +30,15 @@ jobs:
           # deleted from the tip is still published. A shallow clone would read clean.
           fetch-depth: 0
           persist-credentials: false
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env:
-          # Free for personal accounts. An organization-owned repo additionally needs
-          # GITLEAKS_LICENSE; if clipborg ever moves under an org, set that secret or swap
-          # this step for the release binary.
-          GITLEAKS_CONFIG: .gitleaks.toml
+      # betterleaks replaced gitleaks on 2026-08-24. Run as a digest-pinned container
+      # rather than an action: betterleaks publishes no GitHub Action, and this also
+      # drops the gitleaks-action licensing caveat (free only for personal accounts; an
+      # org-owned repo needed GITLEAKS_LICENSE).
+      - name: betterleaks git
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            ghcr.io/betterleaks/betterleaks@sha256:8b9d12db5e11ca798029da44923503de5d8cfff6992cffaaa6722fbeb9fc7797 \
+            git . -c .betterleaks.toml --no-banner --redact
 
   deps:
     name: cargo-deny

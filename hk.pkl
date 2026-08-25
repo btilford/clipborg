@@ -1,0 +1,52 @@
+/// Git hooks via hk (https://hk.jdx.dev). Replaced lefthook.yml on 2026-08-24,
+/// and gitleaks with betterleaks at the same time.
+///
+/// No per-clone install where ~/dotfiles' git package is stowed: its
+/// hk.gitconfig registers hk as a config-based git hook (git 2.54+) for every
+/// repo carrying an hk.pkl. Otherwise: `mise run hooks`.
+///
+/// Deliberately narrow: this repo's gate is *secrets*, not formatting. `cargo
+/// fmt` is not run here because the tree is not currently rustfmt-clean — 47
+/// hunks would reflow on the first commit, so adopting a formatter needs its own
+/// deliberate pass.
+amends "package://github.com/jdx/hk/releases/download/v1.56.1/hk@1.56.1#/Config.pkl"
+
+hooks {
+  ["pre-commit"] {
+    stash = "git"
+    steps {
+      // hk stashes unstaged changes first, so the files on disk here ARE the
+      // staged content — the same scope `gitleaks protect --staged` had.
+      ["betterleaks"] {
+        types = List("text")
+        check = "betterleaks dir -c .betterleaks.toml --no-banner --redact {{files}}"
+      }
+      ["clippy"] {
+        glob = List("*.rs")
+        // No `-D warnings`: the tree carries 8 pre-existing clippy warnings, so
+        // denying them would fail every commit from day one. Matches what CI
+        // runs. Tighten both together, after the backlog is cleared.
+        check = "cargo clippy --all-targets"
+      }
+    }
+  }
+
+  // A commit message is published exactly like file content, and pre-commit
+  // cannot see it: it runs before the message file exists.
+  ["commit-msg"] {
+    steps {
+      ["betterleaks"] {
+        check = "betterleaks dir -c .betterleaks.toml --no-banner --redact {{commit_msg_file}}"
+      }
+    }
+  }
+
+  ["check"] {
+    steps {
+      ["betterleaks"] {
+        types = List("text")
+        check = "betterleaks dir -c .betterleaks.toml --no-banner --redact {{files}}"
+      }
+    }
+  }
+}

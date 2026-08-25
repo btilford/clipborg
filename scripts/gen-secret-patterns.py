@@ -82,7 +82,9 @@ EXCLUDE = {
     "sourcegraph-access-token": "one alternative is a bare [a-fA-F0-9]{40} — that is every git SHA",
     "jwt": "developers copy JWTs to decode them; far too routine to swallow silently",
     "curl-auth-user": "a multi-line match over a shell command, not a token shape",
-    "nuget-config-password": "an XML file shape; nobody copies it as a clip",
+    # The trailing pragma (same line, as the scanner requires) exempts a rule ID that
+    # contains the word "password" followed by prose — no credential is present.
+    "nuget-config-password": "an XML file shape; nobody copies it as a clip",  # betterleaks:allow
     "freemius-secret-key": "a PHP source shape, same reason",
     "facebook-access-token": r"\d{15,16}(\||%)… is loose enough to hit ordinary URLs",
     "gitlab-pat-routable": "its prefix is already matched by gitlab-pat; a second rule would only mislabel the log line",
