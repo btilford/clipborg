@@ -9,7 +9,7 @@
 /// fmt` is not run here because the tree is not currently rustfmt-clean — 47
 /// hunks would reflow on the first commit, so adopting a formatter needs its own
 /// deliberate pass.
-amends "package://github.com/jdx/hk/releases/download/v1.56.1/hk@1.56.1#/Config.pkl"
+amends "package://github.com/jdx/hk/releases/download/v2.8.0/hk@2.8.0#/Config.pkl"
 
 hooks {
   ["pre-commit"] {
