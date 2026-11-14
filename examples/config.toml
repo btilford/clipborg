@@ -20,8 +20,10 @@
 # replaces wholesale.
 #
 # Any string here may contain ${VAR}, expanded from the environment at load. `$${` is a
-# literal `${`. A referenced variable that is unset is a hard error at startup, not an
-# empty string.
+# literal `${`. ${VAR:-default} uses `default` when VAR is unset or empty; the default
+# runs to the first `}` and is literal (no nested expansion). An unset ${VAR} with no
+# default expands to "" with a warning naming it — not an error, so the daemon still
+# starts. A provider whose api_key comes out empty fails when it is used, naming it.
 
 # Terminal emulator for `terminal`-mode actions. Unset = $TERMINAL, then ghostty.
 # Does NOT affect `open`-mode actions: those go through xdg-open, which picks its own
@@ -229,7 +231,7 @@ argv_tmux = ["claude", "--allowedTools", "WebFetch"]
 [[llm.providers]]
 id = "anthropic"
 kind = "anthropic"
-api_key = "${ANTHROPIC_API_KEY}"     # expanded at load; an unset var is a hard error
+api_key = "${ANTHROPIC_API_KEY}"     # expanded at load; empty = error when this provider is used
 base_url = "https://api.anthropic.com"   # unset = the default for this kind
 # clipborg ships no model table — a table goes stale within a release, and a wrong id is a
 # clear 404 from the provider rather than a silent misroute. Maintain the list yourself.

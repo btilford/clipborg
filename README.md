@@ -224,9 +224,17 @@ replaces wholesale, since there's no id to key on and no way to guess between "a
 "instead of". An explicitly empty array (`actions = []`) clears the base's.
 
 Any string in either file may contain **`${VAR}`**, expanded from the environment at load;
-`$${` is a literal `${`. **A referenced variable that is unset is a hard error at
-startup** — a missing `ANTHROPIC_API_KEY` fails loudly rather than becoming an empty auth
-header and a puzzling 401 three layers down.
+`$${` is a literal `${`. **`${VAR:-default}`** uses `default` when `VAR` is unset *or*
+empty, as in the shell. The default runs to the first `}` and is taken literally — no
+nested expansion, so `${A:-$B}` is the text `$B` and a default cannot contain `}`.
+
+**An unset variable with no default expands to the empty string**, with one warning per
+variable naming the keys that referenced it (never a value). Config load serves every
+subcommand, the daemon included, so a missing `ANTHROPIC_API_KEY` must not stop clipboard
+history. The key is checked where it is used instead: an LLM run or model discovery
+against a provider whose `api_key` came out empty fails with
+`llm provider <id> has an empty api_key`, not a puzzling 401. Write `${VAR:-}` to say a
+variable may legitimately be unset and silence the warning.
 
 [`examples/config.toml`](examples/config.toml) is a complete, copy-paste starting point:
 a test fails the build if a key exists in the code but not in that file, so it is

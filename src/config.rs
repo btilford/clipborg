@@ -385,11 +385,10 @@ impl Config {
             merged = merge(merged, value.clone());
         }
 
-        // Features are read *before* expansion, and drive it. They have to be: expansion
-        // treats an unset `${VAR}` as a hard error, so without this a base config naming
-        // `${ANTHROPIC_API_KEY}` could not be loaded on a machine that has no such key —
-        // even by a local layer that switches the api backend off. That is precisely the
-        // machine the layering exists to serve, so "off" has to mean "not even expanded".
+        // Features are read *before* expansion, and drive it: a switched-off subtree is not
+        // expanded at all, so a base config naming `${ANTHROPIC_API_KEY}` loads quietly on
+        // the machine whose local layer turns the api backend off — no warning about a key
+        // that machine never meant to have.
         //
         // They are plain bools, so they need no expansion themselves.
         let features: Features = merged
@@ -401,7 +400,15 @@ impl Config {
             .unwrap_or_default();
 
         let skip = disabled_paths(&features);
-        expand_env(&mut merged, "", &skip, &|name| std::env::var(name).ok())?;
+        let mut unset = Vec::new();
+        expand_env(
+            &mut merged,
+            "",
+            &skip,
+            &|name| std::env::var(name).ok(),
+            &mut unset,
+        )?;
+        warn_unset(&unset);
 
         // Deserializing the *merged* value keeps `deny_unknown_fields` working, at the cost
         // of losing which file a bad key came from. `attribute` puts that back.
@@ -687,19 +694,9 @@ fn merge_by_id(under: Vec<toml::Value>, over: Vec<toml::Value>) -> Vec<toml::Val
     out
 }
 
-/// Expand `${VAR}` in every string of the merged value. Strings-everywhere rather than a
-/// list of secret-ish fields: `db_path = "${XDG_DATA_HOME}/clipborg"` is a legitimate want,
-/// and "strings expand, `$$` escapes" is one sentence where a field list goes stale.
-///
-/// `at` is the key path, used only for error messages. `lookup` is injected so tests don't
-/// have to mutate the process environment.
 /// Config subtrees belonging to a switched-off feature. Their strings are left exactly as
-/// written — an unexpanded `${VAR}` in one is inert, because nothing reads it.
-///
-/// This is a short, closed list rather than a general rule because the alternative is worse:
-/// the only other way to let a base config name a key this machine hasn't got is to stop
-/// treating an unset variable as an error, and that trades a loud failure at startup for a
-/// silent empty `Authorization` header and a 401 three layers down.
+/// written — an unexpanded `${VAR}` in one is inert, because nothing reads it, and skipping
+/// it keeps the unset-variable warning to keys this machine actually uses.
 fn disabled_paths(features: &Features) -> Vec<&'static str> {
     let mut skip = Vec::new();
     if !features.actions {
@@ -732,11 +729,18 @@ fn is_skipped(at: &str, skip: &[&str]) -> bool {
     })
 }
 
+/// Expand `${VAR}` in every string of the merged value. Strings-everywhere rather than a
+/// list of secret-ish fields: `db_path = "${XDG_DATA_HOME}/clipborg"` is a legitimate want,
+/// and "strings expand, `$$` escapes" is one sentence where a field list goes stale.
+///
+/// `at` is the key path, recorded with each unset variable pushed onto `unset`. `lookup` is
+/// injected so tests don't have to mutate the process environment.
 fn expand_env(
     value: &mut toml::Value,
     at: &str,
     skip: &[&str],
     lookup: &dyn Fn(&str) -> Option<String>,
+    unset: &mut Vec<Unset>,
 ) -> Result<()> {
     if is_skipped(at, skip) {
         return Ok(());
@@ -749,27 +753,66 @@ fn expand_env(
                 } else {
                     format!("{at}.{key}")
                 };
-                expand_env(child, &path, skip, lookup)?;
+                expand_env(child, &path, skip, lookup, unset)?;
             }
         }
         toml::Value::Array(items) => {
             for (i, child) in items.iter_mut().enumerate() {
-                expand_env(child, &format!("{at}[{i}]"), skip, lookup)?;
+                expand_env(child, &format!("{at}[{i}]"), skip, lookup, unset)?;
             }
         }
-        toml::Value::String(s) => *s = expand_str(s, at, lookup)?,
+        toml::Value::String(s) => *s = expand_str(s, at, lookup, unset)?,
         _ => {}
     }
     Ok(())
 }
 
-/// `${VAR}` → its value; `$${` → a literal `${` (action templates and filter regexes are
+/// An unset `${VAR}` met during expansion: the variable's name and the key path that
+/// referenced it. Never a value — there isn't one, and the warning must not grow one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unset {
+    name: String,
+    at: String,
+}
+
+/// One warning per unset variable, naming every key path that referenced it.
+fn warn_unset(unset: &[Unset]) {
+    let mut names: Vec<&str> = unset.iter().map(|u| u.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let at: Vec<&str> = unset
+            .iter()
+            .filter(|u| u.name == name)
+            .map(|u| u.at.as_str())
+            .collect();
+        tracing::warn!(
+            var = name,
+            at = at.join(", "),
+            "config references an unset environment variable; expanding it to an empty string"
+        );
+    }
+}
+
+/// `${VAR}` → its value; `${VAR:-default}` → its value, or `default` when it is unset *or*
+/// empty (shell semantics); `$${` → a literal `${` (action templates and filter regexes are
 /// strings too, so they need a way out).
 ///
-/// An unset variable is a hard error. That is the whole reason to expand at load: a missing
-/// `ANTHROPIC_API_KEY` must fail here, not become an empty `Authorization` header and a 401
-/// three layers down.
-fn expand_str(s: &str, at: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+/// An unset `${VAR}` with no default expands to the empty string and is recorded in `unset`
+/// for the caller to warn about — it is not an error. Config load serves every subcommand,
+/// the daemon included, and the daemon never touches an LLM: one missing API key must not
+/// take clipboard history down with it. An empty key is caught where it is used instead
+/// (`Provider::key`), so an LLM run still fails naming the provider rather than with a 401.
+///
+/// A default runs to the first `}` and is taken literally — no nested expansion. So
+/// `${A:-$B}` yields `$B` (not B's value), and `${A:-x}y}` yields `xy}`: a default cannot
+/// contain `}`.
+fn expand_str(
+    s: &str,
+    at: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    unset: &mut Vec<Unset>,
+) -> Result<String> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(dollar) = rest.find('$') {
@@ -782,9 +825,20 @@ fn expand_str(s: &str, at: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Res
             let end = after
                 .find('}')
                 .with_context(|| format!("`{at}`: unterminated `${{` in {s:?}"))?;
-            let name = &after[..end];
-            let value = lookup(name).ok_or_else(|| anyhow!("`{at}` references unset `{name}`"))?;
-            out.push_str(&value);
+            let body = &after[..end];
+            match body.split_once(":-") {
+                Some((name, default)) => match lookup(name) {
+                    Some(v) if !v.is_empty() => out.push_str(&v),
+                    _ => out.push_str(default),
+                },
+                None => match lookup(body) {
+                    Some(v) => out.push_str(&v),
+                    None => unset.push(Unset {
+                        name: body.to_string(),
+                        at: at.to_string(),
+                    }),
+                },
+            }
             rest = &after[end + 1..];
         } else {
             out.push('$');
@@ -1267,14 +1321,9 @@ mod tests {
         assert!(no_files.capture.allows_mime("text/plain"));
     }
 
-    /// The case the whole "subtractive" rule exists for, and the one that `validate` being
-    /// feature-aware does *not* cover on its own: `${ENV}` expansion runs over the merged toml
-    /// before anything is deserialized, and an unset variable is a hard error there.
-    ///
-    /// So a committed base config naming `${ANTHROPIC_API_KEY}` has to load on the laptop that
-    /// has no such key — the local layer switches the api backend off, and the placeholder is
-    /// then never expanded at all. Without this, that laptop simply could not load the shared
-    /// config, which is the exact machine the layering was built to serve.
+    /// A switched-off feature's subtree is never expanded: a committed base config naming
+    /// `${ANTHROPIC_API_KEY}` loads on the laptop whose local layer turns the api backend
+    /// off, with the placeholder left inert (and no warning about a key it never wanted).
     #[test]
     fn a_disabled_features_env_placeholders_are_not_expanded() {
         let base = r#"
@@ -1289,12 +1338,36 @@ mod tests {
         let cfg = layered(base, "[features.llm]\napi = false\n").unwrap();
         assert!(cfg.llm.all_providers().is_empty());
 
-        // On: the unset key is still a hard failure, exactly as before. Disabling a feature
-        // must not become a way to smuggle a broken reference past the loader.
-        let err = layered(base, "[features.llm]\napi = true\n")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("NOPE_NOT_SET_ANYWHERE"), "{err}");
+        // On: still loads — an unset key expands to empty and is warned about, and the
+        // failure moves to the point the key is used (`Provider::key`).
+        let cfg = layered(base, "[features.llm]\napi = true\n").unwrap();
+        let p = cfg.llm.provider("anthropic").unwrap();
+        assert_eq!(p.api_key, "");
+        assert!(p.key().is_err());
+    }
+
+    /// The outage this rule exists for: the daemon was down for days because one LLM key
+    /// was unset at login. A config with an unset provider key must load — the daemon never
+    /// calls an LLM — and only a run against that provider fails, naming it.
+    #[test]
+    fn an_unset_provider_key_does_not_stop_config_load() {
+        let cfg = load_files(&[(
+            "config.toml",
+            Some(
+                r#"
+                [[llm.providers]]
+                id = "pi"
+                kind = "openai"
+                base_url = "http://localhost:1/v1"
+                api_key = "${NOPE_CLIPBORG_TEST_UNSET_KEY}"
+                models = ["m"]
+                "#,
+            ),
+        )])
+        .unwrap();
+        let err = cfg.llm.api_target("pi").unwrap_err().to_string();
+        assert!(err.contains("llm provider pi"), "{err}");
+        assert!(err.contains("empty api_key"), "{err}");
     }
 
     /// The skip is a key-path prefix, so it has to cover the array elements under it without
@@ -1328,15 +1401,20 @@ mod tests {
     // tests run in parallel in one process, and mutating the environment out from under the
     // other threads is exactly the kind of flake that isn't worth the fidelity.
 
-    fn expand(s: &str, env: &[(&str, &str)]) -> Result<String> {
+    fn expand_recording(s: &str, env: &[(&str, &str)]) -> Result<(String, Vec<Unset>)> {
         let mut value = toml::Value::String(s.to_string());
         let lookup = |name: &str| {
             env.iter()
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| v.to_string())
         };
-        expand_env(&mut value, "storage.db_path", &[], &lookup)?;
-        Ok(value.as_str().unwrap().to_string())
+        let mut unset = Vec::new();
+        expand_env(&mut value, "storage.db_path", &[], &lookup, &mut unset)?;
+        Ok((value.as_str().unwrap().to_string(), unset))
+    }
+
+    fn expand(s: &str, env: &[(&str, &str)]) -> Result<String> {
+        expand_recording(s, env).map(|(out, _)| out)
     }
 
     #[test]
@@ -1363,12 +1441,57 @@ mod tests {
     }
 
     #[test]
-    fn unset_env_is_an_error_naming_the_key_path() {
-        let err = expand("${NOPE_UNSET}", &[]).unwrap_err().to_string();
-        assert!(
-            err.contains("storage.db_path") && err.contains("NOPE_UNSET"),
-            "error should name both the key path and the variable: {err}"
+    fn unset_env_expands_to_empty_and_is_recorded_with_its_key_path() {
+        let (out, unset) = expand_recording("a${NOPE_UNSET}b", &[]).unwrap();
+        assert_eq!(out, "ab");
+        assert_eq!(
+            unset,
+            vec![Unset {
+                name: "NOPE_UNSET".into(),
+                at: "storage.db_path".into(),
+            }]
         );
+    }
+
+    #[test]
+    fn set_but_empty_env_is_not_reported_as_unset() {
+        let (out, unset) = expand_recording("${EMPTY}", &[("EMPTY", "")]).unwrap();
+        assert_eq!(out, "");
+        assert!(unset.is_empty());
+    }
+
+    #[test]
+    fn default_applies_when_unset_or_empty_like_the_shell() {
+        // Unset → default, and a default means nothing is worth warning about.
+        let (out, unset) = expand_recording("${NOPE:-fallback}", &[]).unwrap();
+        assert_eq!(out, "fallback");
+        assert!(unset.is_empty());
+        // Empty → default (`:-`, not `-`).
+        assert_eq!(expand("${E:-fallback}", &[("E", "")]).unwrap(), "fallback");
+        // Set → the value.
+        assert_eq!(expand("${S:-fallback}", &[("S", "v")]).unwrap(), "v");
+        // An empty default is the explicit "this may be unset" spelling.
+        let (out, unset) = expand_recording("${NOPE:-}", &[]).unwrap();
+        assert_eq!(out, "");
+        assert!(unset.is_empty());
+    }
+
+    /// The default ends at the first `}` and is literal: no nested expansion, and `$$`
+    /// inside it is not an escape.
+    #[test]
+    fn a_default_is_literal_and_ends_at_the_first_brace() {
+        assert_eq!(expand("${NOPE:-$B}", &[("B", "b")]).unwrap(), "$B");
+        assert_eq!(expand("${NOPE:-x}y}", &[]).unwrap(), "xy}");
+        assert_eq!(expand("${NOPE:-a$$b}", &[]).unwrap(), "a$$b");
+        assert_eq!(expand("${NOPE:-a:-b}", &[]).unwrap(), "a:-b");
+        // `${` inside a default does not open a nested placeholder.
+        assert_eq!(expand("${NOPE:-${B}", &[("B", "b")]).unwrap(), "${B");
+    }
+
+    #[test]
+    fn unterminated_placeholder_is_still_an_error() {
+        let err = expand("${NOPE", &[]).unwrap_err().to_string();
+        assert!(err.contains("storage.db_path"), "{err}");
     }
 
     /// Merged-value deserialization loses the file a bad key came from; the error must put
