@@ -174,7 +174,7 @@ name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`
 | `:!cmd` | run a shell command on the selected clip, see below |
 | `:yank`, `:save` | keep the last command's output: copy it, or store it as a clip |
 | `:term cmd` | run a command in a terminal window (for interactive ones) |
-| `:edit` / `:gedit [editor]` | edit the clip in the popup / in an external editor; saved as a new clip |
+| `:edit [editor\|builtin]` / `:gedit [editor]` | edit the clip in your terminal editor (or the popup's own) / your graphical editor; saved as a new clip |
 | `:help` | one-line summary |
 
 Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
@@ -237,31 +237,38 @@ because it is passed through untouched and is usually a typo for the clip.
 | Command | What it does |
 |---|---|
 | `:term cmd` | Runs `cmd` in a terminal window, with `%` and `$CLIPBORG_*` handled exactly as for `:!`. The window stays open on `[exit N — press Enter to close]`, like vim's `:terminal`. The popup closes, since the terminal takes the focus anyway. |
-| `:edit`, `:e` | Edits the clip **in the popup**: gpui-component's code editor with line numbers, syntax highlighting, undo and search. `Ctrl-S` stores the text as a **new** clip (history is append-only; the original stays). `Esc` closes, and asks for a second `Esc` if there are unsaved edits. Works on any platform with no setup. |
-| `:gedit [editor]`, `:ge` | Edits it in an external editor: `[commands] editor` in gui.toml, then `$VISUAL`, then `$EDITOR`. `:gedit zed` overrides that for one run. A terminal editor (nvim, hx, …) opens in the terminal, a graphical one opens directly. When the editor exits, the result is stored as a clip with source `gui-edit` **only if it changed**. |
+| `:edit [editor]`, `:e` | Edits the clip in your **terminal editor**: `[commands] editor`, then `$EDITOR`. It opens in the terminal and the popup closes. `:e hx` overrides the editor for one run. |
+| `:edit builtin` | Edits it **in the popup**: gpui-component's code editor with line numbers, syntax highlighting, undo and search. `Ctrl-S` stores the text as a **new** clip (history is append-only; the original stays). `Esc` closes, and asks for a second `Esc` if there are unsaved edits. This is also what `:edit` does when no editor is configured at all (e.g. a fresh Mac), or with `editor = "builtin"`. |
+| `:gedit [editor]`, `:ge` | Edits it in your **graphical editor**: `[commands] gui_editor` (IntelliJ, zed, code, …), opened directly. There is no environment fallback, because `$VISUAL` is a terminal editor as often as not. |
 
 `:term` and `:gedit` run **detached**, in their own session, and outlive the popup. Their temp
 file is handed over and removed by the terminal script or by the editor's tail:
 `clipborg-gui --store-edit FILE --hash H`. That helper compares the file with the original,
 stores it through the daemon's `insert` op (so a credential is refused, and the reason stays
-on screen for 3 s), and deletes the file. Graphical editors must **block until closed**, or the
-file is read back before you've edited it. `--wait` / `-f` / `--block` is added automatically
-for code, codium, zed, subl, gvim, mvim, kate and gnome-text-editor. The `$CLIPBORG_*`
+on screen for 3 s), and deletes the file. Whichever command launched it, an editor
+that needs a terminal (nvim, hx, …) runs in one, and any other runs directly. Graphical editors
+must **block until closed**, or the file is read back before you've edited it. `--wait` / `-f`
+/ `--block` is added automatically for the JetBrains launchers (idea, pycharm, rustrover,
+goland, webstorm, clion, phpstorm, rider, datagrip, fleet), code, codium, zed, subl, gvim,
+mvim, kate and gnome-text-editor. JetBrains' `--wait` returns when the file's tab closes, not
+when the IDE quits. The `$CLIPBORG_*`
 variables travel inside the script as quoted `export`s, because a single-instance terminal may
 not pass its environment through.
 
 ```toml
 [commands]
 terminal = "ghostty"   # run as `ghostty -e sh -c …`; unset = the daemon's `terminal`, $TERMINAL, ghostty
-editor = "zed"         # :gedit; unset = $VISUAL, $EDITOR
+editor = "nvim"        # :edit — terminal editor; "builtin" = the popup's; unset = $EDITOR, then builtin
+gui_editor = "idea"    # :gedit — graphical editor; no fallback
 ```
 
 The daemon's `config` op now also serves its `terminal`, so `:term` opens the same terminal as
 your terminal-mode actions.
 
-Tested end to end with a fake terminal and a fake editor (scripts standing in for each): the
-launch, the script, `jq` reading `%`, the env, the `--store-edit` helper, the daemon `insert`,
-the unchanged-edit no-op, and the temp-file cleanup.
+Tested end to end with stand-in scripts named `nvim` and `idea`, plus a fake terminal. `nvim`
+was routed through the terminal, `idea` ran directly with `--wait`, and both edits were stored
+with source `gui-edit` and the clip's filetype. The test also covered `:term`'s script with `jq`
+reading `%` and the env, the unchanged-edit no-op, and the temp-file cleanup.
 
 `clipborg-gui -c CMD` runs a command once the history has loaded, like vim's `-c`. It can be
 repeated: `-c 'set opacity 0.6' -c '!wc -l %'`.

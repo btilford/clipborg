@@ -38,9 +38,10 @@ pub enum Command {
     SaveOutput,
     /// `:term cmd`, `:terminal` — run a command in a terminal window (for interactive ones).
     Term(String),
-    /// `:edit`, `:e` — edit the clip in the popup's own editor.
-    Edit,
-    /// `:gedit [editor]`, `:ge` — edit it in the external editor (gui.toml, `$VISUAL`, `$EDITOR`).
+    /// `:edit [editor]`, `:e` — edit the clip in the terminal editor (`[commands] editor`, then
+    /// `$EDITOR`); `builtin` (or nothing configured) = the popup's own editor.
+    Edit(Option<String>),
+    /// `:gedit [editor]`, `:ge` — edit it in the graphical editor (`[commands] gui_editor`).
     GEdit(Option<String>),
 }
 
@@ -167,7 +168,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "te" | "ter" | "term" | "terminal" => {
             Err("E471: Argument required: :term command  (e.g. :term nvim %)".into())
         }
-        "e" | "edit" => Ok(Command::Edit),
+        "e" | "edit" => Ok(Command::Edit((!rest.is_empty()).then(|| rest.to_string()))),
         "ge" | "gedit" => Ok(Command::GEdit((!rest.is_empty()).then(|| rest.to_string()))),
         "sav" | "save" => Ok(Command::SaveOutput),
         other => Err(format!("E492: Not an editor command: {other}")),
@@ -313,7 +314,7 @@ pub fn complete(line: &str) -> Option<String> {
 pub fn help() -> String {
     let opts: Vec<&str> = FIELDS.iter().map(|f| option_name(*f)).collect();
     format!(
-        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit  ·  :gedit [editor]  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
+        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit [editor|builtin]  ·  :gedit [editor]  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
         opts.join(",")
     )
 }
@@ -409,7 +410,11 @@ mod tests {
         assert_eq!(parse("save"), Ok(Command::SaveOutput));
         assert_eq!(parse("term nvim %"), Ok(Command::Term("nvim %".into())));
         assert!(parse("term").is_err());
-        assert_eq!(parse("e"), Ok(Command::Edit));
+        assert_eq!(parse("e"), Ok(Command::Edit(None)));
+        assert_eq!(
+            parse("e builtin"),
+            Ok(Command::Edit(Some("builtin".into())))
+        );
         assert_eq!(parse("gedit"), Ok(Command::GEdit(None)));
         assert_eq!(
             parse("ge zed --wait"),

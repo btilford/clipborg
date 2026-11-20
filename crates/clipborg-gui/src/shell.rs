@@ -266,6 +266,19 @@ const WAIT_FLAGS: &[(&str, &str)] = &[
     ("gvim", "-f"),
     ("mvim", "-f"),
     ("kate", "--block"),
+    // JetBrains launchers (Toolbox scripts and `idea.sh` alike): `--wait` returns when the
+    // file's tab is closed, not when the IDE quits.
+    ("idea", "--wait"),
+    ("idea.sh", "--wait"),
+    ("pycharm", "--wait"),
+    ("rustrover", "--wait"),
+    ("goland", "--wait"),
+    ("webstorm", "--wait"),
+    ("clion", "--wait"),
+    ("phpstorm", "--wait"),
+    ("rider", "--wait"),
+    ("datagrip", "--wait"),
+    ("fleet", "--wait"),
     ("gnome-text-editor", "--standalone"),
 ];
 
@@ -640,6 +653,11 @@ mod tests {
         assert_eq!(blocking_editor("zed --wait"), "zed --wait");
         assert_eq!(blocking_editor("/usr/bin/gvim"), "/usr/bin/gvim -f");
         assert_eq!(blocking_editor("nvim"), "nvim");
+        assert_eq!(blocking_editor("idea"), "idea --wait");
+        assert_eq!(
+            blocking_editor("/opt/jetbrains/bin/idea.sh"),
+            "/opt/jetbrains/bin/idea.sh --wait"
+        );
         assert!(needs_terminal("nvim"));
         assert!(!needs_terminal("zed --wait"));
         let sc = edit_script(

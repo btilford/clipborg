@@ -138,10 +138,13 @@ pub struct CommandsConfig {
     /// Terminal emulator, run as `TERMINAL -e sh -c …`. Unset = the daemon's `terminal`, then
     /// `$TERMINAL`, then ghostty — the same chain the daemon's terminal actions use.
     pub terminal: Option<String>,
-    /// `:gedit`'s editor. A terminal editor (nvim, hx, …) opens in the terminal; a graphical
-    /// one opens directly and must block until closed (`--wait`, added automatically for the
-    /// editors known to need it). Unset = `$VISUAL`, then `$EDITOR`.
+    /// `:edit`'s editor — a terminal one (nvim, hx, …), opened in the terminal. `"builtin"` =
+    /// the popup's own editor. Unset = `$EDITOR`, then builtin.
     pub editor: Option<String>,
+    /// `:gedit`'s editor — a graphical one (idea, zed, code, …), opened directly. It must block
+    /// until closed; `--wait` & co. are added for the editors known to need it. No fallback:
+    /// `$VISUAL` is a terminal editor as often as not.
+    pub gui_editor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

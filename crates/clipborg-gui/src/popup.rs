@@ -51,12 +51,12 @@ enum Launch {
     Pipe,
     /// `:term` — in a terminal window; the popup closes.
     Term,
-    /// `:gedit` — in an external editor; the result is stored if changed.
-    GEdit,
+    /// `:edit` / `:gedit` with an external editor; the result is stored if changed.
+    Editor,
 }
 
 struct PendingShell {
-    /// The command for Pipe/Term, the editor for GEdit.
+    /// The command for Pipe/Term, the editor for Editor.
     cmd: String,
     target: ShellTarget,
     reason: String,
@@ -831,19 +831,23 @@ impl Popup {
             Command::Yank => self.yank_output(cx),
             Command::SaveOutput => self.save_output(cx),
             Command::Term(cmd) => self.launch(cmd, Launch::Term, cx),
-            Command::Edit => {
-                self.close_shell();
-                self.open_editor(cx);
-            }
-            Command::GEdit(editor) => {
+            Command::Edit(editor) => {
                 let editor = editor
                     .or_else(|| self.gui_config.commands.editor.clone())
-                    .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
                     .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()));
                 match editor {
-                    Some(ed) => self.launch(ed, Launch::GEdit, cx),
+                    Some(ed) if ed != "builtin" => self.launch(ed, Launch::Editor, cx),
+                    _ => {
+                        self.close_shell();
+                        self.open_editor(cx);
+                    }
+                }
+            }
+            Command::GEdit(editor) => {
+                match editor.or_else(|| self.gui_config.commands.gui_editor.clone()) {
+                    Some(ed) => self.launch(ed, Launch::Editor, cx),
                     None => self.say(
-                        "E: no editor — set [commands] editor in gui.toml, or $VISUAL/$EDITOR",
+                        "E: no graphical editor — set [commands] gui_editor in gui.toml (e.g. \"idea\"), or :gedit EDITOR",
                     ),
                 }
             }
@@ -954,7 +958,7 @@ impl Popup {
         match p.launch {
             Launch::Pipe => self.start_shell(p.cmd, p.target, cx),
             Launch::Term => self.start_external(p.cmd, p.target, false, cx),
-            Launch::GEdit => self.start_external(p.cmd, p.target, true, cx),
+            Launch::Editor => self.start_external(p.cmd, p.target, true, cx),
         }
     }
 
@@ -2361,7 +2365,7 @@ impl Popup {
                         let what = match p.launch {
                             Launch::Pipe => format!("Run  :!{}  on it?", p.cmd),
                             Launch::Term => format!("Run  :term {}  on it?", p.cmd),
-                            Launch::GEdit => format!("Open it in {}?", p.cmd),
+                            Launch::Editor => format!("Open it in {}?", p.cmd),
                         };
                         (what, p.reason.clone())
                     })
