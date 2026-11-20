@@ -31,4 +31,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # All from crates.io: deny.toml rejects git sources, and a crates.io release is an immutable,
 # reviewable artifact where a Zed git rev is neither. See ADR-001 for why this library.
 gpui-kit = "=0.10.0"
-gpui-component = "=0.10.0"
+# `syntect` = the preview's code highlighter. Chosen over the tree-sitter backend because the
+# workspace already builds syntect (the TUI uses it) and it covers every language with one
+# feature instead of one grammar crate each.
+gpui-component = { version = "=0.10.0", features = ["syntect"] }

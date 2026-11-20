@@ -57,8 +57,8 @@ hl.window_rule({
 })
 ```
 
-The default layer-surface route needs none of this. Its equivalents (blur, keeping it out of
-screen sharing) are layer rules keyed on the namespace `clipborg-gui`.
+The default layer-surface route needs none of this. Blur comes from the app itself (below).
+Keeping it out of screen sharing is a layer rule keyed on the namespace `clipborg-gui`.
 
 ## Theming
 
@@ -75,12 +75,27 @@ destructive confirms. Three layers apply, and later layers win:
    replaces the file by rename and polling works unchanged on macOS.
 3. **`gui.toml` `[theme]`:** any token you set explicitly.
 
+**Translucency and blur.** The frame paints `surface` at `surface_opacity`, and the window
+asks the compositor to blur what's behind it (`WindowBackgroundAppearance::Blurred`). GPUI
+does that over `ext-background-effect-v1`, or KDE's blur protocol where that is all there is.
+Hyprland 0.57 advertises `ext-background-effect-v1`, so no compositor rule is needed, and the
+blur region is rounded to `radius`. Turn it off with `blur = false`. Opacity and blur are fixed
+when the window opens, so changing them needs a re-summon. Colours still follow wallust live.
+
+Two gpui-kit defaults would otherwise get in the way, and both are overridden:
+- Client-side decorations make its `Root` pad the window with a 20 px shadow inset and draw a
+  1 px light window border, which shows as a white line round the frame. The popup asks for
+  server decorations instead.
+- `Root` paints the theme background opaque under everything, which would cancel
+  `surface_opacity`. That token is set transparent.
+
 `$XDG_CONFIG_HOME/clipborg/gui.toml`, every key optional:
 
 ```toml
 [theme]
 accent = "#ff6600"
 surface_opacity = 0.85
+blur = true                    # compositor background blur (needs surface_opacity < 1)
 font_mono = "JetBrains Mono"   # "monospace"/"sans-serif" are resolved through fontconfig
 
 [wallust]
@@ -95,9 +110,28 @@ pin_accent = true              # default: the daemon's [theme] pin_accent
 [gpui-kit](https://gpui-kit.com) `=0.10.0` provides GPUI (`gpui-pre =0.3.12`), gpui-base and
 gpui-component. From gpui-component this crate uses the **Input** (the search field: IME,
 selection, clipboard, caret) and the **Theme** global (the input and scrollbars take their
-colours from the tokens). The list is GPUI's own `uniform_list`, which is virtualised. It is
+colours from the tokens), and the **Markdown `TextView`** with its **syntect** highlighter
+backend for the preview (see Preview below). The list is GPUI's own `uniform_list`, which is virtualised. It is
 not gpui-component's `List`, because that delegate owns its own search box and key handling,
 and both would fight the QML key map. Everything else is plain `div`s.
+
+## Preview
+
+Text clips render as one of three things, chosen by `src/preview.rs`:
+
+| Shown as | When |
+|---|---|
+| **Markdown** | `filetype` is `markdown`, or the text has a standalone heading, a fence, a checkbox or a link plus enough other Markdown structure. A run of `#` lines is a comment block, not headings, and bullets alone are not enough, because YAML lists look the same. |
+| **Highlighted code** | `filetype` is set (nvim yanks, the TUI's rule), or the content sniffs as code: a shebang, valid JSON, XML/HTML, a diff, config files (TOML / INI / YAML), keyword shapes (Rust, Python, Lua, Go, SQL, JS), or a shell command line. A `code` clip that names no language still gets a code block. |
+| **Plain text** | everything else, and anything over 128 KiB |
+
+Markdown and code both go through gpui-component's Markdown `TextView`. Code is wrapped in a
+fence whose info string is the language, and the fence is longer than any backtick run inside
+the clip. The **syntect** backend (cargo feature `syntect` on gpui-component) highlights it,
+in gpui-component's dark or light syntax palette, picked from `bg`'s luminance. Syntect is
+already in the workspace for the TUI, and it covers every language with one feature, where
+the tree-sitter backend would need a grammar crate for each. Images render from the entry's
+`image_path`.
 
 ## Key map
 
@@ -147,9 +181,10 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 
 - **LLM panel.** None of it is ported: `llm_prompts`, `llm`/`llm_stream`, `llm_backends`, the
   result view.
-- **Preview.** Plain text only, with no syntax highlighting (the TUI's `syntect` pass isn't
-  reused yet). Images render from the entry's `image_path`. App icons are category glyphs
-  rather than freedesktop icon lookups.
+- **Preview.** Language detection without a `filetype` is a heuristic: a wrong guess shows
+  wrong colours, never wrong text. Syntax colours are gpui-component's stock dark/light
+  palette, not derived from wallust. App icons are category glyphs rather than freedesktop
+  icon lookups.
 - **No shader effects** (EnergyBorder, Shimmer, Reflection) and no open/close animation.
   `anim_med` is carried but unused.
 - **Copy and act block the UI thread** for the one round trip before exit, a few ms. Every

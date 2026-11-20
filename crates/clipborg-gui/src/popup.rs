@@ -12,12 +12,14 @@ use clipborg_ipc::{
     RegistersResp, Request,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::text::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::de::DeserializeOwned;
 
 use crate::keymap::{self, Cmd, Focus, Key, Overlay};
 use crate::model::{Model, Row, RowKind, parse_duration_secs};
+use crate::preview;
 use crate::theme::{GuiConfig, Tokens};
 
 const PIN_MODES: [&str; 4] = ["none", "session", "until", "forever"];
@@ -90,6 +92,17 @@ fn resolve_generic(name: &str) -> String {
 /// Push the tokens into gpui-component's global theme so its widgets (the search input,
 /// scrollbars) match the hand-drawn parts.
 pub fn apply_component_theme(t: &Tokens, cx: &mut App) {
+    // Start from gpui-component's stock palette of the same lightness, so every colour not
+    // mapped below (Markdown tables, inline code, links…) fits the bg instead of falling
+    // through to the light defaults. `change` resets the colours; the overrides follow.
+    let mode = if t.is_dark() {
+        gpui_component::ThemeMode::Dark
+    } else {
+        gpui_component::ThemeMode::Light
+    };
+    if gpui_component::Theme::global(cx).mode != mode {
+        gpui_component::Theme::change(mode, None, cx);
+    }
     let theme = gpui_component::Theme::global_mut(cx);
     let c = &mut theme.colors;
     c.background = hsla(t.bg);
@@ -110,15 +123,45 @@ pub fn apply_component_theme(t: &Tokens, cx: &mut App) {
     c.list_hover = hsla(t.accent).opacity(0.08);
     c.list_active = hsla(t.accent).opacity(0.2);
     c.list_active_border = hsla(t.accent);
+    // Markdown preview. gpui-component's `accent` is a hover/chip fill, not our accent colour.
+    c.accent = hsla(t.accent).opacity(0.18);
+    c.accent_foreground = hsla(t.fg);
+    c.link = hsla(t.accent);
+    c.link_hover = hsla(t.accent);
+    c.link_active = hsla(t.accent);
+    c.table = transparent_black();
+    c.table_even = hsla(t.surface).opacity(0.4);
+    c.table_head = hsla(t.surface);
+    c.table_head_foreground = hsla(t.fg);
+    c.table_hover = hsla(t.accent).opacity(0.08);
+    c.table_row_border = hsla(t.subtext).opacity(0.3);
     theme.font_family = font_family(&t.font_ui);
     theme.mono_font_family = font_family(&t.font_mono);
     theme.font_size = px(t.font_size);
     theme.mono_font_size = px(t.font_size);
     theme.radius = px(t.radius);
+    // Code blocks in the preview: the bundled dark/light syntax palette matching the bg.
+    theme.highlight_theme = if t.is_dark() {
+        gpui_component::highlighter::HighlightTheme::default_dark()
+    } else {
+        gpui_component::highlighter::HighlightTheme::default_light()
+    };
+    // Root (gpui-kit's window root) paints `tokens.background` OPAQUE under everything,
+    // which would defeat `surface_opacity`; the frame draws its own translucent surface, so
+    // the root's must be clear. Tokens are rebuilt from the colours set above first — editing
+    // `colors` alone leaves the tokens, which most widgets read, on the stock theme.
+    theme.colors.window_border = transparent_black();
+    theme.tokens = (&theme.colors).into();
+    theme.tokens.background = transparent_black().into();
+    // Field edits on the global don't reach the Base layer (scrollbars) or the text-view
+    // defaults (the code-block highlighter, which captures `highlight_theme`) until this.
+    gpui_component::Theme::sync_base(cx);
 }
 
 pub struct Options {
     pub close_on_blur: bool,
+    /// Search text to open with (`--query`).
+    pub query: Option<String>,
 }
 
 pub struct Popup {
@@ -224,6 +267,9 @@ impl Popup {
         })
         .detach();
 
+        if let Some(q) = this.opts.query.clone() {
+            this.input.update(cx, |s, cx| s.set_value(q, window, cx));
+        }
         this.input.update(cx, |s, cx| s.focus(window, cx));
         this
     }
@@ -798,8 +844,11 @@ impl Focusable for Popup {
 }
 
 impl Render for Popup {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens.clone();
+        // Rounds the compositor blur region (and the transparent corners) to the frame.
+        window.set_client_corner_radii(Corners::all(px(t.radius)));
+
         let (fg, sub, accent, surface, bg) = (
             hsla(t.fg),
             hsla(t.subtext),
@@ -1103,10 +1152,19 @@ impl Popup {
                         .max_w_full()
                         .object_fit(ObjectFit::Contain)
                         .into_any_element(),
-                    (_, Some(text)) => div()
-                        .whitespace_normal()
-                        .child(clip_text(text))
+                    (_, Some(text)) => match preview::classify(e, text) {
+                        preview::Kind::Plain => div()
+                            .whitespace_normal()
+                            .child(clip_text(text))
+                            .into_any_element(),
+                        kind => TextView::markdown(
+                            ("preview-md", e.id as u64),
+                            preview::markdown_source(&kind, text),
+                        )
+                        .selectable(true)
+                        .w_full()
                         .into_any_element(),
+                    },
                     _ => div()
                         .text_color(sub)
                         .child(e.preview.clone())

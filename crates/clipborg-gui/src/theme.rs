@@ -33,6 +33,10 @@ pub struct Tokens {
     pub font_mono: String,
     /// Backdrop fade, in ms. Carried for parity; the prototype doesn't animate yet.
     pub anim_med: u32,
+    /// Ask the compositor to blur what's behind the translucent frame
+    /// (`ext-background-effect-v1`, or KDE blur). Not a Theme.qml token: the QML dialog gets
+    /// blur from a compositor rule instead. Only takes effect when `surface_opacity < 1`.
+    pub blur: bool,
 }
 
 impl Default for Tokens {
@@ -54,6 +58,7 @@ impl Default for Tokens {
             font_ui: "sans-serif".into(),
             font_mono: "monospace".into(),
             anim_med: 200,
+            blur: true,
         }
     }
 }
@@ -75,6 +80,7 @@ pub struct TokenOverrides {
     pub font_ui: Option<String>,
     pub font_mono: Option<String>,
     pub anim_med: Option<u32>,
+    pub blur: Option<bool>,
 }
 
 /// `[wallust]` in gui.toml.
@@ -102,6 +108,28 @@ fn expand_tilde(p: &Path) -> PathBuf {
     match (p.strip_prefix("~"), dirs::home_dir()) {
         (Ok(rest), Some(home)) => home.join(rest),
         _ => p.to_path_buf(),
+    }
+}
+
+impl Tokens {
+    /// Whether the window should request compositor blur. Decided at window creation: the
+    /// background appearance is a window option, so toggling `blur` needs a re-summon.
+    pub fn wants_blur(&self) -> bool {
+        self.blur && self.surface_opacity < 1.0
+    }
+
+    /// Relative luminance of `bg` is below the WCAG midpoint — pick dark syntax colours.
+    pub fn is_dark(&self) -> bool {
+        let lin = |c: u8| {
+            let v = c as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let Rgb(r, g, b) = self.bg;
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) < 0.18
     }
 }
 
@@ -206,6 +234,9 @@ impl GuiConfig {
         }
         if let Some(v) = o.anim_med {
             t.anim_med = v;
+        }
+        if let Some(v) = o.blur {
+            t.blur = v;
         }
         t
     }

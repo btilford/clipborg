@@ -6,6 +6,7 @@ mod instance;
 mod keymap;
 mod model;
 mod popup;
+mod preview;
 mod theme;
 
 use anyhow::Result;
@@ -15,11 +16,12 @@ use crate::popup::{Options, Popup};
 use crate::theme::GuiConfig;
 
 const USAGE: &str = "\
-usage: clipborg-gui [--config PATH] [--window] [--no-close-on-blur]
+usage: clipborg-gui [--config PATH] [--query TEXT] [--window] [--no-close-on-blur]
 
 Toggles the clipborg popup: opens it, or closes the one already open.
 
   --config PATH        gui.toml to read (default: $XDG_CONFIG_HOME/clipborg/gui.toml)
+  --query TEXT         open with this search already typed
   --window             open an ordinary window instead of a Wayland layer-shell overlay
   --no-close-on-blur   keep the popup open when it loses focus (debugging)
 ";
@@ -30,6 +32,7 @@ struct Args {
     config: Option<std::path::PathBuf>,
     window: bool,
     close_on_blur: bool,
+    query: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -37,6 +40,7 @@ fn parse_args() -> Result<Args> {
         config: GuiConfig::default_path(),
         window: false,
         close_on_blur: true,
+        query: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -46,6 +50,12 @@ fn parse_args() -> Result<Args> {
                     it.next()
                         .ok_or_else(|| anyhow::anyhow!("--config needs a path"))?
                         .into(),
+                )
+            }
+            "--query" => {
+                a.query = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow::anyhow!("--query needs text"))?,
                 )
             }
             "--window" => a.window = true,
@@ -116,6 +126,14 @@ fn main() -> Result<()> {
 
     let kind = window_kind(&args);
     let close_on_blur = args.close_on_blur;
+    let query = args.query.clone();
+    // Fixed at window creation. Decided from gui.toml alone (the daemon's theme only moves
+    // colours, never opacity or blur), so it is known before the window opens.
+    let background = if gui_config.tokens(None, &Default::default()).wants_blur() {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Transparent
+    };
 
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -133,14 +151,29 @@ fn main() -> Result<()> {
             is_resizable: false,
             is_minimizable: false,
             app_id: Some("clipborg-gui".into()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
+            window_background: background,
+            // Server, not Client: with client decorations gpui-kit's Root pads the window with a
+            // 20 px shadow inset and draws a 1 px window border — a white line around the
+            // frame. A popup draws its own frame, and a layer surface has no server
+            // decorations to receive anyway.
+            window_decorations: Some(WindowDecorations::Server),
             ..Default::default()
         };
         let open = |kind: WindowKind, cx: &mut App| {
             let gui_config = gui_config.clone();
+            let query = query.clone();
             gpui_kit::open_window(options(kind, cx), cx, move |window, cx| {
-                cx.new(|cx| Popup::new(gui_config, Options { close_on_blur }, window, cx))
+                cx.new(|cx| {
+                    Popup::new(
+                        gui_config,
+                        Options {
+                            close_on_blur,
+                            query,
+                        },
+                        window,
+                        cx,
+                    )
+                })
             })
         };
 
