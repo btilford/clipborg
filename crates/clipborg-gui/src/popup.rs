@@ -213,6 +213,8 @@ pub struct Popup {
     /// The config as saved, for Esc in the settings screen to revert to.
     saved_config: GuiConfig,
     settings_index: usize,
+    /// The rows list; the selected row is kept scrolled into view.
+    settings_scroll: ScrollHandle,
     settings_mode: SettingsMode,
     /// The text-field editor (a gpui-component Input: cursor, selection, paste, undo).
     settings_input: Entity<InputState>,
@@ -246,7 +248,9 @@ impl Popup {
         .detach();
 
         let settings_input = cx.new(|cx| InputState::new(window, cx));
-        // Colours preview while typed: every time the text parses, the popup repaints with it.
+        // Values preview while typed: every time the text parses, the popup repaints with it.
+        // Not the palette path, where a half-typed path would flip the theme to the fallback
+        // palette on each keystroke.
         cx.subscribe_in(
             &settings_input,
             window,
@@ -256,7 +260,7 @@ impl Popup {
                 {
                     let field = settings::FIELDS[this.settings_index];
                     let text = input.read(cx).value().to_string();
-                    if field.is_color()
+                    if field != settings::Field::PalettePath
                         && let Some(base) = this.edit_before.clone()
                     {
                         let mut cfg = base;
@@ -302,6 +306,7 @@ impl Popup {
                 .as_deref()
                 .and_then(|p| std::fs::read_to_string(p).ok()),
             settings_index: 0,
+            settings_scroll: ScrollHandle::new(),
             settings_mode: SettingsMode::Normal,
             settings_input,
             edit_before: None,
@@ -516,6 +521,7 @@ impl Popup {
     fn open_settings(&mut self) {
         self.saved_config = self.gui_config.clone();
         self.settings_index = 0;
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
         self.settings_mode = SettingsMode::Normal;
         self.settings_msg = None;
         self.overlay = Overlay::Settings;
@@ -535,10 +541,6 @@ impl Popup {
 
     fn start_field_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = settings::FIELDS[self.settings_index];
-        if field.kind() != settings::Kind::Text {
-            self.settings_msg = Some("h / l change this one".into());
-            return;
-        }
         let text = field.edit_text(&self.gui_config, &self.tokens);
         self.edit_before = Some(self.gui_config.clone());
         self.settings_mode = SettingsMode::Edit;
@@ -913,6 +915,9 @@ impl Popup {
                     _ => return,
                 };
                 *idx = (*idx as isize + d).clamp(0, len.saturating_sub(1) as isize) as usize;
+                if self.overlay == Overlay::Settings {
+                    self.settings_scroll.scroll_to_item(self.settings_index);
+                }
             }
             Cmd::OverlayClose => {
                 if self.overlay == Overlay::Settings {
@@ -1673,7 +1678,7 @@ impl Popup {
 
         let hint = match self.settings_mode {
             SettingsMode::Normal => {
-                "j/k move  ·  h/l change  ·  Enter edit  ·  r reset  ·  :w save  ·  :q close"
+                "j/k move  ·  h/l step  ·  Enter type a value  ·  r reset  ·  :w save  ·  :q close"
             }
             SettingsMode::Edit => "Enter apply  ·  Esc cancel  ·  empty = inherited",
             SettingsMode::Command => ":w  :wq  :x  :q  :q!",
@@ -1748,6 +1753,7 @@ impl Popup {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
                     .flex()
                     .flex_col()
                     .gap(px(1.))

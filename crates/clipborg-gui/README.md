@@ -128,8 +128,8 @@ never saves here:
 
 | Mode | Keys |
 |---|---|
-| normal | `j`/`k` move · `h`/`l` (←/→) step a number or choice · `Enter`/`i` edit a text field · `r` reset to inherited · `:` command line · `Esc` leave (refused while edits are unsaved) |
-| editing a field | a full text input (cursor, selection, paste). `Enter` applies, `Esc` restores. Empty means inherited. A colour must be `#rrggbb` and previews live while you type |
+| normal | `j`/`k` move (the list scrolls to follow) · `h`/`l` (←/→) step a number or choice · `Enter`/`i` type a value into any field · `r` reset to inherited · `:` command line · `Esc` leave (refused while edits are unsaved) |
+| editing a field | a full text input (cursor, selection, paste), previewed live while the text parses. `Enter` applies, `Esc` restores, empty means inherited. Numbers are range-checked, not clamped (opacity 0.1–1, font size 8–32, radius 0–32, padding 0–48). Colours are `#rrggbb`, backdrop is `none`/`blur`/`mica`/`mica-alt`, and switches are `on`/`off`/`inherit` |
 | `:` command line | `:w` save · `:wq` / `:x` save and close · `:q` close (E37 if unsaved) · `:q!` discard and close |
 
 - Every change previews live on the popup itself. The panel sits over the preview pane with

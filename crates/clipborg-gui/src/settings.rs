@@ -59,11 +59,14 @@ pub const FIELDS: [Field; 17] = [
     Field::PinAccent,
 ];
 
+/// Below 0.1 the frame is effectively invisible and the text floats over the desktop.
+const OPACITY: (f32, f32) = (0.1, 1.0);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// `h`/`l` step it.
+    /// `h`/`l` step it; Enter also edits it as text.
     Stepped,
-    /// Enter edits it as text.
+    /// Text only: Enter edits it.
     Text,
 }
 
@@ -220,7 +223,20 @@ impl Field {
     /// The text a text field's editor starts with: the effective value, so editing "#ff6600
     /// (wallust)" starts from "#ff6600".
     pub fn edit_text(self, cfg: &GuiConfig, tokens: &Tokens) -> String {
+        let tri = |v: Option<bool>| match v {
+            Some(true) => "on".to_string(),
+            Some(false) => "off".to_string(),
+            None => String::new(),
+        };
         match self {
+            Field::Opacity => format!("{:.2}", tokens.surface_opacity),
+            Field::Backdrop => tokens.backdrop.name().to_string(),
+            Field::FontSize => format!("{}", tokens.font_size),
+            Field::Radius => format!("{}", tokens.radius),
+            Field::Pad => format!("{}", tokens.pad),
+            Field::Wallust => tri(cfg.wallust.enabled),
+            Field::WarmBase => tri(cfg.wallust.warm_base),
+            Field::PinAccent => tri(cfg.wallust.pin_accent),
             Field::FontUi => tokens.font_ui.clone(),
             Field::FontMono => tokens.font_mono.clone(),
             Field::PalettePath => cfg.palette_path().map(|p| tilde(&p)).unwrap_or_default(),
@@ -231,14 +247,49 @@ impl Field {
         }
     }
 
-    /// Set a text field. Empty text resets it to inherited. A colour must be `#rrggbb`.
+    /// Set any field from text — what the panel's editor and `:set` both use. Empty text
+    /// resets it to inherited. Out-of-range numbers are refused, not clamped: a typed value
+    /// that silently became another one would be a surprise.
     pub fn set_text(self, cfg: &mut GuiConfig, text: &str) -> Result<(), String> {
         let text = text.trim();
         if text.is_empty() {
             self.reset(cfg);
             return Ok(());
         }
+        let label = self.label();
+        let num = |lo: f32, hi: f32| -> Result<f32, String> {
+            let v: f32 = text
+                .parse()
+                .map_err(|_| format!("{label}: not a number: {text}"))?;
+            if (lo..=hi).contains(&v) {
+                Ok(v)
+            } else {
+                Err(format!("{label}: {v} is outside {lo}–{hi}"))
+            }
+        };
+        let tri = || -> Result<Option<bool>, String> {
+            match text.to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" | "1" => Ok(Some(true)),
+                "off" | "false" | "no" | "0" => Ok(Some(false)),
+                "auto" | "daemon" | "inherit" | "default" => Ok(None),
+                _ => Err(format!("{label}: on, off or inherit, not {text}")),
+            }
+        };
         match self {
+            Field::Opacity => cfg.theme.surface_opacity = Some(num(OPACITY.0, OPACITY.1)?),
+            Field::FontSize => cfg.theme.font_size = Some(num(8.0, 32.0)?),
+            Field::Radius => cfg.theme.radius = Some(num(0.0, 32.0)?),
+            Field::Pad => cfg.theme.pad = Some(num(0.0, 48.0)?),
+            Field::Backdrop => {
+                let b = Backdrop::ALL
+                    .into_iter()
+                    .find(|b| b.name() == text.to_ascii_lowercase())
+                    .ok_or_else(|| format!("backdrop: none, blur, mica or mica-alt, not {text}"))?;
+                cfg.theme.backdrop = Some(b);
+            }
+            Field::Wallust => cfg.wallust.enabled = tri()?,
+            Field::WarmBase => cfg.wallust.warm_base = tri()?,
+            Field::PinAccent => cfg.wallust.pin_accent = tri()?,
             Field::FontUi => cfg.theme.font_ui = Some(text.into()),
             Field::FontMono => cfg.theme.font_mono = Some(text.into()),
             Field::PalettePath => cfg.wallust.path = Some(PathBuf::from(text)),
@@ -247,7 +298,7 @@ impl Field {
                     Rgb::parse_hex(text).ok_or_else(|| format!("not a #rrggbb colour: {text}"))?;
                 *f.color_slot(cfg).expect("colour field") = Some(format!("#{:06x}", c.to_u32()));
             }
-            f => return Err(format!("{} is not a text field", f.label())),
+            _ => unreachable!("every field is handled above"),
         }
         Ok(())
     }
@@ -258,8 +309,9 @@ impl Field {
         let (t, w) = (&mut cfg.theme, &mut cfg.wallust);
         match self {
             Field::Opacity => {
-                let v =
-                    ((tokens.surface_opacity + 0.02 * d).clamp(0.3, 1.0) * 100.0).round() / 100.0;
+                let v = ((tokens.surface_opacity + 0.02 * d).clamp(OPACITY.0, OPACITY.1) * 100.0)
+                    .round()
+                    / 100.0;
                 t.surface_opacity = Some(v);
             }
             Field::Backdrop => {
@@ -567,7 +619,32 @@ mod tests {
         let before = cfg.clone();
         Field::FontMono.adjust(&mut cfg, &t, 1);
         assert_eq!(cfg, before);
-        assert!(Field::Opacity.set_text(&mut cfg, "0.5").is_err());
+        // stepped fields take typed values too
+        assert_eq!(Field::Opacity.set_text(&mut cfg, "0.5"), Ok(()));
+        assert_eq!(cfg.theme.surface_opacity, Some(0.5));
+        assert!(
+            Field::Opacity
+                .set_text(&mut cfg, "1.5")
+                .unwrap_err()
+                .contains("outside")
+        );
+        assert!(Field::Opacity.set_text(&mut cfg, "half").is_err());
+        assert_eq!(
+            cfg.theme.surface_opacity,
+            Some(0.5),
+            "a bad value changes nothing"
+        );
+        Field::FontSize.set_text(&mut cfg, "15").unwrap();
+        assert_eq!(cfg.theme.font_size, Some(15.0));
+        Field::Backdrop.set_text(&mut cfg, "Mica-Alt").unwrap();
+        assert_eq!(cfg.theme.backdrop, Some(Backdrop::MicaAlt));
+        Field::WarmBase.set_text(&mut cfg, "off").unwrap();
+        assert_eq!(cfg.wallust.warm_base, Some(false));
+        Field::WarmBase.set_text(&mut cfg, "inherit").unwrap();
+        assert_eq!(cfg.wallust.warm_base, None);
+        let t = tokens(&cfg);
+        assert_eq!(Field::Opacity.edit_text(&cfg, &t), "0.50");
+        assert_eq!(Field::Backdrop.edit_text(&cfg, &t), "mica-alt");
     }
 
     #[test]
