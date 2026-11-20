@@ -2,6 +2,7 @@
 //! daemon, in GPUI. Run it to summon the popup; run it again (or press Esc, or click away)
 //! to dismiss it. Talks to the daemon only over `clipborg.sock`.
 
+mod command;
 mod instance;
 mod keymap;
 mod model;

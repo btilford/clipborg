@@ -130,7 +130,7 @@ never saves here:
 |---|---|
 | normal | `j`/`k` move (the list scrolls to follow) · `h`/`l` (←/→) step a number or choice · `Enter`/`i` type a value into any field · `r` reset to inherited · `:` command line · `Esc` leave (refused while edits are unsaved) |
 | editing a field | a full text input (cursor, selection, paste), previewed live while the text parses. `Enter` applies, `Esc` restores, empty means inherited. Numbers are range-checked, not clamped (opacity 0.1–1, font size 8–32, radius 0–32, padding 0–48). Colours are `#rrggbb`, backdrop is `none`/`blur`/`mica`/`mica-alt`, and switches are `on`/`off`/`inherit` |
-| `:` command line | `:w` save · `:wq` / `:x` save and close · `:q` close (E37 if unsaved) · `:q!` discard and close |
+| `:` command line | the shared command line below. In the panel, `:q` & co. close the panel rather than the popup |
 
 - Every change previews live on the popup itself. The panel sits over the preview pane with
   no dimming, so the list and frame behind it stay visible. `[+]` in the title means unsaved
@@ -145,6 +145,40 @@ never saves here:
 **Why in the popup and not a tray icon:** a tray icon needs a resident process, and the popup
 deliberately has none; each summon is a fresh, short-lived window. The popup is also the thing
 being themed, so it is the best preview there is.
+
+## Command line
+
+`:` opens a vim-style command line. It works in **list or preview focus** (in the search
+field `:` is just a character to search for) and inside the settings panel. While open it
+takes every key. `Enter` runs, `Esc` / `Ctrl-C` cancels, `Tab` completes the command or option
+name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`E492`, `E518`,
+`E37`, …).
+
+| Command | Does |
+|---|---|
+| `:set opt=v`, `:set opt v`, `:set opt:v` | set an option, same names and checks as the settings panel, previewed at once |
+| `:set opt+=n` / `opt-=n` | step a number (`opacity`, `fontsize`, `radius`, `padding`) |
+| `:set opt?` (or bare `:set opacity`) | show the effective value and where it comes from |
+| `:set opt&` | back to inherited |
+| `:set wallust` / `nowallust` / `wallust!` / `invwallust` | switches: on / off / toggle |
+| `:w` | save to gui.toml (same comment-preserving writer as the panel) |
+| `:wq`, `:x` | save and close |
+| `:q` | close; refused with E37 while `:set` changes are unsaved |
+| `:q!` | discard and close |
+| `:settings` | open the settings panel |
+| `:tab urls`, `:tab 3` | switch tab by name or number |
+| `:tree` | flat ⇄ tree |
+| `:pin forever\|session\|none`, `:pin 24h` | pin the selected clip |
+| `:delete`, `:d` | delete the selected clip |
+| `:help` | one-line summary |
+
+Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
+`accent`, `bg`, `surface`, `fg`, `subtext`, `urgent`, `wallust`, `wallust_path`, `warm_base`,
+`pin_accent`. `:set` changes the open popup only, until `:w`.
+
+Planned next: `:!cmd`, which runs a shell command on the selected clip. The clip will reach the
+command as `%` (a temp file, or the clip's own image or file), as `$CLIPBORG_*` environment
+variables and on stdin, and never by being spliced into the command text.
 
 ## Components
 
@@ -214,6 +248,7 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
 | Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |
 | registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
+| `:` | command line (not in QML): `:set`, `:w`, `:q`, `:tab`, `:pin`, … | new | list/preview focus; see Command line |
 | Ctrl-, / ⚙ | settings panel (not in QML) | new | `--settings` opens on it; vim keys, `:w` saves; see Settings screen |
 | Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
 | t / h (LLM list) | tmux run / backend picker | ❌ | LLM |

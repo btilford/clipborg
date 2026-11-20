@@ -220,7 +220,14 @@ pub struct Popup {
     settings_input: Entity<InputState>,
     /// The config as it was when a field edit started, for Esc to restore.
     edit_before: Option<GuiConfig>,
+    /// The `:` command line is open.
+    cmdline: bool,
     command_buf: String,
+    /// This session's commands, for ↑/↓.
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    /// What was typed before ↑ started walking the history.
+    history_draft: String,
     /// Panel-local message: a rejected value, an unknown command, unsaved-changes warnings.
     settings_msg: Option<SharedString>,
     /// What the window was last told; `render` re-applies when the tokens disagree.
@@ -310,7 +317,11 @@ impl Popup {
             settings_mode: SettingsMode::Normal,
             settings_input,
             edit_before: None,
+            cmdline: false,
             command_buf: String::new(),
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
             settings_msg: None,
             applied_background: window_background(&tokens),
             gui_config,
@@ -575,37 +586,196 @@ impl Popup {
         window.focus(&self.focus_handle, cx);
     }
 
-    fn run_settings_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// A message for whichever place the command was typed: the settings panel's bottom line,
+    /// or the popup's status line.
+    fn say(&mut self, msg: impl Into<SharedString>) {
+        if self.overlay == Overlay::Settings {
+            self.settings_msg = Some(msg.into());
+        } else {
+            self.status = Some(msg.into());
+        }
+    }
+
+    fn history_step(&mut self, dir: i32) {
+        if self.history.is_empty() {
+            return;
+        }
+        let last = self.history.len() - 1;
+        let next = match (self.history_pos, dir < 0) {
+            (None, true) => {
+                self.history_draft = self.command_buf.clone();
+                Some(last)
+            }
+            (None, false) => None,
+            (Some(p), true) => Some(p.saturating_sub(1)),
+            (Some(p), false) if p >= last => None,
+            (Some(p), false) => Some(p + 1),
+        };
+        self.history_pos = next;
+        self.command_buf = match next {
+            Some(p) => self.history[p].clone(),
+            None => self.history_draft.clone(),
+        };
+    }
+
+    /// Run the `:` line. The same commands work in the main popup and in the settings panel;
+    /// only `:q` & co. mean different things — close the panel there, the popup here.
+    fn run_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::command::{self, Command, Pin, SetAction};
         let line = std::mem::take(&mut self.command_buf);
-        self.settings_mode = SettingsMode::Normal;
-        match settings::parse_command(&line) {
-            Ok(settings::Command::Write) => {
+        self.cmdline = false;
+        self.history_pos = None;
+        if !line.trim().is_empty() && self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+        }
+        let in_settings = self.overlay == Overlay::Settings;
+        let leave = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if in_settings {
+                this.close_settings(window, cx);
+            } else {
+                cx.quit();
+            }
+        };
+        let cmd = match command::parse(&line) {
+            Ok(c) => c,
+            Err(e) if e.is_empty() => return,
+            Err(e) => return self.say(e),
+        };
+        match cmd {
+            Command::Write => {
                 self.save_settings();
             }
-            Ok(settings::Command::WriteQuit) => {
+            Command::WriteQuit => {
                 if self.save_settings() {
-                    self.close_settings(window, cx);
+                    leave(self, window, cx);
                 }
             }
-            Ok(settings::Command::Quit) if self.settings_dirty() => {
-                self.settings_msg =
-                    Some("E37: No write since last change (add ! to override)".into());
+            Command::Quit if self.settings_dirty() => {
+                self.say("E37: No write since last change (add ! to override)");
             }
-            Ok(settings::Command::Quit) => self.close_settings(window, cx),
-            Ok(settings::Command::ForceQuit) => {
+            Command::Quit => leave(self, window, cx),
+            Command::ForceQuit => {
                 self.gui_config = self.saved_config.clone();
                 self.retheme(cx);
-                self.close_settings(window, cx);
+                leave(self, window, cx);
             }
-            Err(e) if e.is_empty() => {}
-            Err(e) => self.settings_msg = Some(e.into()),
+            Command::Set(op) => {
+                let f = op.field;
+                let name = command::option_name(f);
+                let result = match op.action {
+                    SetAction::Show => {
+                        let v = f.display(&self.gui_config, &self.tokens, &self.config.theme);
+                        return self.say(format!("{name}={v}"));
+                    }
+                    SetAction::Reset => {
+                        f.reset(&mut self.gui_config);
+                        Ok(())
+                    }
+                    SetAction::Assign(v) => f.set_text(&mut self.gui_config, &v),
+                    SetAction::Add(n) => {
+                        let cur: f32 = f
+                            .edit_text(&self.gui_config, &self.tokens)
+                            .parse()
+                            .unwrap_or(0.0);
+                        let v = ((cur + n) * 100.0).round() / 100.0;
+                        f.set_text(&mut self.gui_config, &v.to_string())
+                    }
+                    SetAction::Switch(to) => {
+                        let on = to.unwrap_or_else(|| !self.switch_is_on(f));
+                        f.set_text(&mut self.gui_config, if on { "on" } else { "off" })
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        self.retheme(cx);
+                        let v = f.display(&self.gui_config, &self.tokens, &self.config.theme);
+                        let hint = if self.settings_dirty() {
+                            "  [+] :w to save"
+                        } else {
+                            ""
+                        };
+                        self.say(format!("{name}={v}{hint}"));
+                    }
+                    Err(e) => self.say(format!("E474: {e}")),
+                }
+            }
+            Command::Settings => self.open_settings(),
+            Command::Tab(name) => {
+                let i = match name.parse::<usize>() {
+                    Ok(n) if n >= 1 => Some(n - 1),
+                    _ => self.model.tabs.iter().position(|t| t.label == name),
+                };
+                match i {
+                    Some(i) if i < self.model.tabs.len() => {
+                        let changed = self.model.switch_tab(i);
+                        self.tab_changed(changed, cx);
+                    }
+                    _ => {
+                        let names: Vec<&str> = self.model.tabs.iter().map(|t| t.label).collect();
+                        self.say(format!("E474: no tab {name} ({})", names.join(", ")));
+                    }
+                }
+            }
+            Command::Tree => {
+                self.model.toggle_tree();
+                self.refresh_hint(window, cx);
+                self.requery(cx);
+            }
+            Command::Pin(pin) => {
+                let Some(id) = self.model.current_clip().map(|e| e.id) else {
+                    return self.say("E35: no clip selected");
+                };
+                if !self.config.feature("pinning") {
+                    return self.say("pinning is disabled in clipborg's config");
+                }
+                let mut req = EntryReq::id(id);
+                match pin {
+                    Pin::Mode(m) => req.pin_mode = Some(m.into()),
+                    Pin::UntilSecs(secs) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        req.pin_mode = Some("until".into());
+                        req.expires_at = Some(now + secs);
+                    }
+                }
+                self.request(Request::Pin(req), cx, |this, _: OkResp, cx| {
+                    this.requery(cx)
+                });
+            }
+            Command::Delete => {
+                if let Some(id) = self.model.current_clip().map(|e| e.id) {
+                    self.delete(
+                        DeleteReq {
+                            ids: vec![id],
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                } else {
+                    self.say("E35: no clip selected");
+                }
+            }
+            Command::Help => self.say(command::help()),
+        }
+    }
+
+    /// The effective state of a switch, for `:set opt!` to toggle.
+    fn switch_is_on(&self, f: settings::Field) -> bool {
+        let w = &self.gui_config.wallust;
+        match f {
+            settings::Field::Wallust => self.gui_config.wallust_source().is_some(),
+            settings::Field::WarmBase => w.warm_base.unwrap_or(self.config.theme.warm_base),
+            settings::Field::PinAccent => w.pin_accent.unwrap_or(self.config.theme.pin_accent),
+            _ => false,
         }
     }
 
     /// Write gui.toml. Returns whether it worked; the panel stays open either way.
     fn save_settings(&mut self) -> bool {
         let Some(path) = self.opts.config_path.clone() else {
-            self.settings_msg = Some("no gui.toml path to save to".into());
+            self.say("no gui.toml path to save to");
             return false;
         };
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
@@ -616,11 +786,11 @@ impl Popup {
             Ok(text) => {
                 self.gui_text = Some(text);
                 self.saved_config = self.gui_config.clone();
-                self.settings_msg = Some(format!("\"{}\" written", path.display()).into());
+                self.say(format!("\"{}\" written", path.display()));
                 true
             }
             Err(e) => {
-                self.settings_msg = Some(format!("{e:#}").into());
+                self.say(format!("{e:#}"));
                 false
             }
         }
@@ -718,6 +888,7 @@ impl Popup {
             tree: self.model.tree_mode,
             pending_g: self.pending_g,
             settings: self.settings_mode,
+            cmdline: self.cmdline,
         };
         let Some(cmd) = keymap::map(&key, &state) else {
             self.pending_g = false;
@@ -884,20 +1055,28 @@ impl Popup {
             }
             Cmd::CommandStart => {
                 self.command_buf.clear();
-                self.settings_mode = SettingsMode::Command;
+                self.cmdline = true;
+                self.history_pos = None;
                 self.settings_msg = None;
+                self.status = None;
             }
             Cmd::CommandPush(t) => self.command_buf.push_str(&t),
             Cmd::CommandPop => {
                 if self.command_buf.pop().is_none() {
-                    self.settings_mode = SettingsMode::Normal;
+                    self.cmdline = false;
                 }
             }
             Cmd::CommandCancel => {
                 self.command_buf.clear();
-                self.settings_mode = SettingsMode::Normal;
+                self.cmdline = false;
             }
-            Cmd::CommandRun => self.run_settings_command(window, cx),
+            Cmd::CommandComplete => {
+                if let Some(done) = crate::command::complete(&self.command_buf) {
+                    self.command_buf = done;
+                }
+            }
+            Cmd::CommandHistory(d) => self.history_step(d),
+            Cmd::CommandRun => self.run_command(window, cx),
             Cmd::SettingsAdjust(d) => {
                 let field = settings::FIELDS[self.settings_index];
                 field.adjust(&mut self.gui_config, &self.tokens, d);
@@ -1253,22 +1432,33 @@ impl Render for Popup {
                     .children(preview),
             );
 
-        let status = div()
-            .pt(px(6.))
-            .flex()
-            .justify_between()
-            .text_size(fs - px(2.))
-            .text_color(sub)
-            .child(match self.focus {
-                Focus::Filter => "filter  ·  Tab: list",
-                Focus::List => "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  Tab: preview",
-                Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  Tab: filter",
-            })
-            .children(
-                self.status
-                    .clone()
-                    .map(|s| div().text_color(hsla(t.urgent)).child(s)),
-            );
+        // Vim's bottom line: the command being typed, else the focus hint and the last message.
+        let status = if self.cmdline && self.overlay != Overlay::Settings {
+            div()
+                .pt(px(6.))
+                .text_size(fs)
+                .text_color(fg)
+                .child(format!(":{}▏", self.command_buf))
+        } else {
+            div()
+                .pt(px(6.))
+                .flex()
+                .justify_between()
+                .gap(px(12.))
+                .text_size(fs - px(2.))
+                .text_color(sub)
+                .child(div().flex_none().child(match self.focus {
+                    Focus::Filter => "filter  ·  Tab: list",
+                    Focus::List => {
+                        "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  : command  ·  Tab: preview"
+                    }
+                    Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  : command  ·  Tab: filter",
+                }))
+                .children(self.status.clone().map(|s| {
+                    let c = if is_error(&s) { hsla(t.urgent) } else { fg };
+                    div().min_w_0().truncate().text_color(c).child(s)
+                }))
+        };
 
         let frame = div()
             .relative()
@@ -1678,13 +1868,12 @@ impl Popup {
 
         let hint = match self.settings_mode {
             SettingsMode::Normal => {
-                "j/k move  ·  h/l step  ·  Enter type a value  ·  r reset  ·  :w save  ·  :q close"
+                "j/k move  ·  h/l step  ·  Enter type a value  ·  r reset  ·  :w save  ·  :q close  ·  :set …"
             }
             SettingsMode::Edit => "Enter apply  ·  Esc cancel  ·  empty = inherited",
-            SettingsMode::Command => ":w  :wq  :x  :q  :q!",
         };
         // Bottom line, vim style: the command being typed, else the last message.
-        let bottom: Option<AnyElement> = if self.settings_mode == SettingsMode::Command {
+        let bottom: Option<AnyElement> = if self.cmdline {
             Some(
                 div()
                     .text_color(fg)
@@ -1693,7 +1882,7 @@ impl Popup {
             )
         } else {
             self.settings_msg.clone().map(|m| {
-                let bad = m.starts_with('E') || m.contains("unsaved") || m.contains("not a");
+                let bad = is_error(&m) || m.contains("unsaved");
                 div()
                     .text_color(if bad { urgent } else { sub })
                     .child(m)
@@ -1773,6 +1962,15 @@ impl Popup {
                     .children(bottom),
             )
     }
+}
+
+/// Vim-numbered errors (`E492: …`) and failures read as errors; everything else is info.
+fn is_error(msg: &str) -> bool {
+    let mut c = msg.chars();
+    (c.next() == Some('E') && c.next().is_some_and(|d| d.is_ascii_digit()))
+        || msg.contains("error")
+        || msg.contains("failed")
+        || msg.starts_with("clipborg:")
 }
 
 fn clip_text(s: &str) -> String {

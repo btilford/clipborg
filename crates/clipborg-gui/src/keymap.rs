@@ -101,6 +101,8 @@ pub struct State {
     /// The first `g` of `gg` was pressed.
     pub pending_g: bool,
     pub settings: SettingsMode,
+    /// The `:` command line is open; it takes every key until Enter or Esc.
+    pub cmdline: bool,
 }
 
 /// Where keys go inside the settings panel — vim's normal / insert / command-line split.
@@ -110,8 +112,6 @@ pub enum SettingsMode {
     Normal,
     /// A text field's editor has focus; it gets every key but Enter and Esc.
     Edit,
-    /// Typing a `:` command.
-    Command,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +159,10 @@ pub enum Cmd {
     CommandPop,
     CommandRun,
     CommandCancel,
+    /// Tab in the command line.
+    CommandComplete,
+    /// ↑/↓ in the command line: older/newer history.
+    CommandHistory(i32),
     /// A QML binding this prototype deliberately doesn't port yet.
     Unported(&'static str),
     OverlayMove(isize),
@@ -177,6 +181,27 @@ pub enum Cmd {
 /// `None` = not ours: let the focused widget (the filter input) have the key.
 pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     use Cmd::*;
+
+    // ---- the `:` command line owns the keyboard while open ----
+    if s.cmdline {
+        return Some(if k.is_enter() {
+            CommandRun
+        } else if k.plain("escape") || k.ctrl("c") || k.ctrl("[") {
+            CommandCancel
+        } else if k.plain("backspace") {
+            CommandPop
+        } else if k.plain("tab") && !k.shift {
+            CommandComplete
+        } else if k.plain("up") || k.ctrl("p") {
+            CommandHistory(-1)
+        } else if k.plain("down") || k.ctrl("n") {
+            CommandHistory(1)
+        } else if let (false, false, Some(t)) = (k.ctrl, k.alt, k.text.as_ref()) {
+            CommandPush(t.clone())
+        } else {
+            Swallow
+        });
+    }
 
     // ---- sub-modes, in the QML handler's order ----
     match s.overlay {
@@ -231,17 +256,6 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
                         None
                     }
                 }
-                SettingsMode::Command => Some(if k.is_enter() {
-                    CommandRun
-                } else if k.plain("escape") {
-                    CommandCancel
-                } else if k.plain("backspace") {
-                    CommandPop
-                } else if let (false, false, Some(t)) = (k.ctrl, k.alt, k.text.as_ref()) {
-                    CommandPush(t.clone())
-                } else {
-                    Swallow
-                }),
                 // Enter never saves here: everywhere else in the popup it means "copy and
                 // close", so saving is `:w`, as in vim.
                 SettingsMode::Normal => Some(if k.plain("escape") {
@@ -307,6 +321,12 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     }
     if k.key == "tab" && !k.ctrl && !k.alt {
         return Some(if k.shift { FocusPrev } else { FocusNext });
+    }
+
+    // `:` opens the command line from the list or the preview. Not from the search field,
+    // where `:` is just a character to search for.
+    if s.focus != Focus::Filter && k.text.as_deref() == Some(":") && !k.ctrl && !k.alt {
+        return Some(CommandStart);
     }
 
     if s.focus == Focus::Preview {
@@ -583,12 +603,48 @@ mod tests {
         assert_eq!(m("escape", ed), Some(EditCancel));
 
         let cmd = State {
-            settings: SettingsMode::Command,
+            cmdline: true,
             ..st
         };
         assert_eq!(m("w", cmd), Some(CommandPush("w".into())));
         assert_eq!(m("backspace", cmd), Some(CommandPop));
         assert_eq!(m("enter", cmd), Some(CommandRun));
         assert_eq!(m("escape", cmd), Some(CommandCancel));
+    }
+
+    #[test]
+    fn command_line() {
+        let colon = Key {
+            key: ";".into(),
+            shift: true,
+            text: Some(":".into()),
+            ..Default::default()
+        };
+        assert_eq!(map(&colon, &st(Focus::List)), Some(CommandStart));
+        assert_eq!(map(&colon, &st(Focus::Preview)), Some(CommandStart));
+        assert_eq!(
+            map(&colon, &st(Focus::Filter)),
+            None,
+            "types into the search"
+        );
+        let c = State {
+            cmdline: true,
+            ..st(Focus::List)
+        };
+        assert_eq!(m("tab", c), Some(CommandComplete));
+        assert_eq!(m("up", c), Some(CommandHistory(-1)));
+        assert_eq!(m("ctrl-n", c), Some(CommandHistory(1)));
+        assert_eq!(m("ctrl-c", c), Some(CommandCancel));
+        assert_eq!(
+            m("j", c),
+            Some(CommandPush("j".into())),
+            "the command line beats list keys"
+        );
+        let sc = State {
+            cmdline: true,
+            overlay: Overlay::Settings,
+            ..Default::default()
+        };
+        assert_eq!(m("l", sc), Some(CommandPush("l".into())));
     }
 }

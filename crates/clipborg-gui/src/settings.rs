@@ -370,33 +370,6 @@ fn cycle(v: Option<bool>, dir: i32) -> Option<bool> {
     ORDER[(i + dir).rem_euclid(3) as usize]
 }
 
-// ---- the `:` command line ---------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    /// `:w`
-    Write,
-    /// `:wq`, `:x`
-    WriteQuit,
-    /// `:q` — refused while there are unsaved edits.
-    Quit,
-    /// `:q!` — discard the edits and leave.
-    ForceQuit,
-}
-
-/// Parse a command line (without the leading `:`). Errors are vim's own wording, since the
-/// convention is borrowed from there.
-pub fn parse_command(s: &str) -> Result<Command, String> {
-    match s.trim() {
-        "w" | "write" => Ok(Command::Write),
-        "wq" | "x" | "xit" | "wq!" | "x!" => Ok(Command::WriteQuit),
-        "q" | "quit" => Ok(Command::Quit),
-        "q!" | "quit!" => Ok(Command::ForceQuit),
-        "" => Err(String::new()),
-        other => Err(format!("E492: Not an editor command: {other}")),
-    }
-}
-
 // ---- writing gui.toml -------------------------------------------------------------------
 
 fn table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
@@ -645,19 +618,6 @@ mod tests {
         let t = tokens(&cfg);
         assert_eq!(Field::Opacity.edit_text(&cfg, &t), "0.50");
         assert_eq!(Field::Backdrop.edit_text(&cfg, &t), "mica-alt");
-    }
-
-    #[test]
-    fn commands() {
-        assert_eq!(parse_command("w"), Ok(Command::Write));
-        assert_eq!(parse_command("wq"), Ok(Command::WriteQuit));
-        assert_eq!(parse_command("x"), Ok(Command::WriteQuit));
-        assert_eq!(parse_command(" q "), Ok(Command::Quit));
-        assert_eq!(parse_command("q!"), Ok(Command::ForceQuit));
-        assert_eq!(
-            parse_command("wqa"),
-            Err("E492: Not an editor command: wqa".into())
-        );
     }
 
     #[test]
