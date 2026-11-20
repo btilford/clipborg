@@ -122,7 +122,50 @@ fn fallback_kind() -> WindowKind {
     WindowKind::Dialog
 }
 
+/// `clipborg-gui --store-edit FILE --hash H [--filetype FT]`: the tail of `:gedit`, run after
+/// the editor exits (the popup is long gone by then). Stores the file as a clip if it changed,
+/// through the daemon's `insert` op — so the credential filter applies — and removes it.
+fn store_edit(args: &[String]) -> Result<()> {
+    let get = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let file = std::path::PathBuf::from(
+        get("--store-edit").ok_or_else(|| anyhow::anyhow!("--store-edit needs a file"))?,
+    );
+    let base: u64 = get("--hash").and_then(|h| h.parse().ok()).unwrap_or(0);
+    let text = std::fs::read_to_string(&file);
+    let _ = std::fs::remove_file(&file);
+    let text = text?;
+    if shell::content_hash(&text) == base {
+        eprintln!("clipborg: unchanged, nothing stored");
+        return Ok(());
+    }
+    let req = clipborg_ipc::Request::Insert(clipborg_ipc::InsertReq {
+        text,
+        source: Some("gui-edit".into()),
+        filetype: get("--filetype"),
+    });
+    let r: clipborg_ipc::InsertResp = clipborg_ipc::client::Client::connect()?.call(&req)?;
+    match (r.entry_id, r.skipped) {
+        (Some(id), _) => eprintln!("clipborg: saved as clip {id}"),
+        (_, Some(why)) => {
+            eprintln!("clipborg: not saved: {why}");
+            // In a terminal that is about to close: leave the reason readable for a moment.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let raw: Vec<String> = std::env::args().collect();
+    if raw.iter().any(|a| a == "--store-edit") {
+        return store_edit(&raw);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

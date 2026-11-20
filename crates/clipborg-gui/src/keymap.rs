@@ -92,6 +92,8 @@ pub enum Overlay {
     Settings,
     /// "Run this command on a pinned / secret-looking clip?" — y runs, anything else cancels.
     ShellConfirm,
+    /// The built-in `:edit` editor: it gets every key but Ctrl-S and Esc.
+    Editor,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -169,6 +171,10 @@ pub enum Cmd {
     CommandHistory(i32),
     /// Ctrl-C: stop a running command, else close the command line.
     Interrupt,
+    /// Editor: store the edited text as a new clip.
+    EditorSave,
+    /// Editor: Esc — close, or arm "Esc again to discard" when there are unsaved edits.
+    EditorLeave,
     /// Ctrl-Y: copy the command output.
     OutputYank,
     /// Ctrl-S: store the command output as a clip.
@@ -303,6 +309,15 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
                 } else {
                     Swallow
                 }),
+            };
+        }
+        Overlay::Editor => {
+            return if k.ctrl("s") {
+                Some(EditorSave)
+            } else if k.plain("escape") {
+                Some(EditorLeave)
+            } else {
+                None
             };
         }
         // Only `y` runs: Enter would be too easy to hit by reflex on a secret.
@@ -695,5 +710,29 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m("l", sc), Some(CommandPush("l".into())));
+    }
+
+    #[test]
+    fn built_in_editor_owns_the_keys() {
+        let e = State {
+            overlay: Overlay::Editor,
+            focus: Focus::List,
+            ..Default::default()
+        };
+        assert_eq!(m("ctrl-s", e), Some(EditorSave));
+        assert_eq!(m("escape", e), Some(EditorLeave));
+        assert_eq!(
+            m("j", e),
+            None,
+            "typed into the editor, not list navigation"
+        );
+        assert_eq!(m("enter", e), None, "a newline, not copy-and-close");
+        let colon = Key {
+            key: ";".into(),
+            shift: true,
+            text: Some(":".into()),
+            ..Default::default()
+        };
+        assert_eq!(map(&colon, &e), None, "a colon, not the command line");
     }
 }

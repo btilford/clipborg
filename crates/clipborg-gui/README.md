@@ -173,6 +173,8 @@ name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`
 | `:delete`, `:d` | delete the selected clip |
 | `:!cmd` | run a shell command on the selected clip, see below |
 | `:yank`, `:save` | keep the last command's output: copy it, or store it as a clip |
+| `:term cmd` | run a command in a terminal window (for interactive ones) |
+| `:edit` / `:gedit [editor]` | edit the clip in the popup / in an external editor; saved as a new clip |
 | `:help` | one-line summary |
 
 Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
@@ -221,6 +223,45 @@ line) closes the block, and nothing is stored or logged. To keep it:
 
 `Ctrl-C` stops a running command. Commands time out after 30 s, and each stream is capped at
 256 KiB (drained past the cap, so a chatty command never blocks).
+
+**Interactive programs need a terminal.** `:!` runs commands with piped input and output, so
+anything that wants a terminal (`vim`/`nvim`, `less`, `man`, `htop`, `fzf`, `ssh`, `tmux`, …)
+would sit there until the timeout. `:!` refuses those up front and suggests `:term` or
+`:gedit`. The check looks at the first word of each `|`/`&&`/`;` segment, after
+`sudo`/`env`/`VAR=` prefixes. `command nvim …` gets past it on purpose. A `%` glued to other
+characters (`%s`, `%:p`) in a command with no standalone `%` gets a note under the output,
+because it is passed through untouched and is usually a typo for the clip.
+
+### `:term`, `:edit`, `:gedit`
+
+| Command | What it does |
+|---|---|
+| `:term cmd` | Runs `cmd` in a terminal window, with `%` and `$CLIPBORG_*` handled exactly as for `:!`. The window stays open on `[exit N — press Enter to close]`, like vim's `:terminal`. The popup closes, since the terminal takes the focus anyway. |
+| `:edit`, `:e` | Edits the clip **in the popup**: gpui-component's code editor with line numbers, syntax highlighting, undo and search. `Ctrl-S` stores the text as a **new** clip (history is append-only; the original stays). `Esc` closes, and asks for a second `Esc` if there are unsaved edits. Works on any platform with no setup. |
+| `:gedit [editor]`, `:ge` | Edits it in an external editor: `[commands] editor` in gui.toml, then `$VISUAL`, then `$EDITOR`. `:gedit zed` overrides that for one run. A terminal editor (nvim, hx, …) opens in the terminal, a graphical one opens directly. When the editor exits, the result is stored as a clip with source `gui-edit` **only if it changed**. |
+
+`:term` and `:gedit` run **detached**, in their own session, and outlive the popup. Their temp
+file is handed over and removed by the terminal script or by the editor's tail:
+`clipborg-gui --store-edit FILE --hash H`. That helper compares the file with the original,
+stores it through the daemon's `insert` op (so a credential is refused, and the reason stays
+on screen for 3 s), and deletes the file. Graphical editors must **block until closed**, or the
+file is read back before you've edited it. `--wait` / `-f` / `--block` is added automatically
+for code, codium, zed, subl, gvim, mvim, kate and gnome-text-editor. The `$CLIPBORG_*`
+variables travel inside the script as quoted `export`s, because a single-instance terminal may
+not pass its environment through.
+
+```toml
+[commands]
+terminal = "ghostty"   # run as `ghostty -e sh -c …`; unset = the daemon's `terminal`, $TERMINAL, ghostty
+editor = "zed"         # :gedit; unset = $VISUAL, $EDITOR
+```
+
+The daemon's `config` op now also serves its `terminal`, so `:term` opens the same terminal as
+your terminal-mode actions.
+
+Tested end to end with a fake terminal and a fake editor (scripts standing in for each): the
+launch, the script, `jq` reading `%`, the env, the `--store-edit` helper, the daemon `insert`,
+the unchanged-edit no-op, and the temp-file cleanup.
 
 `clipborg-gui -c CMD` runs a command once the history has loaded, like vim's `-c`. It can be
 repeated: `-c 'set opacity 0.6' -c '!wc -l %'`.

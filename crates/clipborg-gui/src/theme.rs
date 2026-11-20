@@ -131,11 +131,25 @@ pub struct WallustConfig {
     pub pin_accent: Option<bool>,
 }
 
+/// `[commands]` in gui.toml: what `:term` and `:gedit` launch.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandsConfig {
+    /// Terminal emulator, run as `TERMINAL -e sh -c …`. Unset = the daemon's `terminal`, then
+    /// `$TERMINAL`, then ghostty — the same chain the daemon's terminal actions use.
+    pub terminal: Option<String>,
+    /// `:gedit`'s editor. A terminal editor (nvim, hx, …) opens in the terminal; a graphical
+    /// one opens directly and must block until closed (`--wait`, added automatically for the
+    /// editors known to need it). Unset = `$VISUAL`, then `$EDITOR`.
+    pub editor: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuiConfig {
     pub theme: TokenOverrides,
     pub wallust: WallustConfig,
+    pub commands: CommandsConfig,
 }
 
 fn expand_tilde(p: &Path) -> PathBuf {

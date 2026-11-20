@@ -37,15 +37,40 @@ enum ShellTarget {
 /// output unless it was `:yank`ed or `:save`d first.
 struct ShellView {
     cmd: String,
+    /// "`%s` passed through as-is" — a likely typo for the clip, worth pointing out.
+    note: Option<String>,
     /// `None` while running.
     outcome: Option<shell::Outcome>,
     cancel: Arc<AtomicBool>,
 }
 
+/// How a command reaches the clip.
+#[derive(Clone)]
+enum Launch {
+    /// `:!` — piped, output shown in the block.
+    Pipe,
+    /// `:term` — in a terminal window; the popup closes.
+    Term,
+    /// `:gedit` — in an external editor; the result is stored if changed.
+    GEdit,
+}
+
 struct PendingShell {
+    /// The command for Pipe/Term, the editor for GEdit.
     cmd: String,
     target: ShellTarget,
     reason: String,
+    launch: Launch,
+}
+
+/// The built-in `:edit` editor.
+struct EditView {
+    state: Entity<gpui_component::input::EditorState>,
+    filetype: Option<String>,
+    base: u64,
+    title: String,
+    /// Esc once with unsaved text arms this; Esc again discards.
+    confirm_discard: bool,
 }
 use crate::theme::{Backdrop, GuiConfig, Tokens};
 
@@ -261,6 +286,9 @@ pub struct Popup {
     history_loaded: bool,
     shell_scroll: ScrollHandle,
     pending_shell: Option<PendingShell>,
+    editor: Option<EditView>,
+    /// Text fetched for `:edit`, waiting for `render` (which has the window) to mount it.
+    editor_pending: Option<(Option<Entry>, String)>,
     /// Panel-local message: a rejected value, an unknown command, unsaved-changes warnings.
     settings_msg: Option<SharedString>,
     /// What the window was last told; `render` re-applies when the tokens disagree.
@@ -359,6 +387,8 @@ impl Popup {
             history_loaded: false,
             shell_scroll: ScrollHandle::new(),
             pending_shell: None,
+            editor: None,
+            editor_pending: None,
             settings_msg: None,
             applied_background: window_background(&tokens),
             gui_config,
@@ -800,6 +830,23 @@ impl Popup {
             Command::Shell(cmd) => self.shell_command(cmd, cx),
             Command::Yank => self.yank_output(cx),
             Command::SaveOutput => self.save_output(cx),
+            Command::Term(cmd) => self.launch(cmd, Launch::Term, cx),
+            Command::Edit => {
+                self.close_shell();
+                self.open_editor(cx);
+            }
+            Command::GEdit(editor) => {
+                let editor = editor
+                    .or_else(|| self.gui_config.commands.editor.clone())
+                    .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
+                    .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()));
+                match editor {
+                    Some(ed) => self.launch(ed, Launch::GEdit, cx),
+                    None => self.say(
+                        "E: no editor — set [commands] editor in gui.toml, or $VISUAL/$EDITOR",
+                    ),
+                }
+            }
         }
         // While an output block is showing, the command line under it stays open (it is what
         // Esc closes, discarding the output) — unless a confirm prompt has the keys.
@@ -809,16 +856,56 @@ impl Popup {
     }
 
     /// `:!cmd`: check the clip first (pinned, or credential-shaped → y/N), then run.
+    /// The terminal emulator argv prefix: gui.toml, then the daemon's `terminal`, then
+    /// `$TERMINAL`, then ghostty — the daemon's own chain, so actions and `:term` agree.
+    fn terminal_argv(&self) -> Vec<String> {
+        let t = self
+            .gui_config
+            .commands
+            .terminal
+            .clone()
+            .or_else(|| self.config.terminal.clone())
+            .or_else(|| std::env::var("TERMINAL").ok().filter(|t| !t.is_empty()))
+            .unwrap_or_else(|| "ghostty".into());
+        let mut argv: Vec<String> = t.split_whitespace().map(String::from).collect();
+        argv.push("-e".into());
+        argv
+    }
+
     fn shell_command(&mut self, cmd: String, cx: &mut Context<Self>) {
         // The command line stays open under the output, vim style.
         self.cmdline = true;
+        // A program that needs a terminal would hang on our pipes until the timeout.
+        if let Some(prog) = shell::interactive_program(&cmd) {
+            return self.say(format!(
+                "E: {prog} needs a terminal — :term {cmd}{}",
+                if shell::needs_terminal(prog) && prog != "less" && prog != "man" {
+                    "  or :gedit"
+                } else {
+                    ""
+                }
+            ));
+        }
+        self.launch(cmd, Launch::Pipe, cx);
+    }
+
+    /// Check the selected clip (pinned, credential-shaped → y-only confirm), then launch.
+    fn launch(&mut self, cmd: String, launch: Launch, cx: &mut Context<Self>) {
         let (target, pinned) = match self.model.current().map(|r| &r.kind) {
             Some(RowKind::Clip(e)) => (ShellTarget::Clip(e.id), e.pin_mode != "none"),
             Some(RowKind::Register(r)) => (ShellTarget::Register(r.content.clone()), false),
             _ => return self.say("E35: no clip selected"),
         };
         let ShellTarget::Clip(id) = target else {
-            return self.start_shell(cmd, target, cx);
+            return self.start_launch_cx(
+                PendingShell {
+                    cmd,
+                    target,
+                    reason: String::new(),
+                    launch,
+                },
+                cx,
+            );
         };
         let check = cx
             .background_executor()
@@ -843,15 +930,252 @@ impl Popup {
                             cmd,
                             target,
                             reason,
+                            launch,
                         });
                         this.overlay = Overlay::ShellConfirm;
                     }
-                    None => this.start_shell(cmd, target, cx),
+                    None => this.start_launch_cx(
+                        PendingShell {
+                            cmd,
+                            target,
+                            reason: String::new(),
+                            launch,
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn start_launch_cx(&mut self, p: PendingShell, cx: &mut Context<Self>) {
+        match p.launch {
+            Launch::Pipe => self.start_shell(p.cmd, p.target, cx),
+            Launch::Term => self.start_external(p.cmd, p.target, false, cx),
+            Launch::GEdit => self.start_external(p.cmd, p.target, true, cx),
+        }
+    }
+
+    /// The clip's full entry and text, off the main thread.
+    fn fetch_target(target: ShellTarget) -> Result<(Option<Entry>, Option<String>), String> {
+        match target {
+            ShellTarget::Clip(id) => call::<GetResp>(&Request::Get(EntryReq::id(id)))
+                .map(|r| {
+                    let c = r.entry.content.clone();
+                    (Some(r.entry), c)
+                })
+                .map_err(|e| format!("{e:#}")),
+            ShellTarget::Register(text) => Ok((None, Some(text))),
+        }
+    }
+
+    /// `:term cmd` (edit = false) or `:gedit` (edit = true, `cmd` is the editor): launch
+    /// detached and close the popup, which would lose focus to it anyway. The temp file is
+    /// handed over — the terminal script or the `--store-edit` helper removes it.
+    fn start_external(
+        &mut self,
+        cmd: String,
+        target: ShellTarget,
+        edit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let terminal = self.terminal_argv();
+        let exe = std::env::current_exe().map(|p| p.display().to_string());
+        let task = cx.background_executor().spawn(async move {
+            let (entry, content) = Self::fetch_target(target)?;
+            if edit && entry.as_ref().is_some_and(|e| e.kind == "image") {
+                return Err("E: an image clip can't be edited as text".to_string());
+            }
+            let ext = match (&entry, &content) {
+                (Some(e), Some(c)) => shell::extension(e, c),
+                _ => "txt",
+            };
+            let image = entry
+                .as_ref()
+                .filter(|e| e.kind == "image")
+                .and_then(|e| e.image_path.clone())
+                .map(PathBuf::from);
+            let needs_file = edit || shell::wants_file(&cmd);
+            let tmp: Option<PathBuf> = match (needs_file, &image, &content) {
+                (false, _, _) => None,
+                (true, Some(_), _) => None,
+                (true, None, Some(c)) => Some(
+                    shell::TempClip::write(c, ext)
+                        .map_err(|e| format!("writing the clip to a temp file: {e}"))?
+                        .keep(),
+                ),
+                (true, None, None) => return Err("this clip has no text or file for %".into()),
+            };
+            let file = tmp.clone().or(image);
+            let env = entry
+                .as_ref()
+                .map(|e| shell::env_for(e, file.as_deref()))
+                .unwrap_or_default();
+            let argv: Vec<String> = if edit {
+                let file = file.expect("edit always has a file");
+                let exe = exe.map_err(|e| format!("locating clipborg-gui: {e}"))?;
+                let mut store = vec![
+                    exe,
+                    "--store-edit".into(),
+                    file.display().to_string(),
+                    "--hash".into(),
+                    shell::content_hash(content.as_deref().unwrap_or("")).to_string(),
+                ];
+                if let Some(ft) = entry.as_ref().and_then(|e| e.filetype.clone()) {
+                    store.extend(["--filetype".into(), ft]);
+                }
+                let script = format!(
+                    "{}{}",
+                    shell::exports(&env),
+                    shell::edit_script(&cmd, &file, &store)
+                );
+                if shell::needs_terminal(&cmd) {
+                    terminal
+                        .into_iter()
+                        .chain(["sh".into(), "-c".into(), script])
+                        .collect()
+                } else {
+                    vec!["sh".into(), "-c".into(), script]
+                }
+            } else {
+                let quoted = file
+                    .as_ref()
+                    .map(|f| shell::quote(&f.display().to_string()));
+                let line = shell::expand(&cmd, quoted.as_deref().unwrap_or(""));
+                let script = shell::term_script(&env, &line, tmp.as_deref());
+                terminal
+                    .into_iter()
+                    .chain(["sh".into(), "-c".into(), script])
+                    .collect()
+            };
+            shell::spawn_detached(&argv).map_err(|e| {
+                // Nothing will clean the handed-over file up now.
+                if let Some(t) = &tmp {
+                    let _ = std::fs::remove_file(t);
+                }
+                format!("launching {}: {e}", argv[0])
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    this.say(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `:edit` — the clip in the popup's own code editor.
+    fn open_editor(&mut self, cx: &mut Context<Self>) {
+        let target = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Clip(e)) if e.kind == "image" => {
+                return self.say("E: an image clip can't be edited as text");
+            }
+            Some(RowKind::Clip(e)) => ShellTarget::Clip(e.id),
+            Some(RowKind::Register(r)) => ShellTarget::Register(r.content.clone()),
+            _ => return self.say("E35: no clip selected"),
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { Self::fetch_target(target) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((entry, content)) => {
+                        this.editor_pending = Some((entry, content.unwrap_or_default()))
+                    }
+                    Err(e) => this.say(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Builds the editor once the text has arrived; needs the window, so `render` calls it.
+    fn mount_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((entry, text)) = self.editor_pending.take() else {
+            return;
+        };
+        let lang = match entry.as_ref().map(|e| preview::classify(e, &text)) {
+            Some(preview::Kind::Code(l)) if !l.is_empty() => l,
+            Some(preview::Kind::Markdown) => "markdown".into(),
+            _ => "text".into(),
+        };
+        let base = shell::content_hash(&text);
+        let state = cx.new(|cx| {
+            gpui_component::input::EditorState::new(window, cx)
+                .language(lang.clone())
+                .soft_wrap(true)
+        });
+        state.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        let title = match &entry {
+            Some(e) => format!("clip {}  ·  {}", e.id, lang),
+            None => format!("register  ·  {lang}"),
+        };
+        self.editor = Some(EditView {
+            state,
+            filetype: entry.and_then(|e| e.filetype),
+            base,
+            title,
+            confirm_discard: false,
+        });
+        self.cmdline = false;
+        self.overlay = Overlay::Editor;
+    }
+
+    fn editor_text(&self, cx: &App) -> Option<String> {
+        self.editor
+            .as_ref()
+            .map(|v| v.state.read(cx).value().to_string())
+    }
+
+    fn editor_dirty(&self, cx: &App) -> bool {
+        match (&self.editor, self.editor_text(cx)) {
+            (Some(v), Some(t)) => shell::content_hash(&t) != v.base,
+            _ => false,
+        }
+    }
+
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor = None;
+        self.overlay = Overlay::None;
+        self.set_focus(self.focus, window, cx);
+    }
+
+    /// Ctrl-S in the editor: store the text as a new clip (the original is left as it was —
+    /// history is append-only), through the daemon's `insert` and its credential filter.
+    fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor_dirty(cx) {
+            self.say("unchanged, nothing saved");
+            return self.close_editor(window, cx);
+        }
+        let text = self.editor_text(cx).unwrap_or_default();
+        let filetype = self.editor.as_ref().and_then(|v| v.filetype.clone());
+        let req = Request::Insert(InsertReq {
+            text,
+            source: Some("gui-edit".into()),
+            filetype,
+        });
+        self.close_editor(window, cx);
+        self.request(req, cx, |this, r: InsertResp, cx| {
+            match (r.entry_id, r.skipped) {
+                (Some(id), _) => this.say(format!("saved as clip {id}")),
+                (_, Some(why)) => this.say(format!("not saved: {why}")),
+                _ => this.say("not saved"),
+            }
+            this.requery(cx);
+        });
     }
 
     fn start_shell(&mut self, cmd: String, target: ShellTarget, cx: &mut Context<Self>) {
@@ -860,6 +1184,8 @@ impl Popup {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.shell = Some(ShellView {
+            note: shell::stuck_percent(&cmd)
+                .map(|t| format!("{t} passed through as-is — % alone is the clip")),
             cmd: cmd.clone(),
             outcome: None,
             cancel: cancel.clone(),
@@ -1314,6 +1640,19 @@ impl Popup {
                     self.close_shell();
                 }
             },
+            Cmd::EditorSave => self.save_editor(window, cx),
+            Cmd::EditorLeave => {
+                let dirty = self.editor_dirty(cx);
+                match self.editor.as_mut() {
+                    Some(v) if dirty && !v.confirm_discard => {
+                        v.confirm_discard = true;
+                        self.say(
+                            "unsaved edits  ·  Ctrl-S save as a new clip  ·  Esc again to discard",
+                        );
+                    }
+                    _ => self.close_editor(window, cx),
+                }
+            }
             Cmd::OutputYank => self.yank_output(cx),
             Cmd::OutputSave => self.save_output(cx),
             Cmd::OutputScroll(f) => {
@@ -1459,10 +1798,11 @@ impl Popup {
             Overlay::ShellConfirm => {
                 self.overlay = Overlay::None;
                 if let Some(p) = self.pending_shell.take() {
-                    self.start_shell(p.cmd, p.target, cx);
+                    self.start_launch_cx(p, cx);
                 }
             }
-            Overlay::None => {}
+            // Ctrl-S saves the editor; Enter is a newline there.
+            Overlay::Editor | Overlay::None => {}
         }
     }
 
@@ -1572,6 +1912,9 @@ impl Render for Popup {
                 self.run_command(window, cx);
             }
         }
+        if self.editor_pending.is_some() {
+            self.mount_editor(window, cx);
+        }
         // Backdrop changes (settings screen, gui.toml edits) apply live.
         let background = window_background(&t);
         if background != self.applied_background {
@@ -1665,10 +2008,12 @@ impl Render for Popup {
                         .child(tab.label)
                 }));
 
-        let list = self.render_list(&t, cx);
+        // Under the editor the list would ghost through its panel; it isn't usable there anyway.
+        let list = (self.overlay != Overlay::Editor).then(|| self.render_list(&t, cx));
         // The Markdown TextView paints its text in a later layer than our overlays, so it would
         // show through the settings panel that sits over it. The panel covers the pane anyway.
-        let preview = (self.overlay != Overlay::Settings).then(|| self.render_preview(&t));
+        let preview = (self.overlay != Overlay::Settings && self.overlay != Overlay::Editor)
+            .then(|| self.render_preview(&t));
 
         let focus_ring = |f: Focus| {
             if self.focus == f {
@@ -1690,7 +2035,7 @@ impl Render for Popup {
                     .border_1()
                     .rounded(px(t.radius))
                     .border_color(focus_ring(Focus::List))
-                    .child(list),
+                    .children(list),
             )
             .child(
                 div()
@@ -2003,13 +2348,23 @@ impl Popup {
         if self.overlay == Overlay::Settings {
             return Some(self.render_settings(t).into_any_element());
         }
+        if self.overlay == Overlay::Editor {
+            return self.render_editor(t).map(IntoElement::into_any_element);
+        }
         let inner: AnyElement = match self.overlay {
-            Overlay::None | Overlay::Settings => return None,
+            Overlay::None | Overlay::Settings | Overlay::Editor => return None,
             Overlay::ShellConfirm => {
-                let (cmd, reason) = self
+                let (what, reason) = self
                     .pending_shell
                     .as_ref()
-                    .map(|p| (p.cmd.clone(), p.reason.clone()))
+                    .map(|p| {
+                        let what = match p.launch {
+                            Launch::Pipe => format!("Run  :!{}  on it?", p.cmd),
+                            Launch::Term => format!("Run  :term {}  on it?", p.cmd),
+                            Launch::GEdit => format!("Open it in {}?", p.cmd),
+                        };
+                        (what, p.reason.clone())
+                    })
                     .unwrap_or_default();
                 div()
                     .flex()
@@ -2022,7 +2377,7 @@ impl Popup {
                             .font_weight(FontWeight::BOLD)
                             .child(format!("This clip {reason}.")),
                     )
-                    .child(div().child(format!("Run  :!{cmd}  on it?")))
+                    .child(div().child(what))
                     .child(
                         div()
                             .text_color(sub)
@@ -2284,6 +2639,54 @@ fn is_error(msg: &str) -> bool {
 }
 
 impl Popup {
+    /// The `:edit` editor, over the list and preview.
+    fn render_editor(&self, t: &Tokens) -> Option<impl IntoElement> {
+        let v = self.editor.as_ref()?;
+        let (sub, accent, bg) = (hsla(t.subtext), hsla(t.accent), hsla(t.bg));
+        let small = px(t.font_size - 2.);
+        Some(
+            div()
+                .absolute()
+                .top(px(t.pad + 74.))
+                .bottom(px(t.pad + 22.))
+                .left(px(t.pad))
+                .right(px(t.pad))
+                .flex()
+                .flex_col()
+                .bg(bg.opacity(0.97))
+                .border_1()
+                .border_color(accent)
+                .rounded(px(t.radius))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .px(px(t.pad))
+                        .py(px(6.))
+                        .text_size(small)
+                        .border_b_1()
+                        .border_color(accent.opacity(0.4))
+                        .child(
+                            div()
+                                .text_color(accent)
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!("Editing {}", v.title)),
+                        )
+                        .child(
+                            div()
+                                .text_color(sub)
+                                .child("Ctrl-S save as a new clip  ·  Esc close"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(gpui_component::input::Editor::new(&v.state).h_full()),
+                ),
+        )
+    }
+
     /// The `:!` output block, directly above the command line.
     fn render_shell(&self, t: &Tokens) -> Option<impl IntoElement> {
         let view = self.shell.as_ref()?;
@@ -2321,6 +2724,11 @@ impl Popup {
                 .children(
                     (o.stdout.is_empty() && o.stderr.is_empty())
                         .then(|| div().text_color(sub).child("(no output)")),
+                )
+                .children(
+                    view.note
+                        .clone()
+                        .map(|n| div().text_color(sub).child(format!("note: {n}"))),
                 )
                 .children(o.truncated.then(|| {
                     div().text_color(sub).child(format!(

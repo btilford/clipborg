@@ -36,6 +36,12 @@ pub enum Command {
     Yank,
     /// `:save`, `:sav` — store the last command's output as a new clip.
     SaveOutput,
+    /// `:term cmd`, `:terminal` — run a command in a terminal window (for interactive ones).
+    Term(String),
+    /// `:edit`, `:e` — edit the clip in the popup's own editor.
+    Edit,
+    /// `:gedit [editor]`, `:ge` — edit it in the external editor (gui.toml, `$VISUAL`, `$EDITOR`).
+    GEdit(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,7 +108,7 @@ const OPTION_NAMES: &[(&str, Field)] = &[
 /// Commands, for completion and `:help`.
 pub const COMMANDS: &[&str] = &[
     "set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete", "help", "yank",
-    "save",
+    "save", "term", "edit", "gedit",
 ];
 
 pub fn field_by_name(name: &str) -> Option<Field> {
@@ -157,6 +163,12 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "d" | "delete" => Ok(Command::Delete),
         "h" | "help" => Ok(Command::Help),
         "y" | "yank" => Ok(Command::Yank),
+        "te" | "ter" | "term" | "terminal" if !rest.is_empty() => Ok(Command::Term(rest.into())),
+        "te" | "ter" | "term" | "terminal" => {
+            Err("E471: Argument required: :term command  (e.g. :term nvim %)".into())
+        }
+        "e" | "edit" => Ok(Command::Edit),
+        "ge" | "gedit" => Ok(Command::GEdit((!rest.is_empty()).then(|| rest.to_string()))),
         "sav" | "save" => Ok(Command::SaveOutput),
         other => Err(format!("E492: Not an editor command: {other}")),
     }
@@ -301,7 +313,7 @@ pub fn complete(line: &str) -> Option<String> {
 pub fn help() -> String {
     let opts: Vec<&str> = FIELDS.iter().map(|f| option_name(*f)).collect();
     format!(
-        ":!cmd (% = clip file)  ·  :yank :save  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
+        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit  ·  :gedit [editor]  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
         opts.join(",")
     )
 }
@@ -395,6 +407,14 @@ mod tests {
         assert!(parse("!").unwrap_err().starts_with("E471"));
         assert_eq!(parse("y"), Ok(Command::Yank));
         assert_eq!(parse("save"), Ok(Command::SaveOutput));
+        assert_eq!(parse("term nvim %"), Ok(Command::Term("nvim %".into())));
+        assert!(parse("term").is_err());
+        assert_eq!(parse("e"), Ok(Command::Edit));
+        assert_eq!(parse("gedit"), Ok(Command::GEdit(None)));
+        assert_eq!(
+            parse("ge zed --wait"),
+            Ok(Command::GEdit(Some("zed --wait".into())))
+        );
     }
 
     #[test]

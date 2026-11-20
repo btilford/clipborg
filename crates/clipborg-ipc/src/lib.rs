@@ -306,6 +306,9 @@ pub struct ConfigResp {
     pub capture: serde_json::Value,
     #[serde(default)]
     pub theme: theme::ThemeConfig,
+    /// The daemon's `terminal` (unset = `$TERMINAL`, then ghostty), run as `TERMINAL -e …`.
+    #[serde(default)]
+    pub terminal: Option<String>,
 }
 
 impl ConfigResp {

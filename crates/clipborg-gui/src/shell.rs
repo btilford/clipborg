@@ -62,6 +62,49 @@ fn clip_refs(cmd: &str) -> Vec<usize> {
     out
 }
 
+/// Programs that need a terminal: under `:!` (pipes, no tty) they hang until the timeout.
+const INTERACTIVE: &[&str] = &[
+    "vi", "vim", "nvim", "view", "gvim -v", "nano", "micro", "hx", "helix", "emacs", "kak", "ne",
+    "joe", "less", "more", "most", "man", "htop", "top", "btop", "fzf", "sk", "ssh", "mosh",
+    "tmux", "screen", "nnn", "ranger", "yazi", "lf", "mc", "tig", "lazygit", "watch", "ipython",
+];
+
+/// The first interactive program the command starts, if any. Each `|` / `&&` / `||` / `;`
+/// segment is checked, after `sudo`, `env` and `VAR=value` prefixes. A guard, not a sandbox:
+/// `command nvim` gets past it on purpose, for anyone who knows what they're doing.
+pub fn interactive_program(cmd: &str) -> Option<&'static str> {
+    for seg in cmd.split(['|', ';', '&']) {
+        let mut words = seg.split_whitespace().skip_while(|w| {
+            matches!(*w, "sudo" | "doas" | "env" | "exec" | "time" | "nice")
+                || w.starts_with('-')
+                || (w.contains('=') && !w.starts_with('='))
+        });
+        let Some(first) = words.next() else { continue };
+        let prog = first.rsplit('/').next().unwrap_or(first);
+        if let Some(hit) = INTERACTIVE.iter().find(|p| **p == prog) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// A `%` glued to other characters (`%s`, `%:p`) in a command with no standalone `%` — the
+/// likely typo for "the clip", worth a note since it is passed through untouched.
+pub fn stuck_percent(cmd: &str) -> Option<String> {
+    if wants_file(cmd) {
+        return None;
+    }
+    let i = cmd.find('%')?;
+    if cmd[..i].ends_with('\\') {
+        return None;
+    }
+    let tok: String = cmd[i..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+        .collect();
+    Some(tok)
+}
+
 /// Does the command reference the clip as `%`?
 pub fn wants_file(cmd: &str) -> bool {
     !clip_refs(cmd).is_empty()
@@ -175,12 +218,114 @@ impl TempClip {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Hand the file to something that outlives this process (`:term`, `:gedit`), which
+    /// removes it itself.
+    pub fn keep(self) -> PathBuf {
+        let p = self.0.clone();
+        std::mem::forget(self);
+        p
+    }
 }
 
 impl Drop for TempClip {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// `export VAR='value'` lines for a script that runs outside this process. The terminal (or a
+/// single-instance terminal's existing server) may not pass our environment through, so the
+/// variables travel inside the script — quoted, so a window title can't run anything.
+pub fn exports(env: &[(String, String)]) -> String {
+    env.iter()
+        .map(|(k, v)| format!("export {k}={}\n", quote(v)))
+        .collect()
+}
+
+/// The script `:term` runs in a terminal: the command, then remove the temp file, then keep
+/// the window open on the exit status until Enter — like vim's `:terminal`, so `:term jq . %`
+/// doesn't vanish before it can be read.
+pub fn term_script(env: &[(String, String)], cmd: &str, tmp: Option<&Path>) -> String {
+    let rm = tmp
+        .map(|p| format!("rm -f {}\n", quote(&p.display().to_string())))
+        .unwrap_or_default();
+    format!(
+        "{}{cmd}\ns=$?\n{rm}printf '\\n[exit %d — press Enter to close]' \"$s\"\nread _\n",
+        exports(env)
+    )
+}
+
+/// Editors that return immediately unless told to wait, and the flag that makes them block.
+/// Without it clipborg would read the file back before anything was edited.
+const WAIT_FLAGS: &[(&str, &str)] = &[
+    ("code", "--wait"),
+    ("codium", "--wait"),
+    ("zed", "--wait"),
+    ("subl", "--wait"),
+    ("gvim", "-f"),
+    ("mvim", "-f"),
+    ("kate", "--block"),
+    ("gnome-text-editor", "--standalone"),
+];
+
+/// The editor command for `:gedit`, with its blocking flag added when it is known to need one.
+pub fn blocking_editor(editor: &str) -> String {
+    let prog = editor.split_whitespace().next().unwrap_or("");
+    let prog = prog.rsplit('/').next().unwrap_or(prog);
+    match WAIT_FLAGS.iter().find(|(p, _)| *p == prog) {
+        Some((_, flag)) if !editor.split_whitespace().any(|w| w == *flag) => {
+            format!("{editor} {flag}")
+        }
+        _ => editor.to_string(),
+    }
+}
+
+pub fn needs_terminal(editor: &str) -> bool {
+    interactive_program(editor).is_some()
+}
+
+/// The script `:gedit` runs: edit, then hand the file to `clipborg-gui --store-edit`, which
+/// stores it if it changed and removes it either way. In a terminal for a terminal editor.
+pub fn edit_script(editor: &str, file: &Path, store: &[String]) -> String {
+    let f = quote(&file.display().to_string());
+    let store: Vec<String> = store.iter().map(|a| quote(a)).collect();
+    format!(
+        "{} {f}\nexec {}\n",
+        blocking_editor(editor),
+        store.join(" ")
+    )
+}
+
+/// "Did the edit change anything?" across two runs of this same binary: `DefaultHasher::new()`
+/// has fixed keys, so the popup and the `--store-edit` helper it launches agree.
+pub fn content_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Start `argv` detached from this process: its own session, no stdio. The popup is about to
+/// close and must not take the terminal or editor down with it.
+pub fn spawn_detached(argv: &[String]) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let (prog, rest) = argv
+        .split_first()
+        .ok_or_else(|| std::io::Error::other("empty command"))?;
+    let mut cmd = Command::new(prog);
+    cmd.args(rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and touches nothing in the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().map(|_| ())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -433,5 +578,78 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(extension(&md, "# x"), "md");
+    }
+
+    #[test]
+    fn interactive_guard() {
+        assert_eq!(interactive_program("nvim %"), Some("nvim"));
+        assert_eq!(interactive_program("/usr/bin/less %"), Some("less"));
+        assert_eq!(interactive_program("FOO=1 sudo -E vim x"), Some("vim"));
+        assert_eq!(interactive_program("sudo vim x"), Some("vim"));
+        assert_eq!(interactive_program("jq . % | less"), Some("less"));
+        assert_eq!(interactive_program("jq . %"), None);
+        assert_eq!(
+            interactive_program("command nvim %"),
+            None,
+            "the escape hatch"
+        );
+    }
+
+    #[test]
+    fn stuck_percent_note() {
+        assert_eq!(stuck_percent("nvim %s").as_deref(), Some("%s"));
+        assert_eq!(stuck_percent("cat %:p").as_deref(), Some("%:p"));
+        assert_eq!(
+            stuck_percent("printf '%s' x %"),
+            None,
+            "a standalone % is there"
+        );
+        assert_eq!(stuck_percent("wc -l"), None);
+        assert_eq!(stuck_percent(r"echo 50\%"), None);
+    }
+
+    #[test]
+    fn scripts_quote_everything_that_came_from_a_clip() {
+        let env = vec![(
+            "CLIPBORG_TITLE".to_string(),
+            "x'; touch /tmp/p #".to_string(),
+        )];
+        let sc = term_script(&env, "jq . '/t/c.json'", Some(Path::new("/t/c.json")));
+        assert!(
+            sc.starts_with("export CLIPBORG_TITLE='x'\\''; touch /tmp/p #'\n"),
+            "{sc}"
+        );
+        assert!(
+            sc.contains("jq . '/t/c.json'\ns=$?\nrm -f '/t/c.json'\n"),
+            "{sc}"
+        );
+        // and the export really is inert
+        let out = run(
+            &format!("{}printf %s \"$CLIPBORG_TITLE\"", exports(&env)),
+            &[],
+            None,
+            Default::default(),
+            TIMEOUT,
+        );
+        assert_eq!(out.stdout, "x'; touch /tmp/p #");
+    }
+
+    #[test]
+    fn editors() {
+        assert_eq!(blocking_editor("code"), "code --wait");
+        assert_eq!(blocking_editor("zed --wait"), "zed --wait");
+        assert_eq!(blocking_editor("/usr/bin/gvim"), "/usr/bin/gvim -f");
+        assert_eq!(blocking_editor("nvim"), "nvim");
+        assert!(needs_terminal("nvim"));
+        assert!(!needs_terminal("zed --wait"));
+        let sc = edit_script(
+            "code",
+            Path::new("/t/a b.rs"),
+            &["/bin/clipborg-gui".into(), "--store-edit".into()],
+        );
+        assert_eq!(
+            sc,
+            "code --wait '/t/a b.rs'\nexec '/bin/clipborg-gui' '--store-edit'\n"
+        );
     }
 }

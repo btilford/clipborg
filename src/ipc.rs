@@ -268,6 +268,9 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     "files": config.capture.files,
                 },
                 "theme": config.theme,
+                // How the daemon's terminal-mode actions open a terminal. Served so a GUI's
+                // `:term` / `:gedit` open the same one — not presentation, so it belongs here.
+                "terminal": config.terminal,
             }),
             false,
         ),
