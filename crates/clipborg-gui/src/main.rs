@@ -7,6 +7,7 @@ mod keymap;
 mod model;
 mod popup;
 mod preview;
+mod settings;
 mod theme;
 
 use anyhow::Result;
@@ -16,12 +17,13 @@ use crate::popup::{Options, Popup};
 use crate::theme::GuiConfig;
 
 const USAGE: &str = "\
-usage: clipborg-gui [--config PATH] [--query TEXT] [--window] [--no-close-on-blur]
+usage: clipborg-gui [--config PATH] [--query TEXT] [--settings] [--window] [--no-close-on-blur]
 
 Toggles the clipborg popup: opens it, or closes the one already open.
 
   --config PATH        gui.toml to read (default: $XDG_CONFIG_HOME/clipborg/gui.toml)
   --query TEXT         open with this search already typed
+  --settings           open on the settings screen (also Ctrl-, in the popup)
   --window             open an ordinary window instead of a Wayland layer-shell overlay
   --no-close-on-blur   keep the popup open when it loses focus (debugging)
 ";
@@ -33,6 +35,7 @@ struct Args {
     window: bool,
     close_on_blur: bool,
     query: Option<String>,
+    settings: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -41,6 +44,7 @@ fn parse_args() -> Result<Args> {
         window: false,
         close_on_blur: true,
         query: None,
+        settings: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -58,6 +62,7 @@ fn parse_args() -> Result<Args> {
                         .ok_or_else(|| anyhow::anyhow!("--query needs text"))?,
                 )
             }
+            "--settings" => a.settings = true,
             "--window" => a.window = true,
             "--no-close-on-blur" => a.close_on_blur = false,
             "-h" | "--help" => {
@@ -127,13 +132,11 @@ fn main() -> Result<()> {
     let kind = window_kind(&args);
     let close_on_blur = args.close_on_blur;
     let query = args.query.clone();
-    // Fixed at window creation. Decided from gui.toml alone (the daemon's theme only moves
-    // colours, never opacity or blur), so it is known before the window opens.
-    let background = if gui_config.tokens(None, &Default::default()).wants_blur() {
-        WindowBackgroundAppearance::Blurred
-    } else {
-        WindowBackgroundAppearance::Transparent
-    };
+    // The initial backdrop, from gui.toml alone (the daemon's theme only moves colours, never
+    // opacity or backdrop). Later changes are applied live by the popup.
+    let background = popup::window_background(&gui_config.tokens(None, &Default::default()));
+    let config_path = args.config.clone();
+    let open_settings = args.settings;
 
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -162,6 +165,7 @@ fn main() -> Result<()> {
         let open = |kind: WindowKind, cx: &mut App| {
             let gui_config = gui_config.clone();
             let query = query.clone();
+            let config_path = config_path.clone();
             gpui_kit::open_window(options(kind, cx), cx, move |window, cx| {
                 cx.new(|cx| {
                     Popup::new(
@@ -169,6 +173,8 @@ fn main() -> Result<()> {
                         Options {
                             close_on_blur,
                             query,
+                            config_path,
+                            open_settings,
                         },
                         window,
                         cx,

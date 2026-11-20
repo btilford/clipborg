@@ -73,14 +73,23 @@ destructive confirms. Three layers apply, and later layers win:
    `pin_accent` pins, and the same per-slot fallbacks. The file is polled every 400 ms, so a
    wallpaper switch recolours the open popup. Polling rather than inotify, because wallust
    replaces the file by rename and polling works unchanged on macOS.
-3. **`gui.toml` `[theme]`:** any token you set explicitly.
+3. **`gui.toml` `[theme]`:** any token you set explicitly. `gui.toml` is watched too, so an
+   edit applies to the open popup, opacity and backdrop included. A file that fails to parse
+   keeps the last good config and shows the error in the status line.
 
-**Translucency and blur.** The frame paints `surface` at `surface_opacity`, and the window
-asks the compositor to blur what's behind it (`WindowBackgroundAppearance::Blurred`). GPUI
-does that over `ext-background-effect-v1`, or KDE's blur protocol where that is all there is.
-Hyprland 0.57 advertises `ext-background-effect-v1`, so no compositor rule is needed, and the
-blur region is rounded to `radius`. Turn it off with `blur = false`. Opacity and blur are fixed
-when the window opens, so changing them needs a re-summon. Colours still follow wallust live.
+**Translucency and backdrop.** The frame paints `surface` at `surface_opacity`. `backdrop`
+decides what shows through, and changes apply live (GPUI's `set_background_appearance`):
+
+| `backdrop` | Wayland | macOS | Windows | X11 |
+|---|---|---|---|---|
+| `blur` (default) | `ext-background-effect-v1`, else KDE blur; none on GNOME | `NSVisualEffectView` | GPUI's blur-behind | compositor's call |
+| `mica`, `mica-alt` | = `blur` | = `blur` | Windows 11 Mica / Mica Alt | = `blur` |
+| `none` | plain alpha | plain alpha | plain alpha | plain alpha |
+
+Verified on Hyprland 0.57, which advertises `ext-background-effect-v1`, so no compositor rule
+is needed. The blur region is rounded to `radius`. No protocol lets an app choose blur
+**strength**: on Hyprland it is `decoration:blur:size` and `passes`, for every window. At
+`surface_opacity = 1` the frame is opaque and no backdrop is requested.
 
 Two gpui-kit defaults would otherwise get in the way, and both are overridden:
 - Client-side decorations make its `Root` pad the window with a 20 px shadow inset and draw a
@@ -95,7 +104,8 @@ Two gpui-kit defaults would otherwise get in the way, and both are overridden:
 [theme]
 accent = "#ff6600"
 surface_opacity = 0.85
-blur = true                    # compositor background blur (needs surface_opacity < 1)
+backdrop = "blur"              # none | blur | mica | mica-alt
+
 font_mono = "JetBrains Mono"   # "monospace"/"sans-serif" are resolved through fontconfig
 
 [wallust]
@@ -104,6 +114,28 @@ path = "~/.config/quickshell/wallust/colors.json"   # default: ~/.config/clipbor
 warm_base = true               # default: the daemon's [theme] warm_base
 pin_accent = true              # default: the daemon's [theme] pin_accent
 ```
+
+## Settings screen
+
+`Ctrl-,` in the popup, or `clipborg-gui --settings`, opens a settings panel. It edits
+opacity, backdrop, font size, corner radius, padding, and the three wallust switches (follow
+wallust; warm base and pin accent, each of which can also inherit from the daemon).
+
+- `j`/`k` select a setting, `h`/`l` (or ←/→) change it, and `r` resets it to inherited.
+- Every change previews live on the popup itself. The panel is docked in a corner with no
+  dimming behind it, so the popup stays visible as the preview.
+- `Enter` saves to gui.toml with `toml_edit`. Only the keys this screen manages are rewritten:
+  your comments, ordering and hand-edited keys (colours, fonts, the palette path) stay as
+  they were. A gui.toml that doesn't parse is reported, not overwritten. The write goes
+  through a temp file and a rename, so the watcher never reads half a file.
+- `Esc` discards the edits.
+- Values set in gui.toml show in the accent colour. Inherited ones say where they come from:
+  `on (daemon)`, `on (auto)`.
+
+**Why in the popup and not a tray icon:** a tray icon needs a resident process, and the popup
+deliberately has none; each summon is a fresh, short-lived window. The popup is also the thing
+being themed, so it is the best preview there is. Colours (`accent`, `bg`, …) and fonts are
+not in the panel yet; set them in gui.toml.
 
 ## Components
 
@@ -173,6 +205,7 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
 | Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |
 | registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
+| Ctrl-, | settings panel (not in QML) | new | `--settings` opens on it; see Settings screen |
 | Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
 | t / h (LLM list) | tmux run / backend picker | ❌ | LLM |
 | c/y, i, j/k, Enter (LLM result) | copy / insert / scroll | ❌ | LLM |
@@ -189,6 +222,8 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
   `anim_med` is carried but unused.
 - **Copy and act block the UI thread** for the one round trip before exit, a few ms. Every
   other request runs on the background executor.
+- **macOS blur corners.** `NSVisualEffectView` fills the window rectangle, so blur may show
+  outside the rounded frame. That needs a Mac to fix and verify.
 - **Not run on X11, macOS or Windows yet**, and the macOS build isn't even type-checked. See the table above.
 - **QML dialog bug found while porting.** Its Ctrl-D sends `{"op":"delete","id":N}`, but the
   `delete` op only reads `ids`. The daemon therefore sees an unconstrained delete and refuses

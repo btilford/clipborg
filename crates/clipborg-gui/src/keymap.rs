@@ -89,6 +89,7 @@ pub enum Overlay {
     PinPicker,
     PinDuration,
     BulkConfirm,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -130,6 +131,11 @@ pub enum Cmd {
     DeleteApp,
     OpenPinPicker,
     OpenActions,
+    OpenSettings,
+    /// Settings: step the selected value by ±1.
+    SettingsAdjust(i32),
+    /// Settings: back to inherited.
+    SettingsReset,
     /// A QML binding this prototype deliberately doesn't port yet.
     Unported(&'static str),
     OverlayMove(isize),
@@ -186,6 +192,25 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
                 OverlayMove(-1)
             } else if k.is_enter() {
                 OverlayAccept
+            } else {
+                Swallow
+            });
+        }
+        Overlay::Settings => {
+            return Some(if k.plain("escape") {
+                OverlayClose
+            } else if k.is_enter() {
+                OverlayAccept
+            } else if k.plain("down") || k.bare("j") || k.ctrl("n") || k.plain("tab") && !k.shift {
+                OverlayMove(1)
+            } else if k.plain("up") || k.bare("k") || k.ctrl("p") || k.plain("tab") && k.shift {
+                OverlayMove(-1)
+            } else if k.plain("right") || k.bare("l") || k.plain("+") || k.plain("=") {
+                SettingsAdjust(1)
+            } else if k.plain("left") || k.bare("h") || k.plain("-") {
+                SettingsAdjust(-1)
+            } else if k.bare("r") {
+                SettingsReset
             } else {
                 Swallow
             });
@@ -335,6 +360,9 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     }
     if k.ctrl("a") {
         return Some(OpenActions);
+    }
+    if k.ctrl(",") {
+        return Some(OpenSettings);
     }
     if k.ctrl("l") {
         return Some(Unported("LLM panel is not in the GPUI prototype yet"));

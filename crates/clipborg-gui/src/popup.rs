@@ -20,7 +20,8 @@ use serde::de::DeserializeOwned;
 use crate::keymap::{self, Cmd, Focus, Key, Overlay};
 use crate::model::{Model, Row, RowKind, parse_duration_secs};
 use crate::preview;
-use crate::theme::{GuiConfig, Tokens};
+use crate::settings;
+use crate::theme::{Backdrop, GuiConfig, Tokens};
 
 const PIN_MODES: [&str; 4] = ["none", "session", "until", "forever"];
 /// Rows per Page step. The list is virtualized, so this is a step size, not a measurement.
@@ -162,6 +163,22 @@ pub struct Options {
     pub close_on_blur: bool,
     /// Search text to open with (`--query`).
     pub query: Option<String>,
+    /// gui.toml — watched, and where the settings screen saves.
+    pub config_path: Option<PathBuf>,
+    /// Open straight into the settings screen (`--settings`).
+    pub open_settings: bool,
+}
+
+/// The window backdrop for these tokens. Mica is a Windows 11 material; elsewhere it is plain
+/// blur, so one gui.toml works on every machine.
+pub fn window_background(t: &Tokens) -> WindowBackgroundAppearance {
+    match t.effective_backdrop() {
+        None | Some(Backdrop::None) => WindowBackgroundAppearance::Transparent,
+        Some(Backdrop::Blur) => WindowBackgroundAppearance::Blurred,
+        Some(Backdrop::Mica) if cfg!(windows) => WindowBackgroundAppearance::MicaBackdrop,
+        Some(Backdrop::MicaAlt) if cfg!(windows) => WindowBackgroundAppearance::MicaAltBackdrop,
+        Some(Backdrop::Mica | Backdrop::MicaAlt) => WindowBackgroundAppearance::Blurred,
+    }
 }
 
 pub struct Popup {
@@ -191,6 +208,13 @@ pub struct Popup {
     gui_config: GuiConfig,
     /// `colors.json` text as last read, `None` when the wallust source is off or unreadable.
     palette: Option<String>,
+    /// gui.toml text as last read; the watcher reloads when it changes.
+    gui_text: Option<String>,
+    /// The config as saved, for Esc in the settings screen to revert to.
+    saved_config: GuiConfig,
+    settings_index: usize,
+    /// What the window was last told; `render` re-applies when the tokens disagree.
+    applied_background: WindowBackgroundAppearance,
     pub tokens: Tokens,
     status: Option<SharedString>,
     was_active: bool,
@@ -239,6 +263,13 @@ impl Popup {
             duration_buf: String::new(),
             bulk_confirm: Vec::new(),
             config: ConfigResp::default(),
+            saved_config: gui_config.clone(),
+            gui_text: opts
+                .config_path
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(p).ok()),
+            settings_index: 0,
+            applied_background: window_background(&tokens),
             gui_config,
             palette,
             tokens,
@@ -256,7 +287,10 @@ impl Popup {
         });
         this.schedule_query(Duration::ZERO, cx);
         this.watch_daemon(cx);
-        this.watch_palette(cx);
+        this.watch_files(cx);
+        if this.opts.open_settings {
+            this.open_settings();
+        }
 
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -370,26 +404,42 @@ impl Popup {
         .detach();
     }
 
-    /// Poll `colors.json` and repaint when it changes. Polling rather than inotify: the file
-    /// is tiny, wallust replaces it by rename (which a naive watch on the inode misses), and
-    /// this works unchanged on macOS.
-    fn watch_palette(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.gui_config.wallust_source() else {
-            return;
-        };
+    /// Poll gui.toml and `colors.json`, and repaint when either changes. Polling rather than
+    /// inotify: both files are tiny, wallust replaces its file by rename (which a naive watch
+    /// on the inode misses), editors do the same on save, and this works unchanged on macOS.
+    /// The palette path is re-read from the config each tick, so turning wallust on, or
+    /// pointing it elsewhere, takes effect live too.
+    fn watch_files(&mut self, cx: &mut Context<Self>) {
+        let config_path = self.opts.config_path.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(400))
                     .await;
-                let p: PathBuf = path.clone();
-                let text = cx
+                let Ok(palette_path) = this.update(cx, |this, _| this.gui_config.wallust_source())
+                else {
+                    return;
+                };
+                let cp = config_path.clone();
+                let (gui_text, palette) = cx
                     .background_executor()
-                    .spawn(async move { std::fs::read_to_string(p).ok() })
+                    .spawn(async move {
+                        let read =
+                            |p: Option<PathBuf>| p.and_then(|p| std::fs::read_to_string(p).ok());
+                        (read(cp), read(palette_path))
+                    })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    if text.is_some() && text != this.palette {
-                        this.palette = text;
+                    let mut changed = false;
+                    if gui_text != this.gui_text {
+                        this.gui_text = gui_text;
+                        changed |= this.reload_config();
+                    }
+                    if palette != this.palette {
+                        this.palette = palette;
+                        changed = true;
+                    }
+                    if changed {
                         this.retheme(cx);
                     }
                 });
@@ -399,6 +449,56 @@ impl Popup {
             }
         })
         .detach();
+    }
+
+    /// Re-parse gui.toml after it changed on disk. A broken file keeps the last good config
+    /// and says why, rather than snapping the popup back to defaults mid-edit.
+    fn reload_config(&mut self) -> bool {
+        let parsed = match &self.gui_text {
+            Some(text) => toml::from_str::<GuiConfig>(text).map_err(|e| e.to_string()),
+            None => Ok(GuiConfig::default()),
+        };
+        match parsed {
+            Ok(cfg) => {
+                self.status = None;
+                self.saved_config = cfg.clone();
+                // Don't yank values out from under an open settings screen.
+                if self.overlay != Overlay::Settings {
+                    self.gui_config = cfg;
+                }
+                true
+            }
+            Err(e) => {
+                self.status = Some(format!("gui.toml: {e}").into());
+                false
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.saved_config = self.gui_config.clone();
+        self.settings_index = 0;
+        self.overlay = Overlay::Settings;
+    }
+
+    fn save_settings(&mut self) {
+        let Some(path) = self.opts.config_path.clone() else {
+            self.status = Some("no gui.toml path to save to".into());
+            return;
+        };
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        match settings::write(&self.gui_config, &existing).and_then(|text| {
+            settings::save(&path, &text)?;
+            Ok(text)
+        }) {
+            Ok(text) => {
+                self.gui_text = Some(text);
+                self.saved_config = self.gui_config.clone();
+                self.overlay = Overlay::None;
+                self.status = Some(format!("saved {}", path.display()).into());
+            }
+            Err(e) => self.status = Some(format!("{e:#}").into()),
+        }
     }
 
     fn retheme(&mut self, cx: &mut Context<Self>) {
@@ -645,8 +745,19 @@ impl Popup {
                 }
             }
             Cmd::Unported(why) => self.status = Some(why.into()),
+            Cmd::OpenSettings => self.open_settings(),
+            Cmd::SettingsAdjust(d) => {
+                let field = settings::FIELDS[self.settings_index];
+                field.adjust(&mut self.gui_config, &self.tokens, d);
+                self.retheme(cx);
+            }
+            Cmd::SettingsReset => {
+                settings::FIELDS[self.settings_index].reset(&mut self.gui_config);
+                self.retheme(cx);
+            }
             Cmd::OverlayMove(d) => {
                 let (idx, len) = match self.overlay {
+                    Overlay::Settings => (&mut self.settings_index, settings::FIELDS.len()),
                     Overlay::Actions => (&mut self.actions_index, self.actions.len()),
                     Overlay::PinPicker => (&mut self.pin_index, PIN_MODES.len()),
                     _ => return,
@@ -654,6 +765,11 @@ impl Popup {
                 *idx = (*idx as isize + d).clamp(0, len.saturating_sub(1) as isize) as usize;
             }
             Cmd::OverlayClose => {
+                if self.overlay == Overlay::Settings {
+                    // Esc in settings = discard the unsaved edits.
+                    self.gui_config = self.saved_config.clone();
+                    self.retheme(cx);
+                }
                 self.overlay = Overlay::None;
                 self.bulk_confirm.clear();
             }
@@ -734,6 +850,7 @@ impl Popup {
                     self.request(req, cx, |this, _: OkResp, cx| this.requery(cx));
                 }
             }
+            Overlay::Settings => self.save_settings(),
             Overlay::BulkConfirm => {
                 let ids = std::mem::take(&mut self.bulk_confirm);
                 self.overlay = Overlay::None;
@@ -848,6 +965,12 @@ impl Render for Popup {
         let t = self.tokens.clone();
         // Rounds the compositor blur region (and the transparent corners) to the frame.
         window.set_client_corner_radii(Corners::all(px(t.radius)));
+        // Backdrop changes (settings screen, gui.toml edits) apply live.
+        let background = window_background(&t);
+        if background != self.applied_background {
+            window.set_background_appearance(background);
+            self.applied_background = background;
+        }
 
         let (fg, sub, accent, surface, bg) = (
             hsla(t.fg),
@@ -1189,7 +1312,7 @@ impl Popup {
             .child(content)
     }
 
-    fn render_overlay(&self, t: &Tokens) -> Option<impl IntoElement> {
+    fn render_overlay(&self, t: &Tokens) -> Option<AnyElement> {
         let (fg, sub, accent, urgent, bg) = (
             hsla(t.fg),
             hsla(t.subtext),
@@ -1219,8 +1342,11 @@ impl Popup {
                         .child(label)
                 }))
         };
+        if self.overlay == Overlay::Settings {
+            return Some(self.render_settings(t).into_any_element());
+        }
         let inner: AnyElement = match self.overlay {
-            Overlay::None => return None,
+            Overlay::None | Overlay::Settings => return None,
             Overlay::Actions => picker(
                 "Actions  ·  Enter run  ·  Esc".into(),
                 self.actions.iter().map(|a| a.label.clone()).collect(),
@@ -1291,6 +1417,85 @@ impl Popup {
                         .border_color(accent)
                         .rounded(px(t.radius))
                         .child(inner),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Popup {
+    /// The settings panel. Docked bottom-right with no dimming scrim, unlike the other
+    /// sub-modes: the popup behind it is the live preview of what is being edited.
+    fn render_settings(&self, t: &Tokens) -> impl IntoElement {
+        let (fg, sub, accent, bg) = (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.bg));
+        let rows = settings::FIELDS.iter().enumerate().map(|(i, f)| {
+            let sel = i == self.settings_index;
+            let set = f.is_set(&self.gui_config);
+            div()
+                .flex()
+                .justify_between()
+                .gap(px(24.))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .when(sel, |d| d.bg(accent.opacity(0.2)))
+                .child(
+                    div()
+                        .text_color(if sel { fg } else { sub })
+                        .child(f.label()),
+                )
+                .child(div().text_color(if set { accent } else { fg }).child(
+                    format!(
+                        "{}{}",
+                        if sel { "◂ " } else { "" },
+                        f.display(&self.gui_config, &self.tokens, &self.config.theme)
+                    ) + if sel { " ▸" } else { "" },
+                ))
+        });
+        let path = self
+            .opts
+            .config_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(no config path)".into());
+        div()
+            .absolute()
+            .right(px(t.pad))
+            .bottom(px(t.pad + 24.))
+            .child(
+            div()
+                .w(px(380.))
+                .p(px(t.pad))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .bg(bg.opacity(0.96))
+                .border_1()
+                .border_color(accent)
+                .rounded(px(t.radius))
+                .child(
+                    div()
+                        .text_color(accent)
+                        .font_weight(FontWeight::BOLD)
+                        .pb(px(6.))
+                        .child("Settings"),
+                )
+                .children(rows)
+                .child(
+                    div()
+                        .pt(px(8.))
+                        .text_size(px(t.font_size - 2.))
+                        .text_color(sub)
+                        .child(
+                            "j/k select  ·  h/l change  ·  r reset  ·  Enter save  ·  Esc discard",
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(t.font_size - 3.))
+                        .text_color(sub)
+                        .truncate()
+                        .child(format!("highlighted values are set in {path}")),
                 ),
         )
     }

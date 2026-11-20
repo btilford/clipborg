@@ -20,7 +20,7 @@ use serde::Deserialize;
 pub struct Tokens {
     pub bg: Rgb,
     pub surface: Rgb,
-    /// Alpha of the dialog frame — < 1 needs a compositor blur rule to look right.
+    /// Alpha of the dialog frame. Below 1 the window behind shows through, through `backdrop`.
     pub surface_opacity: f32,
     pub fg: Rgb,
     pub subtext: Rgb,
@@ -33,10 +33,44 @@ pub struct Tokens {
     pub font_mono: String,
     /// Backdrop fade, in ms. Carried for parity; the prototype doesn't animate yet.
     pub anim_med: u32,
-    /// Ask the compositor to blur what's behind the translucent frame
-    /// (`ext-background-effect-v1`, or KDE blur). Not a Theme.qml token: the QML dialog gets
-    /// blur from a compositor rule instead. Only takes effect when `surface_opacity < 1`.
-    pub blur: bool,
+    /// What shows through a translucent frame. Not a Theme.qml token: the QML dialog gets blur
+    /// from a compositor rule instead. Only matters when `surface_opacity < 1`.
+    pub backdrop: Backdrop,
+}
+
+/// The window backdrop behind a translucent frame — GPUI's `WindowBackgroundAppearance`,
+/// minus `Opaque` (that's `surface_opacity = 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Backdrop {
+    /// Plain alpha: the desktop shows through unblurred.
+    None,
+    /// Compositor blur. Wayland: `ext-background-effect-v1`, else KDE blur. macOS:
+    /// `NSVisualEffectView`. Windows: GPUI's blur-behind. X11: whatever the compositor does.
+    #[default]
+    Blur,
+    /// Windows 11 Mica; `Blur` everywhere else.
+    Mica,
+    /// Windows 11 Mica Alt; `Blur` everywhere else.
+    MicaAlt,
+}
+
+impl Backdrop {
+    pub const ALL: [Backdrop; 4] = [
+        Backdrop::None,
+        Backdrop::Blur,
+        Backdrop::Mica,
+        Backdrop::MicaAlt,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Backdrop::None => "none",
+            Backdrop::Blur => "blur",
+            Backdrop::Mica => "mica",
+            Backdrop::MicaAlt => "mica-alt",
+        }
+    }
 }
 
 impl Default for Tokens {
@@ -58,13 +92,13 @@ impl Default for Tokens {
             font_ui: "sans-serif".into(),
             font_mono: "monospace".into(),
             anim_med: 200,
-            blur: true,
+            backdrop: Backdrop::Blur,
         }
     }
 }
 
 /// `[theme]` in gui.toml: every token optional.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TokenOverrides {
     pub bg: Option<String>,
@@ -80,11 +114,11 @@ pub struct TokenOverrides {
     pub font_ui: Option<String>,
     pub font_mono: Option<String>,
     pub anim_med: Option<u32>,
-    pub blur: Option<bool>,
+    pub backdrop: Option<Backdrop>,
 }
 
 /// `[wallust]` in gui.toml.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WallustConfig {
     /// Unset = on when the palette file exists, which is what the TUI has always done.
@@ -97,7 +131,7 @@ pub struct WallustConfig {
     pub pin_accent: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuiConfig {
     pub theme: TokenOverrides,
@@ -112,10 +146,9 @@ fn expand_tilde(p: &Path) -> PathBuf {
 }
 
 impl Tokens {
-    /// Whether the window should request compositor blur. Decided at window creation: the
-    /// background appearance is a window option, so toggling `blur` needs a re-summon.
-    pub fn wants_blur(&self) -> bool {
-        self.blur && self.surface_opacity < 1.0
+    /// The effective backdrop: none at all for an opaque frame, since nothing shows through.
+    pub fn effective_backdrop(&self) -> Option<Backdrop> {
+        (self.surface_opacity < 1.0 && self.backdrop != Backdrop::None).then_some(self.backdrop)
     }
 
     /// Relative luminance of `bg` is below the WCAG midpoint — pick dark syntax colours.
@@ -235,8 +268,8 @@ impl GuiConfig {
         if let Some(v) = o.anim_med {
             t.anim_med = v;
         }
-        if let Some(v) = o.blur {
-            t.blur = v;
+        if let Some(v) = o.backdrop {
+            t.backdrop = v;
         }
         t
     }
@@ -302,6 +335,24 @@ mod tests {
         assert_eq!(t.radius, 0.0);
         assert_eq!(t.font_mono, "JetBrains Mono");
         assert_eq!(cfg.wallust_source(), None);
+    }
+
+    #[test]
+    fn backdrop() {
+        let cfg: GuiConfig = toml::from_str("[theme]\nbackdrop = \"mica-alt\"").unwrap();
+        let t = cfg.tokens(None, &ThemeConfig::default());
+        assert_eq!(t.effective_backdrop(), Some(Backdrop::MicaAlt));
+        let opaque = Tokens {
+            surface_opacity: 1.0,
+            ..t.clone()
+        };
+        assert_eq!(opaque.effective_backdrop(), None);
+        let none = Tokens {
+            backdrop: Backdrop::None,
+            ..t
+        };
+        assert_eq!(none.effective_backdrop(), None);
+        assert!(toml::from_str::<GuiConfig>("[theme]\nbackdrop = \"frosted\"").is_err());
     }
 
     #[test]
