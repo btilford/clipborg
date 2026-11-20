@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
-use serde::Serialize;
 use std::path::Path;
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -113,41 +112,9 @@ impl std::str::FromStr for PinMode {
 const PROTECTED_SQL: &str =
     "(pin_mode = 'forever' OR pin_mode = 'session' OR (pin_mode = 'until' AND (expires_at IS NULL OR expires_at > ?)))";
 
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct Entry {
-    pub id: i64,
-    pub hash: String,
-    pub kind: String,
-    pub category: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    pub preview: String,
-    pub image_path: Option<String>,
-    pub image_mime: Option<String>,
-    pub app_class: String,
-    pub window_title: String,
-    pub source: String,
-    pub file_path: Option<String>,
-    pub filetype: Option<String>,
-    pub line_range: Option<String>,
-    pub register: Option<String>,
-    pub pin_mode: String,
-    pub expires_at: Option<i64>,
-    pub created_at: i64,
-    pub modified_at: i64,
-    pub last_used_at: i64,
-    pub use_count: i64,
-}
-
-impl Entry {
-    /// True if under any protection level (favorite, session, or a not-yet-expired
-    /// manual pin). Convenience for call sites that only care "is this protected at all",
-    /// not which mode. The one true predicate used for query filtering lives in SQL
-    /// (`PROTECTED_SQL`) since expiry depends on "now" at query time, not read time.
-    pub fn is_pinned(&self) -> bool {
-        self.pin_mode != "none"
-    }
-}
+/// The row type is the wire type: defined in `clipborg-ipc` so the daemon's storage shape and
+/// what a front-end decodes off the socket cannot drift apart.
+pub use clipborg_ipc::Entry;
 
 const COLS: &str = "id, hash, kind, category, content, preview, image_path, image_mime, \
      app_class, window_title, source, file_path, filetype, line_range, register, \

@@ -16,7 +16,14 @@ categories = ["command-line-utilities"]
 # that the dependency tree still builds on 1.85, and an MSRV nobody tests is a claim,
 # not a guarantee. Pin it together with a CI job that builds on it.
 
+# The daemon/CLI/TUI stay the root package; the workspace adds the shared IPC types and the
+# GPUI front-end beside them, so `cargo build` at the root still builds exactly what it did.
+[workspace]
+members = [".", "crates/clipborg-ipc"]
+default-members = [".", "crates/clipborg-ipc"]
+
 [dependencies]
+clipborg-ipc = { path = "crates/clipborg-ipc", version = "0.1.0" }
 anyhow = "1.0.103"
 blake3 = "1.8.5"
 clap = { version = "4.6.1", features = ["derive"] }
