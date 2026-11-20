@@ -129,14 +129,34 @@ impl Colors {
         let Some(p) = palette else { return fb };
         let hex = |s: &Option<String>| s.as_deref().and_then(Rgb::parse_hex);
 
-        let bg = if cfg.warm_base { fb.bg } else { hex(&p.background).unwrap_or(fb.bg) };
-        let surface = if cfg.warm_base { fb.surface } else { p.slot("color0").unwrap_or(fb.surface) };
+        let bg = if cfg.warm_base {
+            fb.bg
+        } else {
+            hex(&p.background).unwrap_or(fb.bg)
+        };
+        let surface = if cfg.warm_base {
+            fb.surface
+        } else {
+            p.slot("color0").unwrap_or(fb.surface)
+        };
         let fg = hex(&p.foreground).unwrap_or(fb.fg);
         let subtext = p.slot("color8").unwrap_or(fb.subtext);
-        let accent = if cfg.pin_accent { fb.accent } else { p.slot("color12").unwrap_or(fb.accent) };
+        let accent = if cfg.pin_accent {
+            fb.accent
+        } else {
+            p.slot("color12").unwrap_or(fb.accent)
+        };
         let urgent = p.slot("color9").unwrap_or(fb.urgent);
 
-        Self { bg, surface, fg, subtext, accent, urgent, border: accent }
+        Self {
+            bg,
+            surface,
+            fg,
+            subtext,
+            accent,
+            urgent,
+            border: accent,
+        }
     }
 
     /// Read and resolve a palette file. Any missing file, read or parse error gives the
@@ -169,7 +189,10 @@ mod tests {
 
     #[test]
     fn missing_palette_is_the_fallback() {
-        assert_eq!(Colors::resolve(None, &ThemeConfig::default()), Colors::fallback());
+        assert_eq!(
+            Colors::resolve(None, &ThemeConfig::default()),
+            Colors::fallback()
+        );
     }
 
     #[test]
@@ -189,7 +212,10 @@ mod tests {
     #[test]
     fn unpinned_follows_every_slot() {
         let p = Palette::parse(PALETTE).unwrap();
-        let cfg = ThemeConfig { warm_base: false, pin_accent: false };
+        let cfg = ThemeConfig {
+            warm_base: false,
+            pin_accent: false,
+        };
         let c = Colors::resolve(Some(&p), &cfg);
         assert_eq!(c.bg, Rgb(0x10, 0x10, 0x10));
         assert_eq!(c.surface, Rgb(0x20, 0x20, 0x20));

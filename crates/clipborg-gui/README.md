@@ -1,0 +1,161 @@
+# clipborg-gui
+
+A cross-platform, keyboard-driven clipboard-history popup for the clipborg daemon,
+built in [GPUI](https://www.gpui.rs/). It is modelled on the QuickShell dialog
+(`examples/quickshell/Clipborg/ClipboardDialog.qml`) and does not replace it.
+
+**Status: prototype.** It runs on Linux under Wayland (verified on Hyprland). X11 and macOS
+are written for but have not run. The LLM panel and the shader effects are out of scope.
+
+```sh
+cargo run -p clipborg-gui            # summon; run again to dismiss
+clipborg-gui --help
+```
+
+It talks to the daemon **only** over `clipborg.sock`, using the request and response types in
+`crates/clipborg-ipc`. It never opens the database.
+
+## Summon model
+
+`clipborg-gui` is a toggle. The first launch opens the popup and binds
+`$XDG_RUNTIME_DIR/clipborg-gui.sock`. A second launch finds that socket, tells the open popup
+to close, and exits. No process stays resident: each summon is a fresh window. Launch to mapped surface measured
+~200 ms for a release build and ~430 ms for a debug build on Hyprland. That is good enough
+for a prototype; a resident mode that shows and hides one window is the obvious next step if
+it isn't. Bind it to the same key you would bind to
+`qs ipc call clipboard toggle`.
+
+The popup closes on **Esc** (from the top level; each sub-mode's Esc only leaves the sub-mode),
+on **Enter** (after copying), and when it **loses focus**. Pass `--no-close-on-blur` while
+debugging.
+
+## Popup approach per platform
+
+| Platform | How it floats | Verified |
+|---|---|---|
+| **Wayland (Hyprland, wlroots, KDE)** | `zwlr_layer_shell_v1` surface: `Layer::Overlay`, no anchors (the compositor centres it), namespace `clipborg-gui`, `KeyboardInteractivity::OnDemand`. **No window rule needed:** a layer surface is not a toplevel, so tiling, decoration and z-order rules don't apply. Use `layerrule` with namespace `clipborg-gui` for blur or animation. | Hyprland 0.57: surface on the overlay layer, centred, gets keyboard focus on map, closes on focus loss. |
+| **Wayland without layer-shell** (GNOME) | falls back to the X11 route below: an xdg toplevel | not yet run |
+| **X11** (no `WAYLAND_DISPLAY`), or `--window` | `WindowKind::Dialog` without a parent: a WM-managed, undecorated, focusable window. **Not** `PopUp`: on X11, GPUI makes that an override-redirect NOTIFICATION window, and the WM never gives such a window keyboard focus. Staying on top is up to the WM. | `--window` on Hyprland: opens and toggles, but is **tiled**. Hyprland doesn't float a parentless dialog, so this route needs the rule below. X11 itself has not been run. |
+| **macOS** | `WindowKind::PopUp` (GPUI makes it a floating panel) plus `ActivationPolicy::Accessory`, so the app has no Dock icon and no menu bar. | **Not type-checked.** `scripts/check-macos.sh -p clipborg-gui` fails inside `gpui-pre-apple`: its build.rs is `#[cfg(target_os = "macos")]` on the *build host*, so on Linux it never writes `stitched_shaders.metal`, and its `include_str!` breaks. GPUI for macOS can only be checked on a Mac. `clipborg-ipc` and the daemon do check for macOS. |
+| **Windows** | Not supported yet. The daemon socket is a unix socket, and `clipborg-ipc`'s client is `cfg(unix)`. | — |
+
+Why `OnDemand` and not `Exclusive`: `Exclusive` holds the keyboard. It is the setting that
+locked the whole session when the QuickShell dialog failed to activate (see that file's
+header comment). `OnDemand` still receives focus on map on Hyprland, and it is the mode that
+lets focus leave, which close-on-blur depends on. `--window` forces an ordinary toplevel
+instead of the layer surface. On Hyprland that toplevel needs a rule (app id `clipborg-gui`),
+written here in the Lua config shape:
+
+```lua
+hl.window_rule({
+  name = "clipborg-gui",
+  match = { class = "^(clipborg-gui)$" },
+  float = true,
+  center = true,
+  pin = true,              -- every workspace, above tiled windows
+  no_screen_share = true,  -- it shows clipboard history
+})
+```
+
+The default layer-surface route needs none of this. Its equivalents (blur, keeping it out of
+screen sharing) are layer rules keyed on the namespace `clipborg-gui`.
+
+## Theming
+
+The tokens are the `Theme.qml` set: `bg`, `surface`, `surface_opacity`, `fg`, `subtext`,
+`accent`, `radius`, `pad`, `font_size`, `font_ui`, `font_mono`, `anim_med`, plus `urgent` for
+destructive confirms. Three layers apply, and later layers win:
+
+1. **Defaults:** the values in `examples/quickshell/Clipborg/Theme.qml`.
+2. **wallust:** a `colors.json` palette. It is mapped by `clipborg_ipc::theme::Colors::resolve`,
+   the same code the TUI uses. It keeps the same slots as the dotfiles Theme.qml
+   (`background`/`color0`/`foreground`/`color8`/`color12`/`color9`), the same `warm_base` and
+   `pin_accent` pins, and the same per-slot fallbacks. The file is polled every 400 ms, so a
+   wallpaper switch recolours the open popup. Polling rather than inotify, because wallust
+   replaces the file by rename and polling works unchanged on macOS.
+3. **`gui.toml` `[theme]`:** any token you set explicitly.
+
+`$XDG_CONFIG_HOME/clipborg/gui.toml`, every key optional:
+
+```toml
+[theme]
+accent = "#ff6600"
+surface_opacity = 0.85
+font_mono = "JetBrains Mono"   # "monospace"/"sans-serif" are resolved through fontconfig
+
+[wallust]
+enabled = true                 # default: on when the palette file exists (TUI behaviour)
+path = "~/.config/quickshell/wallust/colors.json"   # default: ~/.config/clipborg/colors.json
+warm_base = true               # default: the daemon's [theme] warm_base
+pin_accent = true              # default: the daemon's [theme] pin_accent
+```
+
+## Components
+
+[gpui-kit](https://gpui-kit.com) `=0.10.0` provides GPUI (`gpui-pre =0.3.12`), gpui-base and
+gpui-component. From gpui-component this crate uses the **Input** (the search field: IME,
+selection, clipboard, caret) and the **Theme** global (the input and scrollbars take their
+colours from the tokens). The list is GPUI's own `uniform_list`, which is virtualised. It is
+not gpui-component's `List`, because that delegate owns its own search box and key handling,
+and both would fight the QML key map. Everything else is plain `div`s.
+
+## Key map
+
+The handler is `src/keymap.rs`, a pure function with unit tests. Its structure follows the
+QML `Keys.onPressed`: each sub-mode takes all input until it closes, and the global keys come
+after.
+
+**One deliberate difference: focus.** The QML dialog has a single focus target, the search
+field. Here the filter, the list and the preview are separate focus states, as in the TUI, so
+that `j`/`k`/`gg`/`G` work in the list without taking letters away from the search. The popup
+opens in **filter** focus, so you can type to search at once, as in QML. `Tab` and `Shift-Tab`
+cycle filter → list → preview, and `/` (or `i` in the list) returns to the filter.
+
+| QML binding | Meaning | Ported | Notes |
+|---|---|---|---|
+| ↓ / Ctrl-N | next row | ✅ | filter + list focus |
+| ↑ / Ctrl-P | previous row | ✅ | |
+| j / k | next / previous row | ✅ | list focus. In QML these only scroll the preview. |
+| gg / G | top / bottom | ✅ | list focus |
+| PageDown / PageUp | page the list | ✅ | 10 rows a step |
+| Ctrl-U | page up | ✅ | list focus. Ctrl-D stays **delete**, as in QML. |
+| Enter | copy back (`copy` op, `copy_text` for a register) and close | ✅ | |
+| Esc | close; inside a sub-mode, leave it | ✅ | |
+| Tab | list ⇄ preview focus | ✅ | cycles filter → list → preview |
+| j/k, ↑/↓ (preview) | scroll preview 40 px | ✅ | |
+| PgDn/PgUp, Ctrl-D/U (preview) | page the preview | ✅ | |
+| g / G (preview) | preview top / bottom | ✅ | |
+| Alt-1…9 | jump to tab | ✅ | |
+| Alt-] / Alt-[ | next / previous tab | ✅ | tabs are also clickable |
+| Ctrl-T | flat ⇄ tree (`group_by` app, or host on the urls tab) | ✅ | |
+| Alt-H / Alt-L | fold, or step out / unfold, or step in (tree) | ✅ | |
+| Alt-R / Alt-M | unfold all / fold all | ✅ | |
+| Ctrl-D | delete entry | ✅ | sends `ids: [id]` (see Known gaps) |
+| Ctrl-Shift-D | delete every entry from this app | ✅ | |
+| Ctrl-Shift-X | bulk-delete mode | ✅ | |
+| Space / a / A (bulk) | toggle / all / none | ✅ | |
+| Enter → y/Enter (bulk) | confirm and delete | ✅ | any other key cancels |
+| Alt-P | pin picker: none/session/until/forever | ✅ | gated on `features.pinning` |
+| "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
+| Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |
+| registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
+| Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
+| t / h (LLM list) | tmux run / backend picker | ❌ | LLM |
+| c/y, i, j/k, Enter (LLM result) | copy / insert / scroll | ❌ | LLM |
+
+## Known gaps
+
+- **LLM panel.** None of it is ported: `llm_prompts`, `llm`/`llm_stream`, `llm_backends`, the
+  result view.
+- **Preview.** Plain text only, with no syntax highlighting (the TUI's `syntect` pass isn't
+  reused yet). Images render from the entry's `image_path`. App icons are category glyphs
+  rather than freedesktop icon lookups.
+- **No shader effects** (EnergyBorder, Shimmer, Reflection) and no open/close animation.
+  `anim_med` is carried but unused.
+- **Copy and act block the UI thread** for the one round trip before exit, a few ms. Every
+  other request runs on the background executor.
+- **Not run on X11, macOS or Windows yet**, and the macOS build isn't even type-checked. See the table above.
+- **QML dialog bug found while porting.** Its Ctrl-D sends `{"op":"delete","id":N}`, but the
+  `delete` op only reads `ids`. The daemon therefore sees an unconstrained delete and refuses
+  it, and Ctrl-D in the QuickShell dialog does nothing. This crate sends `ids: [N]`. The QML
+  is not changed here.

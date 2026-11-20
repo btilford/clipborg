@@ -1,0 +1,195 @@
+//! `clipborg-gui`: a floating, keyboard-driven clipboard-history popup for the clipborg
+//! daemon, in GPUI. Run it to summon the popup; run it again (or press Esc, or click away)
+//! to dismiss it. Talks to the daemon only over `clipborg.sock`.
+
+mod instance;
+mod keymap;
+mod model;
+mod popup;
+mod theme;
+
+use anyhow::Result;
+use gpui_kit::*;
+
+use crate::popup::{Options, Popup};
+use crate::theme::GuiConfig;
+
+const USAGE: &str = "\
+usage: clipborg-gui [--config PATH] [--window] [--no-close-on-blur]
+
+Toggles the clipborg popup: opens it, or closes the one already open.
+
+  --config PATH        gui.toml to read (default: $XDG_CONFIG_HOME/clipborg/gui.toml)
+  --window             open an ordinary window instead of a Wayland layer-shell overlay
+  --no-close-on-blur   keep the popup open when it loses focus (debugging)
+";
+
+const SIZE: (f32, f32) = (1100., 680.);
+
+struct Args {
+    config: Option<std::path::PathBuf>,
+    window: bool,
+    close_on_blur: bool,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut a = Args {
+        config: GuiConfig::default_path(),
+        window: false,
+        close_on_blur: true,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--config" => {
+                a.config = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow::anyhow!("--config needs a path"))?
+                        .into(),
+                )
+            }
+            "--window" => a.window = true,
+            "--no-close-on-blur" => a.close_on_blur = false,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
+        }
+    }
+    Ok(a)
+}
+
+/// How the popup is presented, per platform. See the crate README for the reasoning.
+fn window_kind(args: &Args) -> WindowKind {
+    #[cfg(target_os = "linux")]
+    if !args.window && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        use gpui_kit::layer_shell::*;
+        // Overlay layer, no anchors = centered by the compositor, above fullscreen windows.
+        // OnDemand, not Exclusive: Exclusive would also hold the keyboard, but it is what
+        // locked the whole session when the QuickShell dialog failed to activate (see its
+        // header comment). OnDemand gets focus on map on Hyprland and loses it on click-away,
+        // which is what close-on-blur needs.
+        return WindowKind::LayerShell(LayerShellOptions {
+            namespace: "clipborg-gui".into(),
+            layer: Layer::Overlay,
+            anchor: Anchor::empty(),
+            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            ..Default::default()
+        });
+    }
+    let _ = args;
+    fallback_kind()
+}
+
+/// Where layer-shell isn't available (X11, macOS, Windows, or a Wayland compositor without
+/// `zwlr_layer_shell_v1`, such as GNOME).
+fn fallback_kind() -> WindowKind {
+    // macOS: GPUI makes PopUp a non-activating NSPanel at NSPopUpWindowLevel that joins all
+    // Spaces (Spotlight's shape); the Dock icon is suppressed separately (Accessory policy).
+    if cfg!(target_os = "macos") {
+        return WindowKind::PopUp;
+    }
+    // X11 / other: NOT PopUp — on X11 GPUI makes that an override-redirect NOTIFICATION
+    // window, which the window manager never gives keyboard focus, so nothing could be typed.
+    // A parentless Dialog is WM-managed: floated, focused, undecorated. Staying on top is
+    // then the WM's call.
+    WindowKind::Dialog
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "clipborg_gui=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let args = parse_args()?;
+    let gui_config = GuiConfig::load(args.config.as_deref())?;
+
+    let instance = match instance::claim()? {
+        instance::Launch::Toggled => return Ok(()),
+        instance::Launch::Primary(i) => i,
+    };
+
+    let kind = window_kind(&args);
+    let close_on_blur = args.close_on_blur;
+
+    gpui_kit::application().run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        // A picker, not an app: no Dock icon or menu bar on macOS. No-op elsewhere.
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+
+        let size = size(px(SIZE.0), px(SIZE.1));
+        let options = |kind: WindowKind, cx: &App| WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            app_id: Some("clipborg-gui".into()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        };
+        let open = |kind: WindowKind, cx: &mut App| {
+            let gui_config = gui_config.clone();
+            gpui_kit::open_window(options(kind, cx), cx, move |window, cx| {
+                cx.new(|cx| Popup::new(gui_config, Options { close_on_blur }, window, cx))
+            })
+        };
+
+        let is_layer = !matches!(kind, WindowKind::PopUp | WindowKind::Dialog);
+        let opened = match open(kind, cx) {
+            // A Wayland compositor without layer-shell: fall back rather than fail.
+            Err(e) if is_layer => {
+                tracing::warn!("layer-shell unavailable ({e:#}); opening an ordinary window");
+                open(fallback_kind(), cx)
+            }
+            other => other,
+        };
+        let view = match opened {
+            Ok((_, view)) => view,
+            Err(e) => {
+                eprintln!("clipborg-gui: cannot open window: {e:#}");
+                cx.quit();
+                return;
+            }
+        };
+
+        // One key handler for the whole window, ahead of every widget's bindings — the shape
+        // of the QML dialog's single Keys.onPressed. Keys it doesn't claim fall through to
+        // the focused filter input.
+        let v = view.clone();
+        cx.intercept_keystrokes(move |ev, window, cx| {
+            let consumed = v.update(cx, |p, cx| p.on_key(&ev.keystroke, window, cx));
+            if consumed {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
+
+        // A second `clipborg-gui` = toggle = close this one.
+        cx.spawn(async move |cx| {
+            let inst = instance;
+            let toggled = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = inst.wait_for_toggle();
+                    (inst, r)
+                })
+                .await;
+            if toggled.1.is_some() {
+                cx.update(|cx| cx.quit());
+            }
+            drop(toggled.0);
+        })
+        .detach();
+    });
+    Ok(())
+}

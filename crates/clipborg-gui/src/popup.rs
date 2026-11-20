@@ -1,0 +1,1250 @@
+//! The popup window's view: GPUI rendering + IPC wiring over the pure [`Model`] and
+//! [`keymap`]. Layout follows the QuickShell dialog: header (wordmark · search · count),
+//! tab bar, list | preview, with sub-mode overlays drawn over the body.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clipborg_ipc::client::Client;
+use clipborg_ipc::theme::Rgb;
+use clipborg_ipc::{
+    ActionRef, ActionsResp, ConfigResp, DeleteReq, Entry, EntryReq, GetResp, ListResp, OkResp,
+    RegistersResp, Request,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use serde::de::DeserializeOwned;
+
+use crate::keymap::{self, Cmd, Focus, Key, Overlay};
+use crate::model::{Model, Row, RowKind, parse_duration_secs};
+use crate::theme::{GuiConfig, Tokens};
+
+const PIN_MODES: [&str; 4] = ["none", "session", "until", "forever"];
+/// Rows per Page step. The list is virtualized, so this is a step size, not a measurement.
+const PAGE_ROWS: isize = 10;
+const ROW_HEIGHT: f32 = 44.0;
+const PREVIEW_LINE: f32 = 40.0;
+/// Content beyond this is cut from the preview: laying out megabytes of text to show the
+/// first screenful is the one way a picker can feel slow.
+const PREVIEW_MAX_BYTES: usize = 256 * 1024;
+
+fn hsla(c: Rgb) -> Hsla {
+    rgb(c.to_u32()).into()
+}
+
+/// Map Theme.qml's CSS-generic family names (`sans-serif`, `monospace`) to a concrete family:
+/// GPUI loads fonts by family name and does not understand the generics, so passing them
+/// through renders in whatever its fallback is. Anything else is a real family name and
+/// passes through. Resolved once per name.
+fn font_family(name: &str) -> SharedString {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, SharedString>>> = OnceLock::new();
+    let generic = matches!(
+        name,
+        "sans-serif" | "sans" | "serif" | "monospace" | "mono" | "system-ui"
+    );
+    if !generic {
+        return SharedString::from(name.to_string());
+    }
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(name.to_string())
+        .or_insert_with(|| resolve_generic(name).into())
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_generic(name: &str) -> String {
+    match name {
+        "monospace" | "mono" => "Menlo".into(),
+        _ => ".SystemUIFont".into(),
+    }
+}
+
+/// fontconfig is the authority on Linux for what `monospace` means on this machine.
+#[cfg(not(target_os = "macos"))]
+fn resolve_generic(name: &str) -> String {
+    let q = if name == "mono" {
+        "monospace"
+    } else if name == "system-ui" {
+        "sans-serif"
+    } else {
+        name
+    };
+    std::process::Command::new("fc-match")
+        .args(["-f", "%{family[0]}", q])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Push the tokens into gpui-component's global theme so its widgets (the search input,
+/// scrollbars) match the hand-drawn parts.
+pub fn apply_component_theme(t: &Tokens, cx: &mut App) {
+    let theme = gpui_component::Theme::global_mut(cx);
+    let c = &mut theme.colors;
+    c.background = hsla(t.bg);
+    c.foreground = hsla(t.fg);
+    c.border = hsla(t.surface);
+    c.input = hsla(t.surface);
+    c.ring = hsla(t.accent);
+    c.caret = hsla(t.accent);
+    c.primary = hsla(t.accent);
+    c.selection = hsla(t.accent).opacity(0.35);
+    c.muted = hsla(t.surface);
+    c.muted_foreground = hsla(t.subtext);
+    c.popover = hsla(t.bg);
+    c.scrollbar = transparent_black();
+    c.scrollbar_thumb = hsla(t.subtext).opacity(0.5);
+    c.scrollbar_thumb_hover = hsla(t.subtext);
+    c.list = transparent_black();
+    c.list_hover = hsla(t.accent).opacity(0.08);
+    c.list_active = hsla(t.accent).opacity(0.2);
+    c.list_active_border = hsla(t.accent);
+    theme.font_family = font_family(&t.font_ui);
+    theme.mono_font_family = font_family(&t.font_mono);
+    theme.font_size = px(t.font_size);
+    theme.mono_font_size = px(t.font_size);
+    theme.radius = px(t.radius);
+}
+
+pub struct Options {
+    pub close_on_blur: bool,
+}
+
+pub struct Popup {
+    model: Model,
+    input: Entity<InputState>,
+    focus: Focus,
+    focus_handle: FocusHandle,
+    overlay: Overlay,
+    pending_g: bool,
+    list_scroll: UniformListScrollHandle,
+    preview_scroll: ScrollHandle,
+
+    preview: Option<Entry>,
+    preview_task: Option<Task<()>>,
+    query_task: Option<Task<()>>,
+    query_seq: u64,
+
+    actions: Vec<ActionRef>,
+    actions_index: usize,
+    actions_for: i64,
+    pin_index: usize,
+    pin_for: i64,
+    duration_buf: String,
+    bulk_confirm: Vec<i64>,
+
+    config: ConfigResp,
+    gui_config: GuiConfig,
+    /// `colors.json` text as last read, `None` when the wallust source is off or unreadable.
+    palette: Option<String>,
+    pub tokens: Tokens,
+    status: Option<SharedString>,
+    was_active: bool,
+    opts: Options,
+}
+
+impl Popup {
+    pub fn new(
+        gui_config: GuiConfig,
+        opts: Options,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint(&Model::new(), false)));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _window, cx| {
+            if let InputEvent::Change = ev {
+                this.schedule_query(Duration::from_millis(60), cx);
+            }
+        })
+        .detach();
+
+        let palette = gui_config
+            .wallust_source()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let tokens = gui_config.tokens(palette.as_deref(), &ConfigResp::default().theme);
+
+        let mut this = Self {
+            model: Model::new(),
+            input,
+            focus: Focus::Filter,
+            focus_handle: cx.focus_handle(),
+            overlay: Overlay::None,
+            pending_g: false,
+            list_scroll: UniformListScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            preview: None,
+            preview_task: None,
+            query_task: None,
+            query_seq: 0,
+            actions: Vec::new(),
+            actions_index: 0,
+            actions_for: -1,
+            pin_index: 0,
+            pin_for: -1,
+            duration_buf: String::new(),
+            bulk_confirm: Vec::new(),
+            config: ConfigResp::default(),
+            gui_config,
+            palette,
+            tokens,
+            status: None,
+            was_active: false,
+            opts,
+        };
+        apply_component_theme(&this.tokens, cx);
+
+        // Capabilities first (they gate tabs and keys), then the first page of history.
+        this.request(Request::Config, cx, |this, cfg: ConfigResp, cx| {
+            this.model.apply_features(&cfg);
+            this.config = cfg;
+            this.retheme(cx);
+        });
+        this.schedule_query(Duration::ZERO, cx);
+        this.watch_daemon(cx);
+        this.watch_palette(cx);
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active && this.opts.close_on_blur {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        this.input.update(cx, |s, cx| s.focus(window, cx));
+        this
+    }
+
+    // ---- IPC ----------------------------------------------------------------------------
+
+    /// One request on its own connection, off the main thread. Errors land in the status
+    /// line — the most likely one is "daemon not running", and the user should see it.
+    fn request<T: DeserializeOwned + Send + 'static>(
+        &mut self,
+        req: Request,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { call::<T>(&req) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(v) => done(this, v, cx),
+                    Err(e) => this.status = Some(format!("{e:#}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_query(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.query_seq += 1;
+        let seq = self.query_seq;
+        self.query_task = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let _ = this.update(cx, |this, cx| this.run_query(seq, cx));
+        }));
+    }
+
+    fn run_query(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let req = self.model.query(&text);
+        if matches!(req, Request::Registers) {
+            self.request(req, cx, move |this, r: RegistersResp, cx| {
+                if seq == this.query_seq {
+                    this.model.set_registers(r.registers);
+                    this.after_rows_changed(cx);
+                }
+            });
+        } else {
+            self.request(req, cx, move |this, r: ListResp, cx| {
+                // A slow answer to a query the user has since typed past is dropped.
+                if seq == this.query_seq {
+                    this.status = None;
+                    this.model.set_entries(r.entries);
+                    this.after_rows_changed(cx);
+                }
+            });
+        }
+    }
+
+    fn requery(&mut self, cx: &mut Context<Self>) {
+        self.schedule_query(Duration::ZERO, cx);
+    }
+
+    /// The `subscribe` feed: requery whenever the daemon says the db changed. Reconnects
+    /// once a second while the daemon is down.
+    fn watch_daemon(&mut self, cx: &mut Context<Self>) {
+        type Feed = Box<dyn Iterator<Item = clipborg_ipc::Event> + Send>;
+        cx.spawn(async move |this, cx| {
+            let mut feed: Option<Feed> = None;
+            loop {
+                let bg = cx.background_executor().clone();
+                let (next_feed, event) = bg
+                    .spawn(async move {
+                        let mut f = match feed {
+                            Some(f) => f,
+                            None => match Client::connect().and_then(Client::subscribe) {
+                                Ok(i) => Box::new(i) as Feed,
+                                Err(_) => {
+                                    std::thread::sleep(Duration::from_secs(1));
+                                    return (None, None);
+                                }
+                            },
+                        };
+                        let ev = f.next();
+                        (ev.as_ref().map(|_| f), ev)
+                    })
+                    .await;
+                feed = next_feed;
+                if event.is_some() && this.update(cx, |this, cx| this.requery(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Poll `colors.json` and repaint when it changes. Polling rather than inotify: the file
+    /// is tiny, wallust replaces it by rename (which a naive watch on the inode misses), and
+    /// this works unchanged on macOS.
+    fn watch_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.gui_config.wallust_source() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let p: PathBuf = path.clone();
+                let text = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::read_to_string(p).ok() })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if text.is_some() && text != this.palette {
+                        this.palette = text;
+                        this.retheme(cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn retheme(&mut self, cx: &mut Context<Self>) {
+        self.tokens = self
+            .gui_config
+            .tokens(self.palette.as_deref(), &self.config.theme);
+        apply_component_theme(&self.tokens, cx);
+        cx.refresh_windows();
+    }
+
+    // ---- selection + preview --------------------------------------------------------------
+
+    fn after_rows_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.model.cursor {
+            self.list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        self.load_preview(cx);
+        cx.notify();
+    }
+
+    /// Debounced `get` for the selected clip. Register rows already carry their content.
+    fn load_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.model.current().cloned() else {
+            self.preview = None;
+            self.preview_task = None;
+            return;
+        };
+        let RowKind::Clip(e) = &row.kind else {
+            self.preview_task = None;
+            return;
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.id == e.id && p.modified_at == e.modified_at)
+        {
+            return;
+        }
+        let id = e.id;
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { call::<GetResp>(&Request::Get(EntryReq::id(id))) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // late response after the selection moved on — drop it
+                if this.model.current_clip().map(|e| e.id) == Some(id) {
+                    if let Ok(r) = res {
+                        this.preview = Some(r.entry);
+                        this.preview_scroll.set_offset(point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn moved(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.model.cursor {
+            self.list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        self.load_preview(cx);
+        cx.notify();
+    }
+
+    fn scroll_preview(&mut self, dy: Pixels) {
+        let off = self.preview_scroll.offset();
+        let max = self.preview_scroll.max_offset();
+        let y = (off.y - dy).clamp(-max.y, px(0.));
+        self.preview_scroll.set_offset(point(off.x, y));
+    }
+
+    // ---- keys -------------------------------------------------------------------------------
+
+    /// Returns true when the key was consumed (the caller stops propagation, so the filter
+    /// input never sees it).
+    pub fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = Key {
+            key: ks.key.to_lowercase(),
+            ctrl: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+            text: ks.key_char.clone(),
+        };
+        let state = keymap::State {
+            focus: self.focus,
+            overlay: self.overlay,
+            bulk: self.model.bulk.is_some(),
+            tree: self.model.tree_mode,
+            pending_g: self.pending_g,
+        };
+        let Some(cmd) = keymap::map(&key, &state) else {
+            self.pending_g = false;
+            return false;
+        };
+        self.pending_g = matches!(cmd, Cmd::PendingG);
+        self.run(cmd, window, cx);
+        cx.notify();
+        true
+    }
+
+    fn set_focus(&mut self, f: Focus, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus = f;
+        match f {
+            Focus::Filter => self.input.update(cx, |s, cx| s.focus(window, cx)),
+            _ => window.focus(&self.focus_handle, cx),
+        }
+    }
+
+    fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        let pinning = self.config.feature("pinning");
+        let actions_on = self.config.feature("actions");
+        match cmd {
+            Cmd::Close => cx.quit(),
+            Cmd::Move(d) => {
+                self.model.move_by(d);
+                self.moved(cx);
+            }
+            Cmd::Page(d) => {
+                self.model.move_by(d * PAGE_ROWS);
+                self.moved(cx);
+            }
+            Cmd::Top => {
+                self.model.top();
+                self.moved(cx);
+            }
+            Cmd::Bottom => {
+                self.model.bottom();
+                self.moved(cx);
+            }
+            Cmd::PendingG | Cmd::Swallow => {}
+            Cmd::Copy => self.copy_current(cx),
+            Cmd::FocusFilter => self.set_focus(Focus::Filter, window, cx),
+            Cmd::FocusNext | Cmd::FocusPrev => {
+                let order = [Focus::Filter, Focus::List, Focus::Preview];
+                let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+                let next = if cmd == Cmd::FocusNext {
+                    (i + 1) % 3
+                } else {
+                    (i + 2) % 3
+                };
+                self.set_focus(order[next], window, cx);
+            }
+            Cmd::PreviewScroll(n) => self.scroll_preview(px(PREVIEW_LINE * n)),
+            Cmd::PreviewPage(f) => {
+                let h = self.preview_scroll.bounds().size.height;
+                self.scroll_preview(h * f);
+            }
+            Cmd::PreviewTop => self.preview_scroll.set_offset(point(px(0.), px(0.))),
+            Cmd::PreviewBottom => {
+                let max = self.preview_scroll.max_offset();
+                self.preview_scroll.set_offset(point(px(0.), -max.y));
+            }
+            Cmd::TabGoto(i) => {
+                let changed = self.model.switch_tab(i);
+                self.tab_changed(changed, cx);
+            }
+            Cmd::TabNext => {
+                let changed = self.model.next_tab();
+                self.tab_changed(changed, cx);
+            }
+            Cmd::TabPrev => {
+                let changed = self.model.prev_tab();
+                self.tab_changed(changed, cx);
+            }
+            Cmd::Collapse => {
+                self.model.collapse_or_up();
+                self.moved(cx);
+            }
+            Cmd::Expand => {
+                self.model.expand_or_into();
+                self.moved(cx);
+            }
+            Cmd::ExpandAll => {
+                self.model.expand_all();
+                self.moved(cx);
+            }
+            Cmd::CollapseAll => {
+                self.model.collapse_all();
+                self.moved(cx);
+            }
+            Cmd::ToggleTree => {
+                self.model.toggle_tree();
+                self.refresh_hint(window, cx);
+                self.requery(cx);
+            }
+            Cmd::ToggleBulk => {
+                self.model.toggle_bulk();
+                self.refresh_hint(window, cx);
+            }
+            Cmd::Delete => {
+                if let Some(id) = self.model.current_clip().map(|e| e.id) {
+                    self.delete(
+                        DeleteReq {
+                            ids: vec![id],
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+            }
+            Cmd::DeleteApp => {
+                if let Some(app) = self.model.current_clip().map(|e| e.app_class.clone())
+                    && !app.is_empty()
+                {
+                    self.delete(
+                        DeleteReq {
+                            app: Some(app),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+            }
+            Cmd::OpenPinPicker => {
+                if let Some(e) = self.model.current_clip().filter(|_| pinning) {
+                    self.pin_for = e.id;
+                    self.pin_index = PIN_MODES.iter().position(|m| *m == e.pin_mode).unwrap_or(0);
+                    self.overlay = Overlay::PinPicker;
+                }
+            }
+            Cmd::OpenActions => {
+                if let Some(id) = self
+                    .model
+                    .current_clip()
+                    .filter(|_| actions_on)
+                    .map(|e| e.id)
+                {
+                    self.actions_for = id;
+                    self.request(
+                        Request::Actions(EntryReq::id(id)),
+                        cx,
+                        |this, r: ActionsResp, _| {
+                            this.actions = r.actions;
+                            this.actions_index = 0;
+                            if !this.actions.is_empty() {
+                                this.overlay = Overlay::Actions;
+                            }
+                        },
+                    );
+                }
+            }
+            Cmd::Unported(why) => self.status = Some(why.into()),
+            Cmd::OverlayMove(d) => {
+                let (idx, len) = match self.overlay {
+                    Overlay::Actions => (&mut self.actions_index, self.actions.len()),
+                    Overlay::PinPicker => (&mut self.pin_index, PIN_MODES.len()),
+                    _ => return,
+                };
+                *idx = (*idx as isize + d).clamp(0, len.saturating_sub(1) as isize) as usize;
+            }
+            Cmd::OverlayClose => {
+                self.overlay = Overlay::None;
+                self.bulk_confirm.clear();
+            }
+            Cmd::OverlayAccept => self.accept_overlay(cx),
+            Cmd::BulkToggle => self.model.bulk_toggle_current(),
+            Cmd::BulkAll => self.model.bulk_select_all(),
+            Cmd::BulkNone => self.model.bulk_clear(),
+            Cmd::BulkAccept => {
+                let ids: Vec<i64> = self.model.bulk.iter().flatten().copied().collect();
+                if !ids.is_empty() {
+                    self.bulk_confirm = ids;
+                    self.overlay = Overlay::BulkConfirm;
+                }
+            }
+            Cmd::DurationPush(s) => self.duration_buf.push_str(&s),
+            Cmd::DurationPop => {
+                self.duration_buf.pop();
+            }
+        }
+    }
+
+    fn tab_changed(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if changed {
+            self.preview = None;
+            self.requery(cx);
+        }
+    }
+
+    fn refresh_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = hint(&self.model, self.model.bulk.is_some());
+        self.input
+            .update(cx, |s, cx| s.set_placeholder(text, window, cx));
+    }
+
+    fn accept_overlay(&mut self, cx: &mut Context<Self>) {
+        match self.overlay {
+            Overlay::Actions => {
+                if let Some(a) = self.actions.get(self.actions_index) {
+                    let req = Request::Act(EntryReq {
+                        id: Some(self.actions_for),
+                        action: Some(a.id.clone()),
+                        ..Default::default()
+                    });
+                    // QML runAction: fire, then close the dialog. Blocking so the request is
+                    // on the wire before the process exits.
+                    self.fire_and_quit(req, cx);
+                }
+            }
+            Overlay::PinPicker => {
+                let mode = PIN_MODES[self.pin_index];
+                self.overlay = Overlay::None;
+                if mode == "until" {
+                    self.duration_buf.clear();
+                    self.overlay = Overlay::PinDuration;
+                } else {
+                    let req = Request::Pin(EntryReq {
+                        id: Some(self.pin_for),
+                        pin_mode: Some(mode.into()),
+                        ..Default::default()
+                    });
+                    self.request(req, cx, |this, _: OkResp, cx| this.requery(cx));
+                }
+            }
+            Overlay::PinDuration => {
+                // An unparseable duration keeps the prompt open, as in QML.
+                if let Some(secs) = parse_duration_secs(&self.duration_buf) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let req = Request::Pin(EntryReq {
+                        id: Some(self.pin_for),
+                        pin_mode: Some("until".into()),
+                        expires_at: Some(now + secs),
+                        ..Default::default()
+                    });
+                    self.overlay = Overlay::None;
+                    self.request(req, cx, |this, _: OkResp, cx| this.requery(cx));
+                }
+            }
+            Overlay::BulkConfirm => {
+                let ids = std::mem::take(&mut self.bulk_confirm);
+                self.overlay = Overlay::None;
+                self.model.bulk = None;
+                self.delete(
+                    DeleteReq {
+                        ids,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+            Overlay::None => {}
+        }
+    }
+
+    fn delete(&mut self, req: DeleteReq, cx: &mut Context<Self>) {
+        self.request(
+            Request::Delete(req),
+            cx,
+            |this, r: clipborg_ipc::DeleteResp, cx| {
+                this.status = Some(format!("deleted {}", r.deleted).into());
+                this.requery(cx);
+            },
+        );
+    }
+
+    fn fire_and_quit(&mut self, req: Request, cx: &mut Context<Self>) {
+        match call::<serde_json::Value>(&req) {
+            Ok(_) => cx.quit(),
+            Err(e) => {
+                self.overlay = Overlay::None;
+                self.status = Some(format!("{e:#}").into());
+            }
+        }
+    }
+
+    /// Enter: the same `copy` op the QML dialog sends (the daemon owns the clipboard
+    /// source, so this process may exit right after), or `copy_text` for a register.
+    fn copy_current(&mut self, cx: &mut Context<Self>) {
+        let req = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Clip(e)) => Request::Copy(EntryReq::id(e.id)),
+            Some(RowKind::Register(r)) => Request::CopyText {
+                text: r.content.clone(),
+            },
+            _ => return,
+        };
+        self.fire_and_quit(req, cx);
+    }
+}
+
+fn call<T: DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
+    let mut c = Client::connect()?;
+    c.set_timeout(Some(Duration::from_secs(5)))?;
+    c.call(req)
+}
+
+/// The search field's placeholder doubles as the key hint, as in QML.
+fn hint(model: &Model, bulk: bool) -> SharedString {
+    if bulk {
+        "Bulk delete  ·  Space toggle  ·  a all  ·  A none  ·  Enter delete  ·  Esc leave".into()
+    } else if model.tab().registers {
+        "Live nvim registers  ·  Enter copies  ·  Alt+[ / Alt+] switch tab".into()
+    } else if model.tree_mode {
+        "Clipboard (tree)  ·  Alt+H/L fold  ·  Alt+R/M all  ·  Ctrl+T flat  ·  Ctrl+Shift+X bulk delete".into()
+    } else {
+        "Search  ·  Enter copies  ·  Tab list/preview  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin".into()
+    }
+}
+
+fn fmt_ts(secs: i64) -> String {
+    if secs <= 0 {
+        return "?".into();
+    }
+    // Local time via libc: no date crate for one format string.
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r writes only into `tm`, which outlives the call.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return "?".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+fn glyph(category: &str) -> &'static str {
+    match category {
+        "url" => "🔗",
+        "color" => "🎨",
+        "email" => "✉",
+        "file-path" | "files" => "🗂",
+        "code" => "💻",
+        "image" | "image-path" => "🖼",
+        _ => "📝",
+    }
+}
+
+impl Focusable for Popup {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Popup {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.tokens.clone();
+        let (fg, sub, accent, surface, bg) = (
+            hsla(t.fg),
+            hsla(t.subtext),
+            hsla(t.accent),
+            hsla(t.surface),
+            hsla(t.bg),
+        );
+        let mono = font_family(&t.font_mono);
+        let fs = px(t.font_size);
+
+        let count = self.model.rows.iter().filter(|r| !r.is_header()).count();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(t.pad))
+            .pb(px(8.))
+            .border_b_1()
+            .border_color(accent)
+            .child(
+                div()
+                    .text_color(accent)
+                    .font_weight(FontWeight::BOLD)
+                    .child("clipborg"),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(sub))
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&self.input).appearance(false).cleanable(false)),
+            )
+            .child(div().text_size(fs - px(2.)).text_color(sub).child(format!(
+                "{count} {}",
+                if count == 1 { "result" } else { "results" }
+            )));
+
+        let tabs =
+            div()
+                .flex()
+                .gap(px(4.))
+                .py(px(6.))
+                .children(self.model.tabs.iter().enumerate().map(|(i, tab)| {
+                    let active = i == self.model.tab_index;
+                    div()
+                        .id(("tab", i))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .text_size(fs - px(2.))
+                        .text_color(if active { accent } else { sub })
+                        .when(active, |d| {
+                            d.bg(accent.opacity(0.15)).border_b_2().border_color(accent)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let changed = this.model.switch_tab(i);
+                            this.tab_changed(changed, cx);
+                            cx.notify();
+                        }))
+                        .child(tab.label)
+                }));
+
+        let list = self.render_list(&t, cx);
+        let preview = self.render_preview(&t);
+
+        let focus_ring = |f: Focus| {
+            if self.focus == f {
+                accent.opacity(0.5)
+            } else {
+                transparent_black()
+            }
+        };
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(t.pad))
+            .child(
+                div()
+                    .flex_basis(relative(0.55))
+                    .min_w_0()
+                    .h_full()
+                    .border_1()
+                    .rounded(px(t.radius))
+                    .border_color(focus_ring(Focus::List))
+                    .child(list),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(t.radius))
+                    .border_1()
+                    .border_color(focus_ring(Focus::Preview))
+                    .bg(bg.opacity(0.5))
+                    .child(preview),
+            );
+
+        let status = div()
+            .pt(px(6.))
+            .flex()
+            .justify_between()
+            .text_size(fs - px(2.))
+            .text_color(sub)
+            .child(match self.focus {
+                Focus::Filter => "filter  ·  Tab: list",
+                Focus::List => "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  Tab: preview",
+                Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  Tab: filter",
+            })
+            .children(
+                self.status
+                    .clone()
+                    .map(|s| div().text_color(hsla(t.urgent)).child(s)),
+            );
+
+        let frame = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(t.pad))
+            .bg(surface.opacity(t.surface_opacity))
+            .border_1()
+            .border_color(accent)
+            .rounded(px(t.radius))
+            .text_color(fg)
+            .text_size(fs)
+            .font_family(mono)
+            .child(header)
+            .child(tabs)
+            .child(body)
+            .child(status)
+            .children(self.render_overlay(&t));
+
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .child(frame)
+    }
+}
+
+impl Popup {
+    fn render_list(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.model.rows.clone();
+        let cursor = self.model.cursor;
+        let bulk = self.model.bulk.clone();
+        let (fg, sub, accent) = (hsla(t.fg), hsla(t.subtext), hsla(t.accent));
+        let fs = px(t.font_size);
+        uniform_list(
+            "history",
+            rows.len(),
+            cx.processor(move |_this, range: std::ops::Range<usize>, _window, _cx| {
+                range
+                    .map(|i| {
+                        let row: &Row = &rows[i];
+                        let selected = Some(i) == cursor;
+                        let marked = row
+                            .clip()
+                            .is_some_and(|e| bulk.as_ref().is_some_and(|b| b.contains(&e.id)));
+                        let indent = match row.kind {
+                            RowKind::HeaderApp | RowKind::HeaderHost => 0.,
+                            RowKind::HeaderWindow => 14.,
+                            _ if row.clip().is_some() && rows.iter().any(Row::is_header) => 28.,
+                            _ => 0.,
+                        };
+                        let base = div()
+                            .id(i)
+                            .h(px(ROW_HEIGHT))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .pl(px(8. + indent))
+                            .pr(px(8.))
+                            .rounded(px(4.))
+                            .when(selected, |d| {
+                                d.bg(accent.opacity(0.2)).border_l_2().border_color(accent)
+                            });
+                        if row.is_header() {
+                            base.text_color(accent)
+                                .font_weight(FontWeight::BOLD)
+                                .child(if row.collapsed { "▸" } else { "▾" })
+                                .child(div().truncate().child(row.label.clone()))
+                        } else {
+                            let icon = match &row.kind {
+                                RowKind::Clip(e) => glyph(&e.category),
+                                _ => "⌨",
+                            };
+                            base.child(
+                                div()
+                                    .w(px(18.))
+                                    .text_color(if marked { accent } else { sub })
+                                    .child(if bulk.is_some() {
+                                        if marked { "■" } else { "□" }
+                                    } else {
+                                        icon
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div().truncate().text_color(fg).child(
+                                            row.label.lines().next().unwrap_or("").to_string(),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(fs - px(3.))
+                                            .text_color(sub)
+                                            .child(row.sub.clone()),
+                                    ),
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.list_scroll)
+        .size_full()
+    }
+
+    fn render_preview(&self, t: &Tokens) -> impl IntoElement {
+        let sub = hsla(t.subtext);
+        let fs = px(t.font_size);
+        let small = fs - px(2.);
+        let meta_line = |k: &str, v: String| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(div().text_color(sub).child(format!("{k}:")))
+                .child(v)
+        };
+
+        let content = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Register(r)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(small)
+                        .child(meta_line("register", format!("\"{}", r.register))),
+                )
+                .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(6.)))
+                .child(div().whitespace_normal().child(clip_text(&r.content))),
+            Some(RowKind::Clip(e)) => {
+                let full = self.preview.as_ref().filter(|p| p.id == e.id);
+                let e = full.unwrap_or(e);
+                let pin = if e.pin_mode == "until" {
+                    format!(
+                        "until ({})",
+                        e.expires_at.map(fmt_ts).unwrap_or_else(|| "?".into())
+                    )
+                } else {
+                    e.pin_mode.clone()
+                };
+                let meta = div()
+                    .flex()
+                    .flex_col()
+                    .text_size(small)
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(meta_line("id", e.id.to_string()))
+                            .child(meta_line("kind", e.kind.clone()))
+                            .child(meta_line("category", e.category.clone())),
+                    )
+                    .child(meta_line("app", e.app_class.clone()))
+                    .child(meta_line(
+                        "title",
+                        if e.window_title.is_empty() {
+                            "(none)".into()
+                        } else {
+                            e.window_title.clone()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(meta_line("source", e.source.clone()))
+                            .child(meta_line("pin", pin)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(meta_line("created", fmt_ts(e.created_at)))
+                            .child(meta_line(
+                                "used",
+                                format!("{} (x{})", fmt_ts(e.last_used_at), e.use_count),
+                            )),
+                    );
+                let body: AnyElement = match (&e.image_path, &e.content) {
+                    (Some(path), _) if e.kind == "image" => img(PathBuf::from(path))
+                        .max_w_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    (_, Some(text)) => div()
+                        .whitespace_normal()
+                        .child(clip_text(text))
+                        .into_any_element(),
+                    _ => div()
+                        .text_color(sub)
+                        .child(e.preview.clone())
+                        .into_any_element(),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(meta)
+                    .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(8.)))
+                    .child(body)
+            }
+            _ => div().text_color(sub).child("nothing selected"),
+        };
+
+        div()
+            .id("preview")
+            .size_full()
+            .p(px(t.pad))
+            .overflow_y_scroll()
+            .track_scroll(&self.preview_scroll)
+            .child(content)
+    }
+
+    fn render_overlay(&self, t: &Tokens) -> Option<impl IntoElement> {
+        let (fg, sub, accent, urgent, bg) = (
+            hsla(t.fg),
+            hsla(t.subtext),
+            hsla(t.accent),
+            hsla(t.urgent),
+            hsla(t.bg),
+        );
+        let picker = |title: String, items: Vec<String>, sel: usize| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_color(accent)
+                        .font_weight(FontWeight::BOLD)
+                        .pb(px(6.))
+                        .child(title),
+                )
+                .children(items.into_iter().enumerate().map(move |(i, label)| {
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .text_color(if i == sel { fg } else { sub })
+                        .when(i == sel, |d| d.bg(accent.opacity(0.2)))
+                        .child(label)
+                }))
+        };
+        let inner: AnyElement = match self.overlay {
+            Overlay::None => return None,
+            Overlay::Actions => picker(
+                "Actions  ·  Enter run  ·  Esc".into(),
+                self.actions.iter().map(|a| a.label.clone()).collect(),
+                self.actions_index,
+            )
+            .into_any_element(),
+            Overlay::PinPicker => picker(
+                "Pin  ·  Enter set  ·  Esc".into(),
+                PIN_MODES.iter().map(|m| m.to_string()).collect(),
+                self.pin_index,
+            )
+            .into_any_element(),
+            Overlay::PinDuration => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_color(accent)
+                        .font_weight(FontWeight::BOLD)
+                        .child("Pin until  ·  e.g. 30m 24h 7d 1w"),
+                )
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .border_1()
+                        .border_color(if parse_duration_secs(&self.duration_buf).is_some() {
+                            accent
+                        } else {
+                            sub
+                        })
+                        .rounded(px(4.))
+                        .child(format!("{}▏", self.duration_buf)),
+                )
+                .into_any_element(),
+            Overlay::BulkConfirm => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_color(urgent)
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("Delete {} entries?", self.bulk_confirm.len())),
+                )
+                .child(
+                    div()
+                        .text_color(sub)
+                        .child("y / Enter delete  ·  any other key cancels"),
+                )
+                .into_any_element(),
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(bg.opacity(0.4))
+                .child(
+                    div()
+                        .min_w(px(320.))
+                        .p(px(t.pad))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(accent)
+                        .rounded(px(t.radius))
+                        .child(inner),
+                ),
+        )
+    }
+}
+
+fn clip_text(s: &str) -> String {
+    if s.len() <= PREVIEW_MAX_BYTES {
+        return s.to_string();
+    }
+    let mut end = PREVIEW_MAX_BYTES;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n\n… ({} more bytes)", &s[..end], s.len() - end)
+}

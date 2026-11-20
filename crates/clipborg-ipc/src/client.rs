@@ -27,7 +27,10 @@ impl Client {
 
     pub fn connect_to(path: &Path) -> Result<Self> {
         let writer = UnixStream::connect(path).with_context(|| {
-            format!("connecting to {} — is `clipborg daemon` running?", path.display())
+            format!(
+                "connecting to {} — is `clipborg daemon` running?",
+                path.display()
+            )
         })?;
         let reader = BufReader::new(writer.try_clone()?);
         Ok(Self { writer, reader })
@@ -75,7 +78,9 @@ impl Client {
             let v = self.read_value().ok()?;
             // An event kind this client has never heard of (a newer daemon) is read as a
             // change rather than ending the feed: requerying is always safe.
-            serde_json::from_value::<Event>(v).ok().or(Some(Event::Changed))
+            serde_json::from_value::<Event>(v)
+                .ok()
+                .or(Some(Event::Changed))
         }))
     }
 }

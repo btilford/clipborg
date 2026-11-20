@@ -284,7 +284,9 @@ impl ConfigResp {
         match v {
             serde_json::Value::Bool(b) => *b,
             // `llm` is a table; "is llm on" means its `enabled` switch.
-            serde_json::Value::Object(o) => o.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true),
+            serde_json::Value::Object(o) => {
+                o.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true)
+            }
             _ => true,
         }
     }

@@ -19,8 +19,8 @@ categories = ["command-line-utilities"]
 # The daemon/CLI/TUI stay the root package; the workspace adds the shared IPC types and the
 # GPUI front-end beside them, so `cargo build` at the root still builds exactly what it did.
 [workspace]
-members = [".", "crates/clipborg-ipc"]
-default-members = [".", "crates/clipborg-ipc"]
+members = [".", "crates/clipborg-ipc", "crates/clipborg-gui"]
+default-members = [".", "crates/clipborg-ipc", "crates/clipborg-gui"]
 
 [dependencies]
 clipborg-ipc = { path = "crates/clipborg-ipc", version = "0.1.0" }

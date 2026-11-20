@@ -1,0 +1,471 @@
+//! Key handling, as a pure function from (key, state) to a command.
+//!
+//! A port of the QuickShell dialog's single `Keys.onPressed` handler
+//! (`ClipboardDialog.qml`, ~lines 1110–1410): sub-modes are checked first and steal all
+//! input until closed, in the same order; then the global keys.
+//!
+//! One deliberate difference. The QML dialog has one focus target — the search field — and
+//! bare letters always type. Here the filter input, the list and the preview are separate
+//! focus states (the TUI's model), so vim keys (`j`/`k`, `gg`/`G`) work in the list without
+//! stealing letters from the search:
+//!
+//! * the popup opens in **Filter** focus, so typing searches immediately, as in QML;
+//! * `Tab` / `Shift-Tab` cycle Filter → List → Preview; `/` jumps back to Filter;
+//! * every modifier binding works in Filter and List alike.
+//!
+//! The README's key-map table is the record of what is ported; keep the two in step.
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Key {
+    /// GPUI's key name, lower-cased: `"a"`, `"enter"`, `"escape"`, `"pagedown"`, `"["`.
+    pub key: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// The character the key would type, if any (for the duration prompt).
+    pub text: Option<String>,
+}
+
+impl Key {
+    #[cfg(test)]
+    pub fn parse(spec: &str) -> Self {
+        let mut k = Key::default();
+        let parts: Vec<&str> = spec.split('-').collect();
+        let (mods, key) = parts.split_at(parts.len() - 1);
+        for m in mods {
+            match *m {
+                "ctrl" => k.ctrl = true,
+                "alt" => k.alt = true,
+                "shift" => k.shift = true,
+                other => panic!("bad modifier {other}"),
+            }
+        }
+        k.key = key[0].to_string();
+        if k.key.chars().count() == 1 {
+            k.text = Some(if k.shift {
+                k.key.to_uppercase()
+            } else {
+                k.key.clone()
+            });
+        }
+        k
+    }
+
+    fn plain(&self, name: &str) -> bool {
+        !self.ctrl && !self.alt && self.key == name
+    }
+
+    fn bare(&self, name: &str) -> bool {
+        self.plain(name) && !self.shift
+    }
+
+    fn ctrl(&self, name: &str) -> bool {
+        self.ctrl && !self.alt && !self.shift && self.key == name
+    }
+
+    fn alt(&self, name: &str) -> bool {
+        self.alt && !self.ctrl && self.key == name
+    }
+
+    fn is_enter(&self) -> bool {
+        !self.ctrl && !self.alt && (self.key == "enter" || self.key == "return")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    #[default]
+    Filter,
+    List,
+    Preview,
+}
+
+/// A sub-mode that steals all input until closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overlay {
+    #[default]
+    None,
+    Actions,
+    PinPicker,
+    PinDuration,
+    BulkConfirm,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct State {
+    pub focus: Focus,
+    pub overlay: Overlay,
+    pub bulk: bool,
+    pub tree: bool,
+    /// The first `g` of `gg` was pressed.
+    pub pending_g: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    Close,
+    Move(isize),
+    Page(isize),
+    Top,
+    Bottom,
+    PendingG,
+    Copy,
+    FocusFilter,
+    FocusNext,
+    FocusPrev,
+    PreviewScroll(f32),
+    PreviewPage(f32),
+    PreviewTop,
+    PreviewBottom,
+    TabGoto(usize),
+    TabNext,
+    TabPrev,
+    Collapse,
+    Expand,
+    ExpandAll,
+    CollapseAll,
+    ToggleTree,
+    ToggleBulk,
+    Delete,
+    DeleteApp,
+    OpenPinPicker,
+    OpenActions,
+    /// A QML binding this prototype deliberately doesn't port yet.
+    Unported(&'static str),
+    OverlayMove(isize),
+    OverlayAccept,
+    OverlayClose,
+    BulkToggle,
+    BulkAll,
+    BulkNone,
+    BulkAccept,
+    DurationPush(String),
+    DurationPop,
+    /// Consumed and ignored — sub-modes swallow everything they don't use.
+    Swallow,
+}
+
+/// `None` = not ours: let the focused widget (the filter input) have the key.
+pub fn map(k: &Key, s: &State) -> Option<Cmd> {
+    use Cmd::*;
+
+    // ---- sub-modes, in the QML handler's order ----
+    match s.overlay {
+        Overlay::Actions => {
+            return Some(if k.plain("escape") {
+                OverlayClose
+            } else if k.plain("down") || k.ctrl("n") || k.bare("j") {
+                OverlayMove(1)
+            } else if k.plain("up") || k.ctrl("p") || k.bare("k") {
+                OverlayMove(-1)
+            } else if k.is_enter() {
+                OverlayAccept
+            } else {
+                Swallow
+            });
+        }
+        Overlay::PinDuration => {
+            return Some(if k.plain("escape") {
+                OverlayClose
+            } else if k.is_enter() {
+                OverlayAccept
+            } else if k.plain("backspace") {
+                DurationPop
+            } else if let (false, false, Some(t)) = (k.ctrl, k.alt, k.text.as_ref()) {
+                DurationPush(t.clone())
+            } else {
+                Swallow
+            });
+        }
+        Overlay::PinPicker => {
+            return Some(if k.plain("escape") {
+                OverlayClose
+            } else if k.plain("down") || k.bare("j") || k.ctrl("n") {
+                OverlayMove(1)
+            } else if k.plain("up") || k.bare("k") || k.ctrl("p") {
+                OverlayMove(-1)
+            } else if k.is_enter() {
+                OverlayAccept
+            } else {
+                Swallow
+            });
+        }
+        // Any key answers the confirm: y/Enter deletes, everything else cancels.
+        Overlay::BulkConfirm => {
+            return Some(if k.bare("y") || k.is_enter() {
+                OverlayAccept
+            } else {
+                OverlayClose
+            });
+        }
+        Overlay::None => {}
+    }
+
+    if s.bulk {
+        return Some(if k.plain("escape") {
+            ToggleBulk
+        } else if k.bare("space") {
+            BulkToggle
+        } else if k.plain("a") && k.shift {
+            BulkNone
+        } else if k.bare("a") {
+            BulkAll
+        } else if k.plain("down") || k.bare("j") {
+            Move(1)
+        } else if k.plain("up") || k.bare("k") {
+            Move(-1)
+        } else if k.is_enter() {
+            BulkAccept
+        } else if k.ctrl && k.shift && k.key == "x" {
+            ToggleBulk
+        } else {
+            Swallow
+        });
+    }
+
+    if k.plain("escape") {
+        return Some(Close);
+    }
+    if k.key == "tab" && !k.ctrl && !k.alt {
+        return Some(if k.shift { FocusPrev } else { FocusNext });
+    }
+
+    if s.focus == Focus::Preview {
+        // QML: with the preview focused, j/k/PgUp/PgDn/^d/^u/g/G scroll it and nothing else
+        // fires — list-mutating keys only act on the list.
+        return Some(if k.bare("j") || k.plain("down") {
+            PreviewScroll(1.0)
+        } else if k.bare("k") || k.plain("up") {
+            PreviewScroll(-1.0)
+        } else if k.plain("pagedown") || k.ctrl("d") {
+            PreviewPage(0.9)
+        } else if k.plain("pageup") || k.ctrl("u") {
+            PreviewPage(-0.9)
+        } else if k.plain("g") && k.shift {
+            PreviewBottom
+        } else if k.bare("g") {
+            PreviewTop
+        } else if k.plain("/") {
+            FocusFilter
+        } else {
+            Swallow
+        });
+    }
+
+    // ---- list navigation: both Filter and List focus ----
+    if k.plain("down") || k.ctrl("n") {
+        return Some(Move(1));
+    }
+    if k.plain("up") || k.ctrl("p") {
+        return Some(Move(-1));
+    }
+    if k.plain("pagedown") {
+        return Some(Page(1));
+    }
+    if k.plain("pageup") {
+        return Some(Page(-1));
+    }
+    if k.is_enter() {
+        return Some(Copy);
+    }
+
+    // ---- vim keys: List focus only, so they never eat a typed letter ----
+    if s.focus == Focus::List {
+        if k.bare("g") {
+            return Some(if s.pending_g { Top } else { PendingG });
+        }
+        if k.plain("g") && k.shift {
+            return Some(Bottom);
+        }
+        if k.bare("j") {
+            return Some(Move(1));
+        }
+        if k.bare("k") {
+            return Some(Move(-1));
+        }
+        // ^d is delete (QML); ^u has no QML meaning in the list, so it pages like the TUI.
+        if k.ctrl("u") {
+            return Some(Page(-1));
+        }
+        if k.plain("/") || k.bare("i") {
+            return Some(FocusFilter);
+        }
+    }
+
+    // ---- global modifier bindings, QML order ----
+    if k.alt("]") {
+        return Some(TabNext);
+    }
+    if k.alt("[") {
+        return Some(TabPrev);
+    }
+    if k.alt
+        && !k.ctrl
+        && k.key.len() == 1
+        && let Some(d @ 1..=9) = k.key.chars().next().and_then(|c| c.to_digit(10))
+    {
+        return Some(TabGoto(d as usize - 1));
+    }
+    if s.tree && k.alt("h") {
+        return Some(Collapse);
+    }
+    if s.tree && k.alt("l") {
+        return Some(Expand);
+    }
+    if k.alt("r") {
+        return Some(ExpandAll);
+    }
+    if k.alt("m") {
+        return Some(CollapseAll);
+    }
+    if k.ctrl("t") {
+        return Some(ToggleTree);
+    }
+    if k.ctrl && k.shift && !k.alt && k.key == "x" {
+        return Some(ToggleBulk);
+    }
+    if k.ctrl && k.shift && !k.alt && k.key == "d" {
+        return Some(DeleteApp);
+    }
+    if k.ctrl("d") {
+        return Some(Delete);
+    }
+    if k.alt("p") {
+        return Some(OpenPinPicker);
+    }
+    if k.ctrl("a") {
+        return Some(OpenActions);
+    }
+    if k.ctrl("l") {
+        return Some(Unported("LLM panel is not in the GPUI prototype yet"));
+    }
+
+    match s.focus {
+        // Anything else in the list is swallowed: a stray letter mustn't type into a field
+        // that doesn't have focus.
+        Focus::List => Some(Swallow),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Cmd::*;
+
+    fn st(focus: Focus) -> State {
+        State {
+            focus,
+            ..Default::default()
+        }
+    }
+
+    fn m(spec: &str, s: State) -> Option<Cmd> {
+        map(&Key::parse(spec), &s)
+    }
+
+    #[test]
+    fn filter_focus_lets_letters_type() {
+        let s = st(Focus::Filter);
+        assert_eq!(m("j", s), None);
+        assert_eq!(m("shift-g", s), None);
+        assert_eq!(m("down", s), Some(Move(1)));
+        assert_eq!(m("ctrl-n", s), Some(Move(1)));
+        assert_eq!(m("ctrl-p", s), Some(Move(-1)));
+        assert_eq!(m("enter", s), Some(Copy));
+        assert_eq!(m("escape", s), Some(Close));
+        assert_eq!(m("pagedown", s), Some(Page(1)));
+    }
+
+    #[test]
+    fn list_focus_vim_keys() {
+        let s = st(Focus::List);
+        assert_eq!(m("j", s), Some(Move(1)));
+        assert_eq!(m("k", s), Some(Move(-1)));
+        assert_eq!(m("shift-g", s), Some(Bottom));
+        assert_eq!(m("g", s), Some(PendingG));
+        assert_eq!(
+            m(
+                "g",
+                State {
+                    pending_g: true,
+                    ..s
+                }
+            ),
+            Some(Top)
+        );
+        assert_eq!(m("ctrl-u", s), Some(Page(-1)));
+        assert_eq!(m("ctrl-d", s), Some(Delete));
+        assert_eq!(m("/", s), Some(FocusFilter));
+        assert_eq!(m("x", s), Some(Swallow));
+    }
+
+    #[test]
+    fn preview_focus_scrolls_only() {
+        let s = st(Focus::Preview);
+        assert_eq!(m("j", s), Some(PreviewScroll(1.0)));
+        assert_eq!(m("ctrl-d", s), Some(PreviewPage(0.9)));
+        assert_eq!(m("ctrl-u", s), Some(PreviewPage(-0.9)));
+        assert_eq!(m("shift-g", s), Some(PreviewBottom));
+        assert_eq!(m("g", s), Some(PreviewTop));
+        assert_eq!(m("enter", s), Some(Swallow));
+        assert_eq!(m("tab", s), Some(FocusNext));
+        assert_eq!(m("escape", s), Some(Close));
+    }
+
+    #[test]
+    fn global_bindings() {
+        let s = st(Focus::Filter);
+        assert_eq!(m("alt-]", s), Some(TabNext));
+        assert_eq!(m("alt-[", s), Some(TabPrev));
+        assert_eq!(m("alt-3", s), Some(TabGoto(2)));
+        assert_eq!(m("ctrl-t", s), Some(ToggleTree));
+        assert_eq!(m("ctrl-shift-x", s), Some(ToggleBulk));
+        assert_eq!(m("ctrl-shift-d", s), Some(DeleteApp));
+        assert_eq!(m("alt-p", s), Some(OpenPinPicker));
+        assert_eq!(m("ctrl-a", s), Some(OpenActions));
+        assert!(matches!(m("ctrl-l", s), Some(Unported(_))));
+        // tree folding only in tree mode, like QML
+        assert_eq!(m("alt-h", s), None);
+        assert_eq!(m("alt-h", State { tree: true, ..s }), Some(Collapse));
+        assert_eq!(m("alt-r", s), Some(ExpandAll));
+        assert_eq!(m("shift-tab", s), Some(FocusPrev));
+    }
+
+    #[test]
+    fn sub_modes_steal_input() {
+        let a = State {
+            overlay: Overlay::Actions,
+            ..Default::default()
+        };
+        assert_eq!(m("escape", a), Some(OverlayClose));
+        assert_eq!(m("ctrl-n", a), Some(OverlayMove(1)));
+        assert_eq!(m("enter", a), Some(OverlayAccept));
+        assert_eq!(m("q", a), Some(Swallow));
+
+        let d = State {
+            overlay: Overlay::PinDuration,
+            ..Default::default()
+        };
+        assert_eq!(m("2", d), Some(DurationPush("2".into())));
+        assert_eq!(m("backspace", d), Some(DurationPop));
+
+        let c = State {
+            overlay: Overlay::BulkConfirm,
+            ..Default::default()
+        };
+        assert_eq!(m("y", c), Some(OverlayAccept));
+        assert_eq!(m("n", c), Some(OverlayClose));
+
+        let b = State {
+            bulk: true,
+            ..Default::default()
+        };
+        assert_eq!(m("space", b), Some(BulkToggle));
+        assert_eq!(m("a", b), Some(BulkAll));
+        assert_eq!(m("shift-a", b), Some(BulkNone));
+        assert_eq!(m("escape", b), Some(ToggleBulk));
+        assert_eq!(m("enter", b), Some(BulkAccept));
+        assert_eq!(m("z", b), Some(Swallow));
+    }
+}

@@ -25,8 +25,14 @@ fn list_request_omits_unset_fields() {
 
 #[test]
 fn entry_ops_carry_the_id() {
-    assert_eq!(wire(&Request::Copy(EntryReq::id(7))), json!({"op": "copy", "id": 7}));
-    assert_eq!(wire(&Request::Get(EntryReq::id(7))), json!({"op": "get", "id": 7}));
+    assert_eq!(
+        wire(&Request::Copy(EntryReq::id(7))),
+        json!({"op": "copy", "id": 7})
+    );
+    assert_eq!(
+        wire(&Request::Get(EntryReq::id(7))),
+        json!({"op": "get", "id": 7})
+    );
     assert_eq!(
         wire(&Request::Pin(EntryReq {
             id: Some(3),
@@ -47,12 +53,18 @@ fn unit_and_text_ops() {
         wire(&Request::CopyText { text: "hi".into() }),
         json!({"op": "copy_text", "text": "hi"})
     );
-    assert_eq!(wire(&Request::LlmPrompts(EntryReq::id(1))), json!({"op": "llm_prompts", "id": 1}));
+    assert_eq!(
+        wire(&Request::LlmPrompts(EntryReq::id(1))),
+        json!({"op": "llm_prompts", "id": 1})
+    );
 }
 
 #[test]
 fn delete_request_omits_false_flags() {
-    let req = Request::Delete(DeleteReq { ids: vec![1, 2], ..Default::default() });
+    let req = Request::Delete(DeleteReq {
+        ids: vec![1, 2],
+        ..Default::default()
+    });
     assert_eq!(wire(&req), json!({"op": "delete", "ids": [1, 2]}));
 }
 
