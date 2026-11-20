@@ -171,15 +171,62 @@ name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`
 | `:tree` | flat ⇄ tree |
 | `:pin forever\|session\|none`, `:pin 24h` | pin the selected clip |
 | `:delete`, `:d` | delete the selected clip |
+| `:!cmd` | run a shell command on the selected clip, see below |
+| `:yank`, `:save` | keep the last command's output: copy it, or store it as a clip |
 | `:help` | one-line summary |
 
 Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
 `accent`, `bg`, `surface`, `fg`, `subtext`, `urgent`, `wallust`, `wallust_path`, `warm_base`,
 `pin_accent`. `:set` changes the open popup only, until `:w`.
 
-Planned next: `:!cmd`, which runs a shell command on the selected clip. The clip will reach the
-command as `%` (a temp file, or the clip's own image or file), as `$CLIPBORG_*` environment
-variables and on stdin, and never by being spliced into the command text.
+### `:!cmd` — run a shell command on the selected clip
+
+```
+:!jq . %                  pretty-print a JSON clip
+:!wc -l                   the clip arrives on stdin too
+:!bat %                   % is a file with the right extension (.rs, .json, .md, …)
+:!convert % -resize 50% /tmp/small.png     image clips: % is the image file
+:!printf '%s\n' "$CLIPBORG_FILETYPE"         % inside a word is left for the shell
+```
+
+**The clip never becomes part of the command text.** It is untrusted data (anything ever
+copied), and splicing it into `sh -c` would let a clip run itself. It reaches the command
+three ways, none of them parsed by the shell:
+- `%` becomes the single-quoted path of a file holding the clip. That is a private temp
+  file (`$XDG_RUNTIME_DIR/clipborg-gui/`, directory 0700, file 0600, deleted when the
+  command exits), or the image file for an image clip. Only a `%` standing as its own word
+  expands (`cat %`, `<%`, `"$(cat %)"`), so `printf %s`, `date +%Y`, `50%` and `%20` reach
+  the shell untouched. `\%` is always a literal `%`.
+- stdin carries the clip's text.
+- The environment carries `$CLIPBORG_ID`, `_KIND`, `_CATEGORY`, `_APP`, `_TITLE`, `_SOURCE`,
+  `_FILETYPE`, `_FILE_PATH`, `_LINE_RANGE`, `_IMAGE`, and `_FILE` (what `%` expanded to).
+
+A test feeds a clip of `$(touch …); echo pwned` through all three, and checks that it comes
+out as text and that the file is never created.
+
+**Confirm first.** Before running, the GUI asks the daemon (`inspect`) whether the clip
+matches a credential pattern. That check always runs, whatever `skip_secrets` says. A
+credential-shaped or pinned clip, or one the daemon couldn't check, gets a prompt: only `y`
+runs; Enter and every other key cancel.
+
+**Output.** Output appears in a block directly above the command line, which stays open. The
+block grows to about 260 px, then scrolls (PgUp/PgDn). Its header shows the exit status, and
+stderr is tinted. The output is **discarded by default**: `Esc` (or Backspace on an empty
+line) closes the block, and nothing is stored or logged. To keep it:
+- `Ctrl-Y` or `:yank` copies it. The clipboard then captures it like any copy, through the
+  same credential filter.
+- `Ctrl-S` or `:save` stores it as a clip with source `gui-command`. This goes through the
+  daemon's `insert` op, which applies the same gates as `clipborg insert`, so a
+  credential-shaped output is refused by name.
+
+`Ctrl-C` stops a running command. Commands time out after 30 s, and each stream is capped at
+256 KiB (drained past the cap, so a chatty command never blocks).
+
+`clipborg-gui -c CMD` runs a command once the history has loaded, like vim's `-c`. It can be
+repeated: `-c 'set opacity 0.6' -c '!wc -l %'`.
+
+The `inspect` and `insert` ops are new in this branch. Against an older daemon, every `:!`
+asks for confirmation ("couldn't be checked") and `:save` fails.
 
 ## Components
 

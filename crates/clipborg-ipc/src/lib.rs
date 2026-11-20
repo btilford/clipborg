@@ -176,6 +176,19 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// `insert`: store text that didn't come off the clipboard — the GUI's `:save` of a command's
+/// output. Passes the same credential and blocklist gates as `clipborg insert`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct InsertReq {
+    pub text: String,
+    /// Shown as the entry's source; unset = `"ipc"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filetype: Option<String>,
+}
+
 /// A whole request, `op` included — what a client writes to the socket.
 ///
 /// The daemon doesn't deserialize this enum: it reads `op` first and then the matching
@@ -196,8 +209,15 @@ pub enum Request {
     LlmStream(LlmReq),
     LlmBackends(LlmReq),
     Registers,
-    CopyText { text: String },
-    LlmInsert { text: String },
+    CopyText {
+        text: String,
+    },
+    Insert(InsertReq),
+    /// Does this entry look like a credential? Asked before running a command on it.
+    Inspect(EntryReq),
+    LlmInsert {
+        text: String,
+    },
     Subscribe,
 }
 
@@ -252,6 +272,25 @@ pub struct Register {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct RegistersResp {
     pub registers: Vec<Register>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct InsertResp {
+    #[serde(default)]
+    pub ok: bool,
+    /// Set when stored (or merged into an existing entry).
+    #[serde(default)]
+    pub entry_id: Option<i64>,
+    /// Set when refused: `"empty"`, `"filtered"`, or the credential rule it matched.
+    #[serde(default)]
+    pub skipped: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct InspectResp {
+    /// The built-in credential rule the content matches, whatever `skip_secrets` says.
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 /// The `config` op: what clipborg can *do*, for a front-end that can't read config.toml.

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
 // Request shapes live in `clipborg-ipc` so clients serialize exactly what this decodes.
-use clipborg_ipc::{DeleteReq, EntryReq, ListReq, LlmReq};
+use clipborg_ipc::{DeleteReq, EntryReq, InsertReq, ListReq, LlmReq};
 
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, ListFilter};
@@ -578,6 +578,44 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             };
             match crate::copyback::copy_text(text) {
                 Ok(()) => (json!({"ok": true}), false),
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        // Store text that didn't come off the clipboard (the GUI's `:save` of a command's
+        // output). Same gates as `clipborg insert`, so a credential is refused, by name.
+        "insert" => {
+            let r: InsertReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            let meta = crate::insert::Meta {
+                source: r.source.unwrap_or_else(|| "ipc".into()),
+                filetype: r.filetype,
+                ..Default::default()
+            };
+            match crate::insert::insert_text(&conn, config, r.text, meta) {
+                Ok(crate::insert::Inserted::Stored(id)) => {
+                    (json!({"ok": true, "entry_id": id}), true)
+                }
+                Ok(crate::insert::Inserted::Skipped(why)) => {
+                    (json!({"ok": true, "skipped": why}), false)
+                }
+                Err(e) => (json!({"error": format!("{e:#}")}), false),
+            }
+        }
+        // Whether an entry looks like a credential — the GUI asks before running a shell
+        // command on it. Checked against the built-in patterns even when `skip_secrets` is
+        // off: that switch decides what is stored, not what deserves a warning.
+        "inspect" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            match db::get(&conn, id) {
+                Ok(e) => {
+                    let secret = e.content.as_deref().and_then(crate::insert::secret_rule);
+                    (json!({"secret": secret}), false)
+                }
                 Err(e) => (json!({"error": e.to_string()}), false),
             }
         }

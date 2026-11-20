@@ -8,19 +8,45 @@ use std::time::Duration;
 use clipborg_ipc::client::Client;
 use clipborg_ipc::theme::Rgb;
 use clipborg_ipc::{
-    ActionRef, ActionsResp, ConfigResp, DeleteReq, Entry, EntryReq, GetResp, ListResp, OkResp,
-    RegistersResp, Request,
+    ActionRef, ActionsResp, ConfigResp, DeleteReq, Entry, EntryReq, GetResp, InsertReq, InsertResp,
+    InspectResp, ListResp, OkResp, RegistersResp, Request,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::text::TextView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::keymap::{self, Cmd, Focus, Key, Overlay, SettingsMode};
 use crate::model::{Model, Row, RowKind, parse_duration_secs};
 use crate::preview;
 use crate::settings;
+use crate::shell;
+
+/// What a `:!` command runs on.
+#[derive(Clone)]
+enum ShellTarget {
+    Clip(i64),
+    /// A live nvim register: no entry, just its text.
+    Register(String),
+}
+
+/// The output block over the command line. Shown, never stored: closing it discards the
+/// output unless it was `:yank`ed or `:save`d first.
+struct ShellView {
+    cmd: String,
+    /// `None` while running.
+    outcome: Option<shell::Outcome>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct PendingShell {
+    cmd: String,
+    target: ShellTarget,
+    reason: String,
+}
 use crate::theme::{Backdrop, GuiConfig, Tokens};
 
 const PIN_MODES: [&str; 4] = ["none", "session", "until", "forever"];
@@ -167,6 +193,9 @@ pub struct Options {
     pub config_path: Option<PathBuf>,
     /// Open straight into the settings screen (`--settings`).
     pub open_settings: bool,
+    /// `-c` commands, run in order once the first page of history has loaded (so a `:!`
+    /// has a selected clip to run on).
+    pub commands: Vec<String>,
 }
 
 /// The window backdrop for these tokens. Mica is a Windows 11 material; elsewhere it is plain
@@ -228,6 +257,10 @@ pub struct Popup {
     history_pos: Option<usize>,
     /// What was typed before ↑ started walking the history.
     history_draft: String,
+    shell: Option<ShellView>,
+    history_loaded: bool,
+    shell_scroll: ScrollHandle,
+    pending_shell: Option<PendingShell>,
     /// Panel-local message: a rejected value, an unknown command, unsaved-changes warnings.
     settings_msg: Option<SharedString>,
     /// What the window was last told; `render` re-applies when the tokens disagree.
@@ -322,6 +355,10 @@ impl Popup {
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
+            shell: None,
+            history_loaded: false,
+            shell_scroll: ScrollHandle::new(),
+            pending_shell: None,
             settings_msg: None,
             applied_background: window_background(&tokens),
             gui_config,
@@ -414,6 +451,7 @@ impl Popup {
                 // A slow answer to a query the user has since typed past is dropped.
                 if seq == this.query_seq {
                     this.status = None;
+                    this.history_loaded = true;
                     this.model.set_entries(r.entries);
                     this.after_rows_changed(cx);
                 }
@@ -636,6 +674,7 @@ impl Popup {
                 cx.quit();
             }
         };
+        self.status = None;
         let cmd = match command::parse(&line) {
             Ok(c) => c,
             Err(e) if e.is_empty() => return,
@@ -758,7 +797,199 @@ impl Popup {
                 }
             }
             Command::Help => self.say(command::help()),
+            Command::Shell(cmd) => self.shell_command(cmd, cx),
+            Command::Yank => self.yank_output(cx),
+            Command::SaveOutput => self.save_output(cx),
         }
+        // While an output block is showing, the command line under it stays open (it is what
+        // Esc closes, discarding the output) — unless a confirm prompt has the keys.
+        if self.shell.is_some() && self.overlay != Overlay::ShellConfirm {
+            self.cmdline = true;
+        }
+    }
+
+    /// `:!cmd`: check the clip first (pinned, or credential-shaped → y/N), then run.
+    fn shell_command(&mut self, cmd: String, cx: &mut Context<Self>) {
+        // The command line stays open under the output, vim style.
+        self.cmdline = true;
+        let (target, pinned) = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Clip(e)) => (ShellTarget::Clip(e.id), e.pin_mode != "none"),
+            Some(RowKind::Register(r)) => (ShellTarget::Register(r.content.clone()), false),
+            _ => return self.say("E35: no clip selected"),
+        };
+        let ShellTarget::Clip(id) = target else {
+            return self.start_shell(cmd, target, cx);
+        };
+        let check = cx
+            .background_executor()
+            .spawn(async move { call::<InspectResp>(&Request::Inspect(EntryReq::id(id))) });
+        cx.spawn(async move |this, cx| {
+            let res = check.await;
+            let _ = this.update(cx, |this, cx| {
+                let reason = match (&res, pinned) {
+                    (Ok(InspectResp { secret: Some(rule) }), _) => {
+                        Some(format!("looks like a credential ({rule})"))
+                    }
+                    (_, true) => Some("is pinned".to_string()),
+                    // A daemon too old to answer, or not answering: assume the worst.
+                    (Err(_), _) => Some("couldn't be checked for secrets".to_string()),
+                    _ => None,
+                };
+                match reason {
+                    Some(reason) => {
+                        // The confirm owns the keyboard; the command line comes back after.
+                        this.cmdline = false;
+                        this.pending_shell = Some(PendingShell {
+                            cmd,
+                            target,
+                            reason,
+                        });
+                        this.overlay = Overlay::ShellConfirm;
+                    }
+                    None => this.start_shell(cmd, target, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_shell(&mut self, cmd: String, target: ShellTarget, cx: &mut Context<Self>) {
+        if let Some(old) = &self.shell {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shell = Some(ShellView {
+            cmd: cmd.clone(),
+            outcome: None,
+            cancel: cancel.clone(),
+        });
+        self.cmdline = true;
+        self.shell_scroll.set_offset(point(px(0.), px(0.)));
+        let run_cancel = cancel.clone();
+        let task = cx.background_executor().spawn(async move {
+            let failed = |msg: String| shell::Outcome {
+                stdout: String::new(),
+                stderr: String::new(),
+                status: shell::Status::Failed(msg),
+                truncated: false,
+            };
+            // The full entry: list rows carry no content.
+            let (entry, content) = match target {
+                ShellTarget::Clip(id) => match call::<GetResp>(&Request::Get(EntryReq::id(id))) {
+                    Ok(r) => {
+                        let c = r.entry.content.clone();
+                        (Some(r.entry), c)
+                    }
+                    Err(e) => return failed(format!("{e:#}")),
+                },
+                ShellTarget::Register(text) => (None, Some(text)),
+            };
+            // Held until the command exits; dropping it deletes the temp file.
+            let mut _tmp = None;
+            let file: Option<PathBuf> = if shell::wants_file(&cmd) {
+                match (&entry, &content) {
+                    (Some(e), _) if e.kind == "image" && e.image_path.is_some() => {
+                        e.image_path.as_ref().map(PathBuf::from)
+                    }
+                    (_, Some(c)) => {
+                        let ext = entry
+                            .as_ref()
+                            .map(|e| shell::extension(e, c))
+                            .unwrap_or("txt");
+                        match shell::TempClip::write(c, ext) {
+                            Ok(t) => {
+                                let p = t.path().to_path_buf();
+                                _tmp = Some(t);
+                                Some(p)
+                            }
+                            Err(e) => {
+                                return failed(format!("writing the clip to a temp file: {e}"));
+                            }
+                        }
+                    }
+                    _ => return failed("this clip has no text or file for %".into()),
+                }
+            } else {
+                None
+            };
+            let quoted = file
+                .as_ref()
+                .map(|f| shell::quote(&f.display().to_string()));
+            let line = shell::expand(&cmd, quoted.as_deref().unwrap_or(""));
+            let env = entry
+                .as_ref()
+                .map(|e| shell::env_for(e, file.as_deref()))
+                .unwrap_or_default();
+            shell::run(&line, &env, content, run_cancel, shell::TIMEOUT)
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // Only if this run's block is still the one showing; a closed block (Esc)
+                // means the output is discarded unread.
+                if let Some(view) = this.shell.as_mut()
+                    && Arc::ptr_eq(&view.cancel, &cancel)
+                {
+                    view.outcome = Some(outcome);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn shell_output(&self) -> Option<&shell::Outcome> {
+        self.shell.as_ref().and_then(|v| v.outcome.as_ref())
+    }
+
+    fn close_shell(&mut self) {
+        if let Some(v) = self.shell.take() {
+            v.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `:yank` / Ctrl-Y. Puts the output on the clipboard — where the daemon captures it like
+    /// any other copy, through the same credential filter.
+    fn yank_output(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .shell_output()
+            .map(|o| o.stdout.clone())
+            .filter(|t| !t.is_empty())
+        else {
+            return self.say("E353: Nothing to yank");
+        };
+        let lines = text.lines().count();
+        self.request(Request::CopyText { text }, cx, move |this, _: OkResp, _| {
+            this.say(format!(
+                "{lines} line{} yanked",
+                if lines == 1 { "" } else { "s" }
+            ));
+        });
+    }
+
+    /// `:save` / Ctrl-S. Stores the output as a clip; the daemon refuses a credential, by name.
+    fn save_output(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .shell_output()
+            .map(|o| o.stdout.clone())
+            .filter(|t| !t.trim().is_empty())
+        else {
+            return self.say("E353: Nothing to save");
+        };
+        let req = Request::Insert(InsertReq {
+            text,
+            source: Some("gui-command".into()),
+            filetype: None,
+        });
+        self.request(req, cx, |this, r: InsertResp, cx| {
+            match (r.entry_id, r.skipped) {
+                (Some(id), _) => this.say(format!("saved as clip {id}")),
+                (_, Some(why)) => this.say(format!("not saved: {why}")),
+                _ => this.say("not saved"),
+            }
+            this.requery(cx);
+        });
     }
 
     /// The effective state of a switch, for `:set opt!` to toggle.
@@ -1063,13 +1294,34 @@ impl Popup {
             }
             Cmd::CommandPush(t) => self.command_buf.push_str(&t),
             Cmd::CommandPop => {
+                // Backspace on an empty line leaves it, as in vim — and takes the output with it.
                 if self.command_buf.pop().is_none() {
                     self.cmdline = false;
+                    self.close_shell();
                 }
             }
             Cmd::CommandCancel => {
                 self.command_buf.clear();
                 self.cmdline = false;
+                // Closing the command line discards the output block, unkept.
+                self.close_shell();
+            }
+            Cmd::Interrupt => match &self.shell {
+                Some(v) if v.outcome.is_none() => v.cancel.store(true, Ordering::Relaxed),
+                _ => {
+                    self.command_buf.clear();
+                    self.cmdline = false;
+                    self.close_shell();
+                }
+            },
+            Cmd::OutputYank => self.yank_output(cx),
+            Cmd::OutputSave => self.save_output(cx),
+            Cmd::OutputScroll(f) => {
+                let off = self.shell_scroll.offset();
+                let max = self.shell_scroll.max_offset();
+                let h = self.shell_scroll.bounds().size.height;
+                let y = (off.y - h * f).clamp(-max.y, px(0.));
+                self.shell_scroll.set_offset(point(off.x, y));
             }
             Cmd::CommandComplete => {
                 if let Some(done) = crate::command::complete(&self.command_buf) {
@@ -1100,6 +1352,11 @@ impl Popup {
                 }
             }
             Cmd::OverlayClose => {
+                if self.overlay == Overlay::ShellConfirm {
+                    self.pending_shell = None;
+                    self.cmdline = true;
+                    self.say("not run");
+                }
                 if self.overlay == Overlay::Settings {
                     // Esc in settings = discard the unsaved edits.
                     self.gui_config = self.saved_config.clone();
@@ -1198,6 +1455,12 @@ impl Popup {
                     },
                     cx,
                 );
+            }
+            Overlay::ShellConfirm => {
+                self.overlay = Overlay::None;
+                if let Some(p) = self.pending_shell.take() {
+                    self.start_shell(p.cmd, p.target, cx);
+                }
             }
             Overlay::None => {}
         }
@@ -1301,6 +1564,14 @@ impl Render for Popup {
         let t = self.tokens.clone();
         // Rounds the compositor blur region (and the transparent corners) to the frame.
         window.set_client_corner_radii(Corners::all(px(t.radius)));
+        // `-c` commands, once there is a history to run them against. Here because running a
+        // command can need the window (focus, closing the panel), and render has it.
+        if self.history_loaded && !self.opts.commands.is_empty() {
+            for c in std::mem::take(&mut self.opts.commands) {
+                self.command_buf = c.trim_start_matches(':').to_string();
+                self.run_command(window, cx);
+            }
+        }
         // Backdrop changes (settings screen, gui.toml edits) apply live.
         let background = window_background(&t);
         if background != self.applied_background {
@@ -1437,9 +1708,21 @@ impl Render for Popup {
         let status = if self.cmdline && self.overlay != Overlay::Settings {
             div()
                 .pt(px(6.))
+                .flex()
+                .justify_between()
+                .gap(px(12.))
                 .text_size(fs)
                 .text_color(fg)
-                .child(format!(":{}▏", self.command_buf))
+                .child(div().flex_none().child(format!(":{}▏", self.command_buf)))
+                .children(self.status.clone().map(|s| {
+                    let c = if is_error(&s) { hsla(t.urgent) } else { sub };
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(fs - px(2.))
+                        .text_color(c)
+                        .child(s)
+                }))
         } else {
             div()
                 .pt(px(6.))
@@ -1477,6 +1760,7 @@ impl Render for Popup {
             .child(header)
             .child(tabs)
             .child(body)
+            .children(self.render_shell(&t))
             .child(status)
             .children(self.render_overlay(&t));
 
@@ -1721,6 +2005,31 @@ impl Popup {
         }
         let inner: AnyElement = match self.overlay {
             Overlay::None | Overlay::Settings => return None,
+            Overlay::ShellConfirm => {
+                let (cmd, reason) = self
+                    .pending_shell
+                    .as_ref()
+                    .map(|p| (p.cmd.clone(), p.reason.clone()))
+                    .unwrap_or_default();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .max_w(px(560.))
+                    .child(
+                        div()
+                            .text_color(urgent)
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("This clip {reason}.")),
+                    )
+                    .child(div().child(format!("Run  :!{cmd}  on it?")))
+                    .child(
+                        div()
+                            .text_color(sub)
+                            .child("y run  ·  any other key cancels"),
+                    )
+                    .into_any_element()
+            }
             Overlay::Actions => picker(
                 "Actions  ·  Enter run  ·  Esc".into(),
                 self.actions.iter().map(|a| a.label.clone()).collect(),
@@ -1972,6 +2281,99 @@ fn is_error(msg: &str) -> bool {
         || msg.contains("error")
         || msg.contains("failed")
         || msg.starts_with("clipborg:")
+}
+
+impl Popup {
+    /// The `:!` output block, directly above the command line.
+    fn render_shell(&self, t: &Tokens) -> Option<impl IntoElement> {
+        let view = self.shell.as_ref()?;
+        let (fg, sub, accent, urgent) =
+            (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.urgent));
+        let small = px(t.font_size - 2.);
+        let (state, state_color) = match view.outcome.as_ref().map(|o| &o.status) {
+            None => ("running…  ^C stop".to_string(), accent),
+            Some(shell::Status::Exited(0)) => ("exit 0".to_string(), sub),
+            Some(shell::Status::Exited(c)) => (format!("exit {c}"), urgent),
+            Some(shell::Status::Signaled) => ("killed by a signal".to_string(), urgent),
+            Some(shell::Status::Killed) => ("stopped".to_string(), urgent),
+            Some(shell::Status::TimedOut) => (
+                format!("timed out after {}s", shell::TIMEOUT.as_secs()),
+                urgent,
+            ),
+            Some(shell::Status::Failed(e)) => (e.clone(), urgent),
+        };
+        let body = view.outcome.as_ref().map(|o| {
+            div()
+                .flex()
+                .flex_col()
+                .children((!o.stdout.is_empty()).then(|| {
+                    div()
+                        .text_color(fg)
+                        .whitespace_normal()
+                        .child(o.stdout.clone())
+                }))
+                .children((!o.stderr.is_empty()).then(|| {
+                    div()
+                        .text_color(urgent.opacity(0.85))
+                        .whitespace_normal()
+                        .child(o.stderr.clone())
+                }))
+                .children(
+                    (o.stdout.is_empty() && o.stderr.is_empty())
+                        .then(|| div().text_color(sub).child("(no output)")),
+                )
+                .children(o.truncated.then(|| {
+                    div().text_color(sub).child(format!(
+                        "… output capped at {} KiB",
+                        shell::OUTPUT_CAP / 1024
+                    ))
+                }))
+        });
+        Some(
+            div()
+                .mt(px(6.))
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(accent.opacity(0.5))
+                .pt(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .text_size(small)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(accent)
+                                .child(format!(":!{}", view.cmd)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .gap(px(12.))
+                                .child(div().text_color(state_color).child(state))
+                                .child(
+                                    div()
+                                        .text_color(sub)
+                                        .child("^Y copy  ^S save  PgUp/PgDn  Esc discard"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("shell-output")
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.shell_scroll)
+                        .pt(px(4.))
+                        .children(body),
+                ),
+        )
+    }
 }
 
 fn clip_text(s: &str) -> String {

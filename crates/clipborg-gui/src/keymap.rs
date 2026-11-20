@@ -90,6 +90,8 @@ pub enum Overlay {
     PinDuration,
     BulkConfirm,
     Settings,
+    /// "Run this command on a pinned / secret-looking clip?" — y runs, anything else cancels.
+    ShellConfirm,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -165,6 +167,14 @@ pub enum Cmd {
     CommandComplete,
     /// ↑/↓ in the command line: older/newer history.
     CommandHistory(i32),
+    /// Ctrl-C: stop a running command, else close the command line.
+    Interrupt,
+    /// Ctrl-Y: copy the command output.
+    OutputYank,
+    /// Ctrl-S: store the command output as a clip.
+    OutputSave,
+    /// PgUp/PgDn in the command line: scroll the output block.
+    OutputScroll(f32),
     /// A QML binding this prototype deliberately doesn't port yet.
     Unported(&'static str),
     OverlayMove(isize),
@@ -188,8 +198,18 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     if s.cmdline {
         return Some(if k.is_enter() {
             CommandRun
-        } else if k.plain("escape") || k.ctrl("c") || k.ctrl("[") {
+        } else if k.plain("escape") || k.ctrl("[") {
             CommandCancel
+        } else if k.ctrl("c") {
+            Interrupt
+        } else if k.ctrl("y") {
+            OutputYank
+        } else if k.ctrl("s") {
+            OutputSave
+        } else if k.plain("pagedown") {
+            OutputScroll(0.9)
+        } else if k.plain("pageup") {
+            OutputScroll(-0.9)
         } else if k.plain("backspace") {
             CommandPop
         } else if k.plain("tab") && !k.shift {
@@ -284,6 +304,14 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
                     Swallow
                 }),
             };
+        }
+        // Only `y` runs: Enter would be too easy to hit by reflex on a secret.
+        Overlay::ShellConfirm => {
+            return Some(if k.bare("y") {
+                OverlayAccept
+            } else {
+                OverlayClose
+            });
         }
         // Any key answers the confirm: y/Enter deletes, everything else cancels.
         Overlay::BulkConfirm => {
@@ -645,7 +673,17 @@ mod tests {
         assert_eq!(m("tab", c), Some(CommandComplete));
         assert_eq!(m("up", c), Some(CommandHistory(-1)));
         assert_eq!(m("ctrl-n", c), Some(CommandHistory(1)));
-        assert_eq!(m("ctrl-c", c), Some(CommandCancel));
+        assert_eq!(m("ctrl-c", c), Some(Interrupt));
+        assert_eq!(m("escape", c), Some(CommandCancel));
+        assert_eq!(m("ctrl-y", c), Some(OutputYank));
+        assert_eq!(m("ctrl-s", c), Some(OutputSave));
+        assert_eq!(m("pagedown", c), Some(OutputScroll(0.9)));
+        let sc = State {
+            overlay: Overlay::ShellConfirm,
+            ..Default::default()
+        };
+        assert_eq!(m("y", sc), Some(OverlayAccept));
+        assert_eq!(m("enter", sc), Some(OverlayClose), "Enter does not confirm");
         assert_eq!(
             m("j", c),
             Some(CommandPush("j".into())),

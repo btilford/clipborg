@@ -9,6 +9,7 @@ mod model;
 mod popup;
 mod preview;
 mod settings;
+mod shell;
 mod theme;
 
 use anyhow::Result;
@@ -18,12 +19,14 @@ use crate::popup::{Options, Popup};
 use crate::theme::GuiConfig;
 
 const USAGE: &str = "\
-usage: clipborg-gui [--config PATH] [--query TEXT] [--settings] [--window] [--no-close-on-blur]
+usage: clipborg-gui [--config PATH] [--query TEXT] [-c CMD]... [--settings] [--window] [--no-close-on-blur]
 
 Toggles the clipborg popup: opens it, or closes the one already open.
 
   --config PATH        gui.toml to read (default: $XDG_CONFIG_HOME/clipborg/gui.toml)
   --query TEXT         open with this search already typed
+  -c CMD               run a : command once the history has loaded, as vim's -c
+                       (repeatable; e.g. -c 'set opacity 0.6' -c '!wc -l %')
   --settings           open on the settings screen (also Ctrl-, in the popup)
   --window             open an ordinary window instead of a Wayland layer-shell overlay
   --no-close-on-blur   keep the popup open when it loses focus (debugging)
@@ -37,6 +40,7 @@ struct Args {
     close_on_blur: bool,
     query: Option<String>,
     settings: bool,
+    commands: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -46,6 +50,7 @@ fn parse_args() -> Result<Args> {
         close_on_blur: true,
         query: None,
         settings: false,
+        commands: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -64,6 +69,10 @@ fn parse_args() -> Result<Args> {
                 )
             }
             "--settings" => a.settings = true,
+            "-c" | "--command" => a.commands.push(
+                it.next()
+                    .ok_or_else(|| anyhow::anyhow!("-c needs a command"))?,
+            ),
             "--window" => a.window = true,
             "--no-close-on-blur" => a.close_on_blur = false,
             "-h" | "--help" => {
@@ -138,6 +147,7 @@ fn main() -> Result<()> {
     let background = popup::window_background(&gui_config.tokens(None, &Default::default()));
     let config_path = args.config.clone();
     let open_settings = args.settings;
+    let commands = args.commands.clone();
 
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -167,6 +177,7 @@ fn main() -> Result<()> {
             let gui_config = gui_config.clone();
             let query = query.clone();
             let config_path = config_path.clone();
+            let commands = commands.clone();
             gpui_kit::open_window(options(kind, cx), cx, move |window, cx| {
                 cx.new(|cx| {
                     Popup::new(
@@ -176,6 +187,7 @@ fn main() -> Result<()> {
                             query,
                             config_path,
                             open_settings,
+                            commands,
                         },
                         window,
                         cx,

@@ -30,6 +30,12 @@ pub enum Command {
     /// `:delete`, `:d`
     Delete,
     Help,
+    /// `:!cmd` — run a shell command on the selected clip (see `shell.rs`).
+    Shell(String),
+    /// `:yank`, `:y` — copy the last command's output.
+    Yank,
+    /// `:save`, `:sav` — store the last command's output as a new clip.
+    SaveOutput,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,7 +101,8 @@ const OPTION_NAMES: &[(&str, Field)] = &[
 
 /// Commands, for completion and `:help`.
 pub const COMMANDS: &[&str] = &[
-    "set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete", "help",
+    "set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete", "help", "yank",
+    "save",
 ];
 
 pub fn field_by_name(name: &str) -> Option<Field> {
@@ -124,6 +131,14 @@ pub fn parse(line: &str) -> Result<Command, String> {
     if line.is_empty() {
         return Err(String::new());
     }
+    if let Some(cmd) = line.strip_prefix('!') {
+        let cmd = cmd.trim();
+        return if cmd.is_empty() {
+            Err("E471: Argument required: :!command  (% = the clip as a file)".into())
+        } else {
+            Ok(Command::Shell(cmd.to_string()))
+        };
+    }
     let (cmd, rest) = match line.find(char::is_whitespace) {
         Some(i) => (&line[..i], line[i..].trim()),
         None => (line, ""),
@@ -141,6 +156,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "pin" => parse_pin(rest).map(Command::Pin),
         "d" | "delete" => Ok(Command::Delete),
         "h" | "help" => Ok(Command::Help),
+        "y" | "yank" => Ok(Command::Yank),
+        "sav" | "save" => Ok(Command::SaveOutput),
         other => Err(format!("E492: Not an editor command: {other}")),
     }
 }
@@ -284,7 +301,7 @@ pub fn complete(line: &str) -> Option<String> {
 pub fn help() -> String {
     let opts: Vec<&str> = FIELDS.iter().map(|f| option_name(*f)).collect();
     format!(
-        ":set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
+        ":!cmd (% = clip file)  ·  :yank :save  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
         opts.join(",")
     )
 }
@@ -373,6 +390,11 @@ mod tests {
         assert!(parse("pin soon").is_err());
         assert_eq!(parse("d"), Ok(Command::Delete));
         assert_eq!(parse("settings"), Ok(Command::Settings));
+        assert_eq!(parse("!jq . %"), Ok(Command::Shell("jq . %".into())));
+        assert_eq!(parse(":! wc -l"), Ok(Command::Shell("wc -l".into())));
+        assert!(parse("!").unwrap_err().starts_with("E471"));
+        assert_eq!(parse("y"), Ok(Command::Yank));
+        assert_eq!(parse("save"), Ok(Command::SaveOutput));
     }
 
     #[test]

@@ -116,3 +116,25 @@ fn subscribe_events() {
     let e: Event = serde_json::from_value(json!({"event": "changed"})).unwrap();
     assert_eq!(e, Event::Changed);
 }
+
+#[test]
+fn insert_and_inspect() {
+    let req = Request::Insert(InsertReq {
+        text: "out".into(),
+        source: Some("gui-command".into()),
+        filetype: None,
+    });
+    assert_eq!(
+        wire(&req),
+        json!({"op": "insert", "text": "out", "source": "gui-command"})
+    );
+    assert_eq!(
+        wire(&Request::Inspect(EntryReq::id(4))),
+        json!({"op": "inspect", "id": 4})
+    );
+    let r: InsertResp =
+        serde_json::from_value(json!({"ok": true, "skipped": "gitlab-pat"})).unwrap();
+    assert_eq!(r.skipped.as_deref(), Some("gitlab-pat"));
+    let r: InspectResp = serde_json::from_value(json!({"secret": null})).unwrap();
+    assert_eq!(r.secret, None);
+}
