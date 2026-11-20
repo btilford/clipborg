@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::de::DeserializeOwned;
 
-use crate::keymap::{self, Cmd, Focus, Key, Overlay};
+use crate::keymap::{self, Cmd, Focus, Key, Overlay, SettingsMode};
 use crate::model::{Model, Row, RowKind, parse_duration_secs};
 use crate::preview;
 use crate::settings;
@@ -213,6 +213,14 @@ pub struct Popup {
     /// The config as saved, for Esc in the settings screen to revert to.
     saved_config: GuiConfig,
     settings_index: usize,
+    settings_mode: SettingsMode,
+    /// The text-field editor (a gpui-component Input: cursor, selection, paste, undo).
+    settings_input: Entity<InputState>,
+    /// The config as it was when a field edit started, for Esc to restore.
+    edit_before: Option<GuiConfig>,
+    command_buf: String,
+    /// Panel-local message: a rejected value, an unknown command, unsaved-changes warnings.
+    settings_msg: Option<SharedString>,
     /// What the window was last told; `render` re-applies when the tokens disagree.
     applied_background: WindowBackgroundAppearance,
     pub tokens: Tokens,
@@ -235,6 +243,31 @@ impl Popup {
                 this.schedule_query(Duration::from_millis(60), cx);
             }
         })
+        .detach();
+
+        let settings_input = cx.new(|cx| InputState::new(window, cx));
+        // Colours preview while typed: every time the text parses, the popup repaints with it.
+        cx.subscribe_in(
+            &settings_input,
+            window,
+            |this, input, ev: &InputEvent, _window, cx| {
+                if let InputEvent::Change = ev
+                    && this.settings_mode == SettingsMode::Edit
+                {
+                    let field = settings::FIELDS[this.settings_index];
+                    let text = input.read(cx).value().to_string();
+                    if field.is_color()
+                        && let Some(base) = this.edit_before.clone()
+                    {
+                        let mut cfg = base;
+                        if field.set_text(&mut cfg, &text).is_ok() {
+                            this.gui_config = cfg;
+                            this.retheme(cx);
+                        }
+                    }
+                }
+            },
+        )
         .detach();
 
         let palette = gui_config
@@ -269,6 +302,11 @@ impl Popup {
                 .as_deref()
                 .and_then(|p| std::fs::read_to_string(p).ok()),
             settings_index: 0,
+            settings_mode: SettingsMode::Normal,
+            settings_input,
+            edit_before: None,
+            command_buf: String::new(),
+            settings_msg: None,
             applied_background: window_background(&tokens),
             gui_config,
             palette,
@@ -478,13 +516,95 @@ impl Popup {
     fn open_settings(&mut self) {
         self.saved_config = self.gui_config.clone();
         self.settings_index = 0;
+        self.settings_mode = SettingsMode::Normal;
+        self.settings_msg = None;
         self.overlay = Overlay::Settings;
     }
 
-    fn save_settings(&mut self) {
-        let Some(path) = self.opts.config_path.clone() else {
-            self.status = Some("no gui.toml path to save to".into());
+    fn settings_dirty(&self) -> bool {
+        self.gui_config != self.saved_config
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Overlay::None;
+        self.settings_mode = SettingsMode::Normal;
+        self.settings_msg = None;
+        // Back to wherever the user was before the panel took the keys.
+        self.set_focus(self.focus, window, cx);
+    }
+
+    fn start_field_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = settings::FIELDS[self.settings_index];
+        if field.kind() != settings::Kind::Text {
+            self.settings_msg = Some("h / l change this one".into());
             return;
+        }
+        let text = field.edit_text(&self.gui_config, &self.tokens);
+        self.edit_before = Some(self.gui_config.clone());
+        self.settings_mode = SettingsMode::Edit;
+        self.settings_msg = None;
+        self.settings_input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    fn finish_field_edit(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let field = settings::FIELDS[self.settings_index];
+        let base = self
+            .edit_before
+            .take()
+            .unwrap_or_else(|| self.gui_config.clone());
+        if commit {
+            let text = self.settings_input.read(cx).value().to_string();
+            let mut cfg = base.clone();
+            if let Err(e) = field.set_text(&mut cfg, &text) {
+                // Stay in the editor so the value can be fixed.
+                self.edit_before = Some(base);
+                self.settings_msg = Some(e.into());
+                return;
+            }
+            self.gui_config = cfg;
+        } else {
+            self.gui_config = base;
+        }
+        self.settings_mode = SettingsMode::Normal;
+        self.retheme(cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn run_settings_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let line = std::mem::take(&mut self.command_buf);
+        self.settings_mode = SettingsMode::Normal;
+        match settings::parse_command(&line) {
+            Ok(settings::Command::Write) => {
+                self.save_settings();
+            }
+            Ok(settings::Command::WriteQuit) => {
+                if self.save_settings() {
+                    self.close_settings(window, cx);
+                }
+            }
+            Ok(settings::Command::Quit) if self.settings_dirty() => {
+                self.settings_msg =
+                    Some("E37: No write since last change (add ! to override)".into());
+            }
+            Ok(settings::Command::Quit) => self.close_settings(window, cx),
+            Ok(settings::Command::ForceQuit) => {
+                self.gui_config = self.saved_config.clone();
+                self.retheme(cx);
+                self.close_settings(window, cx);
+            }
+            Err(e) if e.is_empty() => {}
+            Err(e) => self.settings_msg = Some(e.into()),
+        }
+    }
+
+    /// Write gui.toml. Returns whether it worked; the panel stays open either way.
+    fn save_settings(&mut self) -> bool {
+        let Some(path) = self.opts.config_path.clone() else {
+            self.settings_msg = Some("no gui.toml path to save to".into());
+            return false;
         };
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
         match settings::write(&self.gui_config, &existing).and_then(|text| {
@@ -494,10 +614,13 @@ impl Popup {
             Ok(text) => {
                 self.gui_text = Some(text);
                 self.saved_config = self.gui_config.clone();
-                self.overlay = Overlay::None;
-                self.status = Some(format!("saved {}", path.display()).into());
+                self.settings_msg = Some(format!("\"{}\" written", path.display()).into());
+                true
             }
-            Err(e) => self.status = Some(format!("{e:#}").into()),
+            Err(e) => {
+                self.settings_msg = Some(format!("{e:#}").into());
+                false
+            }
         }
     }
 
@@ -592,6 +715,7 @@ impl Popup {
             bulk: self.model.bulk.is_some(),
             tree: self.model.tree_mode,
             pending_g: self.pending_g,
+            settings: self.settings_mode,
         };
         let Some(cmd) = keymap::map(&key, &state) else {
             self.pending_g = false;
@@ -746,6 +870,32 @@ impl Popup {
             }
             Cmd::Unported(why) => self.status = Some(why.into()),
             Cmd::OpenSettings => self.open_settings(),
+            Cmd::SettingsEdit => self.start_field_edit(window, cx),
+            Cmd::EditCommit => self.finish_field_edit(true, window, cx),
+            Cmd::EditCancel => self.finish_field_edit(false, window, cx),
+            Cmd::SettingsLeave => {
+                if self.settings_dirty() {
+                    self.settings_msg = Some("unsaved changes  ·  :w save  ·  :q! discard".into());
+                } else {
+                    self.close_settings(window, cx);
+                }
+            }
+            Cmd::CommandStart => {
+                self.command_buf.clear();
+                self.settings_mode = SettingsMode::Command;
+                self.settings_msg = None;
+            }
+            Cmd::CommandPush(t) => self.command_buf.push_str(&t),
+            Cmd::CommandPop => {
+                if self.command_buf.pop().is_none() {
+                    self.settings_mode = SettingsMode::Normal;
+                }
+            }
+            Cmd::CommandCancel => {
+                self.command_buf.clear();
+                self.settings_mode = SettingsMode::Normal;
+            }
+            Cmd::CommandRun => self.run_settings_command(window, cx),
             Cmd::SettingsAdjust(d) => {
                 let field = settings::FIELDS[self.settings_index];
                 field.adjust(&mut self.gui_config, &self.tokens, d);
@@ -850,7 +1000,8 @@ impl Popup {
                     self.request(req, cx, |this, _: OkResp, cx| this.requery(cx));
                 }
             }
-            Overlay::Settings => self.save_settings(),
+            // Enter in the settings panel edits a field; saving is `:w`. Never reached.
+            Overlay::Settings => {}
             Overlay::BulkConfirm => {
                 let ids = std::mem::take(&mut self.bulk_confirm);
                 self.overlay = Overlay::None;
@@ -917,7 +1068,7 @@ fn hint(model: &Model, bulk: bool) -> SharedString {
     } else if model.tree_mode {
         "Clipboard (tree)  ·  Alt+H/L fold  ·  Alt+R/M all  ·  Ctrl+T flat  ·  Ctrl+Shift+X bulk delete".into()
     } else {
-        "Search  ·  Enter copies  ·  Tab list/preview  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin".into()
+        "Search  ·  Enter copies  ·  Tab list/preview  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin  ·  Ctrl+, settings".into()
     }
 }
 
@@ -1005,7 +1156,32 @@ impl Render for Popup {
             .child(div().text_size(fs - px(2.)).text_color(sub).child(format!(
                 "{count} {}",
                 if count == 1 { "result" } else { "results" }
-            )));
+            )))
+            // The way into settings for a mouse, and a reminder of the key for everyone else.
+            .child(
+                div()
+                    .id("settings")
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(if self.overlay == Overlay::Settings {
+                        accent
+                    } else {
+                        sub
+                    })
+                    .hover(|d| d.text_color(accent).bg(accent.opacity(0.12)))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Settings  (Ctrl+,)")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.overlay == Overlay::None {
+                            this.open_settings();
+                            cx.notify();
+                        }
+                    }))
+                    .child("⚙"),
+            );
 
         let tabs =
             div()
@@ -1034,7 +1210,9 @@ impl Render for Popup {
                 }));
 
         let list = self.render_list(&t, cx);
-        let preview = self.render_preview(&t);
+        // The Markdown TextView paints its text in a later layer than our overlays, so it would
+        // show through the settings panel that sits over it. The panel covers the pane anyway.
+        let preview = (self.overlay != Overlay::Settings).then(|| self.render_preview(&t));
 
         let focus_ring = |f: Focus| {
             if self.focus == f {
@@ -1067,7 +1245,7 @@ impl Render for Popup {
                     .border_1()
                     .border_color(focus_ring(Focus::Preview))
                     .bg(bg.opacity(0.5))
-                    .child(preview),
+                    .children(preview),
             );
 
         let status = div()
@@ -1424,80 +1602,170 @@ impl Popup {
 }
 
 impl Popup {
-    /// The settings panel. Docked bottom-right with no dimming scrim, unlike the other
-    /// sub-modes: the popup behind it is the live preview of what is being edited.
+    /// The settings panel. Docked over the preview pane with no dimming scrim, unlike the
+    /// other sub-modes: the list behind it stays visible as the live preview of the edits.
     fn render_settings(&self, t: &Tokens) -> impl IntoElement {
-        let (fg, sub, accent, bg) = (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.bg));
+        let (fg, sub, accent, bg, urgent) = (
+            hsla(t.fg),
+            hsla(t.subtext),
+            hsla(t.accent),
+            hsla(t.bg),
+            hsla(t.urgent),
+        );
+        let small = px(t.font_size - 2.);
         let rows = settings::FIELDS.iter().enumerate().map(|(i, f)| {
             let sel = i == self.settings_index;
             let set = f.is_set(&self.gui_config);
+            let editing = sel && self.settings_mode == SettingsMode::Edit;
+            let value: AnyElement = if editing {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .border_b_1()
+                    .border_color(accent)
+                    .child(
+                        Input::new(&self.settings_input)
+                            .appearance(false)
+                            .cleanable(false),
+                    )
+                    .into_any_element()
+            } else {
+                let arrows = sel && f.kind() == settings::Kind::Stepped;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(if set { accent } else { fg })
+                    .children(f.color(&self.tokens).map(|c| {
+                        div()
+                            .size(px(12.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(sub)
+                            .bg(hsla(c))
+                    }))
+                    .min_w_0()
+                    .child(div().truncate().child(format!(
+                        "{}{}{}",
+                        if arrows { "◂ " } else { "" },
+                        f.display(&self.gui_config, &self.tokens, &self.config.theme),
+                        if arrows { " ▸" } else { "" }
+                    )))
+                    .into_any_element()
+            };
             div()
                 .flex()
+                .items_center()
                 .justify_between()
-                .gap(px(24.))
+                .gap(px(16.))
                 .px(px(8.))
-                .py(px(3.))
+                .py(px(2.))
                 .rounded(px(4.))
                 .when(sel, |d| d.bg(accent.opacity(0.2)))
                 .child(
                     div()
+                        .flex_none()
                         .text_color(if sel { fg } else { sub })
                         .child(f.label()),
                 )
-                .child(div().text_color(if set { accent } else { fg }).child(
-                    format!(
-                        "{}{}",
-                        if sel { "◂ " } else { "" },
-                        f.display(&self.gui_config, &self.tokens, &self.config.theme)
-                    ) + if sel { " ▸" } else { "" },
-                ))
+                .child(value)
         });
+
+        let hint = match self.settings_mode {
+            SettingsMode::Normal => {
+                "j/k move  ·  h/l change  ·  Enter edit  ·  r reset  ·  :w save  ·  :q close"
+            }
+            SettingsMode::Edit => "Enter apply  ·  Esc cancel  ·  empty = inherited",
+            SettingsMode::Command => ":w  :wq  :x  :q  :q!",
+        };
+        // Bottom line, vim style: the command being typed, else the last message.
+        let bottom: Option<AnyElement> = if self.settings_mode == SettingsMode::Command {
+            Some(
+                div()
+                    .text_color(fg)
+                    .child(format!(":{}▏", self.command_buf))
+                    .into_any_element(),
+            )
+        } else {
+            self.settings_msg.clone().map(|m| {
+                let bad = m.starts_with('E') || m.contains("unsaved") || m.contains("not a");
+                div()
+                    .text_color(if bad { urgent } else { sub })
+                    .child(m)
+                    .into_any_element()
+            })
+        };
         let path = self
             .opts
             .config_path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(no config path)".into());
+
         div()
             .absolute()
+            .top(px(t.pad + 74.))
+            .bottom(px(t.pad + 22.))
             .right(px(t.pad))
-            .bottom(px(t.pad + 24.))
+            .w(px(440.))
+            .flex()
+            .flex_col()
+            .p(px(t.pad))
+            .gap(px(1.))
+            .bg(bg.opacity(0.97))
+            .border_1()
+            .border_color(accent)
+            .rounded(px(t.radius))
             .child(
-            div()
-                .w(px(380.))
-                .p(px(t.pad))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .bg(bg.opacity(0.96))
-                .border_1()
-                .border_color(accent)
-                .rounded(px(t.radius))
-                .child(
-                    div()
-                        .text_color(accent)
-                        .font_weight(FontWeight::BOLD)
-                        .pb(px(6.))
-                        .child("Settings"),
-                )
-                .children(rows)
-                .child(
-                    div()
-                        .pt(px(8.))
-                        .text_size(px(t.font_size - 2.))
-                        .text_color(sub)
-                        .child(
-                            "j/k select  ·  h/l change  ·  r reset  ·  Enter save  ·  Esc discard",
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.font_size - 3.))
-                        .text_color(sub)
-                        .truncate()
-                        .child(format!("highlighted values are set in {path}")),
-                ),
-        )
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(12.))
+                    .pb(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(accent)
+                            .font_weight(FontWeight::BOLD)
+                            // vim's modified flag
+                            .child(if self.settings_dirty() {
+                                "Settings [+]"
+                            } else {
+                                "Settings"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(small)
+                            .text_color(sub)
+                            .truncate()
+                            .child(path),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-rows")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .text_size(small)
+                    .text_color(sub)
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .h(px(t.font_size + 6.))
+                    .text_size(px(t.font_size))
+                    .children(bottom),
+            )
     }
 }
 

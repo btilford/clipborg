@@ -117,25 +117,34 @@ pin_accent = true              # default: the daemon's [theme] pin_accent
 
 ## Settings screen
 
-`Ctrl-,` in the popup, or `clipborg-gui --settings`, opens a settings panel. It edits
-opacity, backdrop, font size, corner radius, padding, and the three wallust switches (follow
-wallust; warm base and pin accent, each of which can also inherit from the daemon).
+Open it with `Ctrl-,`, the ⚙ in the header, or `clipborg-gui --settings`. It edits:
+- opacity, backdrop, font size, corner radius, padding;
+- the UI and mono fonts;
+- the six colours: accent, background, surface, text, muted text, urgent;
+- the wallust switches (follow wallust, which file, warm base, pin accent).
 
-- `j`/`k` select a setting, `h`/`l` (or ←/→) change it, and `r` resets it to inherited.
-- Every change previews live on the popup itself. The panel is docked in a corner with no
-  dimming behind it, so the popup stays visible as the preview.
-- `Enter` saves to gui.toml with `toml_edit`. Only the keys this screen manages are rewritten:
-  your comments, ordering and hand-edited keys (colours, fonts, the palette path) stay as
-  they were. A gui.toml that doesn't parse is reported, not overwritten. The write goes
-  through a temp file and a rename, so the watcher never reads half a file.
-- `Esc` discards the edits.
+It works the way vim does. Enter in this popup means "copy and close" everywhere else, so it
+never saves here:
+
+| Mode | Keys |
+|---|---|
+| normal | `j`/`k` move · `h`/`l` (←/→) step a number or choice · `Enter`/`i` edit a text field · `r` reset to inherited · `:` command line · `Esc` leave (refused while edits are unsaved) |
+| editing a field | a full text input (cursor, selection, paste). `Enter` applies, `Esc` restores. Empty means inherited. A colour must be `#rrggbb` and previews live while you type |
+| `:` command line | `:w` save · `:wq` / `:x` save and close · `:q` close (E37 if unsaved) · `:q!` discard and close |
+
+- Every change previews live on the popup itself. The panel sits over the preview pane with
+  no dimming, so the list and frame behind it stay visible. `[+]` in the title means unsaved
+  edits.
 - Values set in gui.toml show in the accent colour. Inherited ones say where they come from:
-  `on (daemon)`, `on (auto)`.
+  `(wallust)`, `(default)`, `(daemon)`, `(auto)`. Colours have a swatch.
+- `:w` writes with `toml_edit`. Only this panel's keys are rewritten, an unchanged value is
+  left alone, and a changed one keeps its inline comment. Comments, ordering and keys the
+  panel doesn't manage survive. A gui.toml that doesn't parse is reported, not overwritten.
+  The write goes through a temp file and a rename.
 
 **Why in the popup and not a tray icon:** a tray icon needs a resident process, and the popup
 deliberately has none; each summon is a fresh, short-lived window. The popup is also the thing
-being themed, so it is the best preview there is. Colours (`accent`, `bg`, …) and fonts are
-not in the panel yet; set them in gui.toml.
+being themed, so it is the best preview there is.
 
 ## Components
 
@@ -205,7 +214,7 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
 | Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |
 | registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
-| Ctrl-, | settings panel (not in QML) | new | `--settings` opens on it; see Settings screen |
+| Ctrl-, / ⚙ | settings panel (not in QML) | new | `--settings` opens on it; vim keys, `:w` saves; see Settings screen |
 | Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
 | t / h (LLM list) | tmux run / backend picker | ❌ | LLM |
 | c/y, i, j/k, Enter (LLM result) | copy / insert / scroll | ❌ | LLM |

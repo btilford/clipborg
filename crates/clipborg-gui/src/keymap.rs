@@ -100,6 +100,18 @@ pub struct State {
     pub tree: bool,
     /// The first `g` of `gg` was pressed.
     pub pending_g: bool,
+    pub settings: SettingsMode,
+}
+
+/// Where keys go inside the settings panel — vim's normal / insert / command-line split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsMode {
+    #[default]
+    Normal,
+    /// A text field's editor has focus; it gets every key but Enter and Esc.
+    Edit,
+    /// Typing a `:` command.
+    Command,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +148,17 @@ pub enum Cmd {
     SettingsAdjust(i32),
     /// Settings: back to inherited.
     SettingsReset,
+    /// Settings: start editing the selected text field.
+    SettingsEdit,
+    /// Settings: Esc in normal mode — leave if nothing is unsaved, else say how.
+    SettingsLeave,
+    EditCommit,
+    EditCancel,
+    CommandStart,
+    CommandPush(String),
+    CommandPop,
+    CommandRun,
+    CommandCancel,
     /// A QML binding this prototype deliberately doesn't port yet.
     Unported(&'static str),
     OverlayMove(isize),
@@ -197,23 +220,54 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
             });
         }
         Overlay::Settings => {
-            return Some(if k.plain("escape") {
-                OverlayClose
-            } else if k.is_enter() {
-                OverlayAccept
-            } else if k.plain("down") || k.bare("j") || k.ctrl("n") || k.plain("tab") && !k.shift {
-                OverlayMove(1)
-            } else if k.plain("up") || k.bare("k") || k.ctrl("p") || k.plain("tab") && k.shift {
-                OverlayMove(-1)
-            } else if k.plain("right") || k.bare("l") || k.plain("+") || k.plain("=") {
-                SettingsAdjust(1)
-            } else if k.plain("left") || k.bare("h") || k.plain("-") {
-                SettingsAdjust(-1)
-            } else if k.bare("r") {
-                SettingsReset
-            } else {
-                Swallow
-            });
+            return match s.settings {
+                // The field editor owns the keyboard; only Enter and Esc are ours.
+                SettingsMode::Edit => {
+                    if k.is_enter() {
+                        Some(EditCommit)
+                    } else if k.plain("escape") {
+                        Some(EditCancel)
+                    } else {
+                        None
+                    }
+                }
+                SettingsMode::Command => Some(if k.is_enter() {
+                    CommandRun
+                } else if k.plain("escape") {
+                    CommandCancel
+                } else if k.plain("backspace") {
+                    CommandPop
+                } else if let (false, false, Some(t)) = (k.ctrl, k.alt, k.text.as_ref()) {
+                    CommandPush(t.clone())
+                } else {
+                    Swallow
+                }),
+                // Enter never saves here: everywhere else in the popup it means "copy and
+                // close", so saving is `:w`, as in vim.
+                SettingsMode::Normal => Some(if k.plain("escape") {
+                    SettingsLeave
+                } else if k.text.as_deref() == Some(":") && !k.ctrl && !k.alt {
+                    CommandStart
+                } else if k.is_enter() || k.bare("i") {
+                    SettingsEdit
+                } else if k.plain("down")
+                    || k.bare("j")
+                    || k.ctrl("n")
+                    || k.plain("tab") && !k.shift
+                {
+                    OverlayMove(1)
+                } else if k.plain("up") || k.bare("k") || k.ctrl("p") || k.plain("tab") && k.shift {
+                    OverlayMove(-1)
+                } else if k.plain("right") || k.bare("l") || k.plain("+") || k.plain("=") {
+                    SettingsAdjust(1)
+                } else if k.plain("left") || k.bare("h") || k.plain("-") {
+                    SettingsAdjust(-1)
+                } else if k.bare("r") {
+                    SettingsReset
+                } else {
+                    Swallow
+                }),
+            };
         }
         // Any key answers the confirm: y/Enter deletes, everything else cancels.
         Overlay::BulkConfirm => {
@@ -495,5 +549,46 @@ mod tests {
         assert_eq!(m("escape", b), Some(ToggleBulk));
         assert_eq!(m("enter", b), Some(BulkAccept));
         assert_eq!(m("z", b), Some(Swallow));
+    }
+
+    #[test]
+    fn settings_panel_modes() {
+        let st = State {
+            overlay: Overlay::Settings,
+            ..Default::default()
+        };
+        assert_eq!(m("l", st), Some(SettingsAdjust(1)));
+        assert_eq!(m("left", st), Some(SettingsAdjust(-1)));
+        assert_eq!(m("j", st), Some(OverlayMove(1)));
+        assert_eq!(m("r", st), Some(SettingsReset));
+        assert_eq!(m("enter", st), Some(SettingsEdit), "Enter never saves");
+        assert_eq!(m("i", st), Some(SettingsEdit));
+        assert_eq!(m("escape", st), Some(SettingsLeave));
+        let colon = Key {
+            key: ";".into(),
+            shift: true,
+            text: Some(":".into()),
+            ..Default::default()
+        };
+        assert_eq!(map(&colon, &st), Some(CommandStart));
+        assert_eq!(m("ctrl-,", State::default()), Some(OpenSettings));
+
+        let ed = State {
+            settings: SettingsMode::Edit,
+            ..st
+        };
+        assert_eq!(m("j", ed), None, "the field editor types it");
+        assert_eq!(m("ctrl-a", ed), None);
+        assert_eq!(m("enter", ed), Some(EditCommit));
+        assert_eq!(m("escape", ed), Some(EditCancel));
+
+        let cmd = State {
+            settings: SettingsMode::Command,
+            ..st
+        };
+        assert_eq!(m("w", cmd), Some(CommandPush("w".into())));
+        assert_eq!(m("backspace", cmd), Some(CommandPop));
+        assert_eq!(m("enter", cmd), Some(CommandRun));
+        assert_eq!(m("escape", cmd), Some(CommandCancel));
     }
 }
