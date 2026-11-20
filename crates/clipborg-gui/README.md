@@ -148,8 +148,9 @@ being themed, so it is the best preview there is.
 
 ## Command line
 
-`:` opens a vim-style command line. It works in **list or preview focus** (in the search
-field `:` is just a character to search for) and inside the settings panel. While open it
+`:` opens a vim-style command line from anywhere: the list, the preview, the settings panel,
+and the search field **while it is empty**. Typed mid-search, `:` is just a character, so
+`foo:bar` still searches. While open it
 takes every key. `Enter` runs, `Esc` / `Ctrl-C` cancels, `Tab` completes the command or option
 name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`E492`, `E518`,
 `E37`, …).
@@ -248,7 +249,7 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
 | Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |
 | registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
-| `:` | command line (not in QML): `:set`, `:w`, `:q`, `:tab`, `:pin`, … | new | list/preview focus; see Command line |
+| `:` | command line (not in QML): `:set`, `:w`, `:q`, `:tab`, `:pin`, … | new | anywhere, incl. an empty search; see Command line |
 | Ctrl-, / ⚙ | settings panel (not in QML) | new | `--settings` opens on it; vim keys, `:w` saves; see Settings screen |
 | Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
 | t / h (LLM list) | tmux run / backend picker | ❌ | LLM |

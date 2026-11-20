@@ -103,6 +103,8 @@ pub struct State {
     pub settings: SettingsMode,
     /// The `:` command line is open; it takes every key until Enter or Esc.
     pub cmdline: bool,
+    /// The search field is empty — `:` there opens the command line instead of typing.
+    pub query_empty: bool,
 }
 
 /// Where keys go inside the settings panel — vim's normal / insert / command-line split.
@@ -323,9 +325,13 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
         return Some(if k.shift { FocusPrev } else { FocusNext });
     }
 
-    // `:` opens the command line from the list or the preview. Not from the search field,
-    // where `:` is just a character to search for.
-    if s.focus != Focus::Filter && k.text.as_deref() == Some(":") && !k.ctrl && !k.alt {
+    // `:` opens the command line, as in vim — from the list, the preview, or an empty search
+    // field. Mid-search it is just a character (`foo:bar` still searches).
+    if k.text.as_deref() == Some(":")
+        && !k.ctrl
+        && !k.alt
+        && (s.focus != Focus::Filter || s.query_empty)
+    {
         return Some(CommandStart);
     }
 
@@ -622,10 +628,15 @@ mod tests {
         };
         assert_eq!(map(&colon, &st(Focus::List)), Some(CommandStart));
         assert_eq!(map(&colon, &st(Focus::Preview)), Some(CommandStart));
+        assert_eq!(map(&colon, &st(Focus::Filter)), None, "mid-search it types");
+        let empty = State {
+            query_empty: true,
+            ..st(Focus::Filter)
+        };
         assert_eq!(
-            map(&colon, &st(Focus::Filter)),
-            None,
-            "types into the search"
+            map(&colon, &empty),
+            Some(CommandStart),
+            "empty search: command line"
         );
         let c = State {
             cmdline: true,

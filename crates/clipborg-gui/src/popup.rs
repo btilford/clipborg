@@ -889,6 +889,7 @@ impl Popup {
             pending_g: self.pending_g,
             settings: self.settings_mode,
             cmdline: self.cmdline,
+            query_empty: self.input.read(cx).value().is_empty(),
         };
         let Some(cmd) = keymap::map(&key, &state) else {
             self.pending_g = false;
@@ -1448,7 +1449,7 @@ impl Render for Popup {
                 .text_size(fs - px(2.))
                 .text_color(sub)
                 .child(div().flex_none().child(match self.focus {
-                    Focus::Filter => "filter  ·  Tab: list",
+                    Focus::Filter => "filter  ·  : command (empty search)  ·  Tab: list",
                     Focus::List => {
                         "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  : command  ·  Tab: preview"
                     }
