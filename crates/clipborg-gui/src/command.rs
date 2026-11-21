@@ -48,6 +48,9 @@ pub enum Command {
     Fetch,
     /// `:play` — play / pause the clip's media (Space in the preview).
     Play,
+    /// `:title [text]`, `:note [text]`, `:category [cat]`, `:tag t…`, `:untag t…` — the clip's
+    /// metadata. No argument unsets the value (a fetched one shows again).
+    Meta(clipborg_ipc::MetaEditReq),
     /// `:llm` — the prompt list (Ctrl-L); `:llm PROMPT` runs it; `:llm PROMPT ?` picks its
     /// backend first; `:llm PROMPT BACKEND` runs it on that harness or provider/model.
     Llm {
@@ -121,7 +124,8 @@ const OPTION_NAMES: &[(&str, Field)] = &[
 /// Commands, for completion and `:help`.
 pub const COMMANDS: &[&str] = &[
     "set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete", "help", "yank",
-    "save", "term", "edit", "gedit", "llm", "fetch", "play",
+    "save", "term", "edit", "gedit", "llm", "fetch", "play", "title", "note", "category", "tag",
+    "untag",
 ];
 
 pub fn field_by_name(name: &str) -> Option<Field> {
@@ -185,6 +189,10 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "sav" | "save" => Ok(Command::SaveOutput),
         "fe" | "fetch" => Ok(Command::Fetch),
         "pl" | "play" => Ok(Command::Play),
+        "ti" | "title" => Ok(Command::Meta(meta_value("title", rest)?)),
+        "note" => Ok(Command::Meta(meta_value("note", rest)?)),
+        "cat" | "category" => Ok(Command::Meta(meta_value("category", rest)?)),
+        "tag" | "untag" => Ok(Command::Meta(meta_tags(cmd == "tag", rest)?)),
         "llm" => {
             let mut words = rest.split_whitespace().map(String::from);
             let (prompt, backend) = (words.next(), words.next());
@@ -333,10 +341,49 @@ pub fn complete(line: &str) -> Option<String> {
     common(cands, line)
 }
 
+/// `:title Some text` sets the clip's own title; `:title` alone unsets it.
+fn meta_value(key: &str, rest: &str) -> Result<clipborg_ipc::MetaEditReq, String> {
+    let mut edit = clipborg_ipc::MetaEditReq::default();
+    if rest.is_empty() {
+        edit.unset.push(key.into());
+    } else {
+        let value = if key == "category" {
+            rest.to_ascii_lowercase()
+        } else {
+            rest.to_string()
+        };
+        clipborg_ipc::meta::check_value(key, &value).map_err(|e| format!("E474: {e}"))?;
+        edit.set.insert(key.into(), value);
+    }
+    Ok(edit)
+}
+
+/// `:tag a b` / `:untag a b`.
+fn meta_tags(add: bool, rest: &str) -> Result<clipborg_ipc::MetaEditReq, String> {
+    let name = if add { "tag" } else { "untag" };
+    let mut tags = Vec::new();
+    for t in rest.split_whitespace() {
+        tags.push(
+            clipborg_ipc::meta::normalize_tag(t)
+                .ok_or_else(|| format!("E474: invalid tag {t:?}"))?,
+        );
+    }
+    if tags.is_empty() {
+        return Err(format!("E471: Argument required: :{name} TAG…"));
+    }
+    let mut edit = clipborg_ipc::MetaEditReq::default();
+    if add {
+        edit.tag_add = tags;
+    } else {
+        edit.tag_remove = tags;
+    }
+    Ok(edit)
+}
+
 pub fn help() -> String {
     let opts: Vec<&str> = FIELDS.iter().map(|f| option_name(*f)).collect();
     format!(
-        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit [editor|builtin]  ·  :gedit [editor]  ·  :llm [PROMPT [?|BACKEND]]  ·  :fetch (remote images)  ·  :play (media)  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
+        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit [editor|builtin]  ·  :gedit [editor]  ·  :llm [PROMPT [?|BACKEND]]  ·  :fetch (remote images)  ·  :play (media)  ·  :title :note :category [v]  ·  :tag :untag TAG…  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
         opts.join(",")
     )
 }
@@ -482,5 +529,27 @@ mod tests {
         assert_eq!(parse(":fetch"), Ok(Command::Fetch));
         assert_eq!(parse("fe"), Ok(Command::Fetch));
         assert_eq!(complete("fet").as_deref(), Some("fetch "));
+    }
+
+    #[test]
+    fn meta_commands() {
+        let edit = |s: &str| match parse(s).unwrap() {
+            Command::Meta(e) => e,
+            other => panic!("{other:?}"),
+        };
+        let e = edit(":title Release notes");
+        assert_eq!(
+            e.set.get("title").map(String::as_str),
+            Some("Release notes")
+        );
+        assert_eq!(edit(":title").unset, vec!["title".to_string()]);
+        assert_eq!(edit("note read  later").set["note"], "read  later");
+        assert_eq!(edit(":cat Code").set["category"], "code");
+        assert!(parse(":category video").is_err());
+        assert_eq!(edit(":tag #Work to-read").tag_add, vec!["work", "to-read"]);
+        assert_eq!(edit(":untag work").tag_remove, vec!["work"]);
+        assert!(parse(":tag").is_err());
+        assert!(parse(":tag a,b").is_err());
+        assert_eq!(complete("unt").as_deref(), Some("untag "));
     }
 }

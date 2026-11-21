@@ -129,7 +129,8 @@ function parseDurationSecs(s) {
 
 // Commands, for completion and :help.
 var COMMANDS = ["set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete",
-                "help", "yank", "save", "term", "edit", "gedit", "fetch", "play"];
+                "help", "yank", "save", "term", "edit", "gedit", "fetch", "play", "title", "note",
+                "category", "tag", "untag"];
 
 // `line` (without or with its leading ':') -> a command object, or { error }.
 // An empty line is { error: "" }: nothing to run, nothing to report.
@@ -176,6 +177,14 @@ function parse(line) {
         return { cmd: "play" };
     case "fe": case "fetch":
         return { cmd: "fetch" };
+    case "ti": case "title":
+        return metaValue("title", rest);
+    case "note":
+        return metaValue("note", rest);
+    case "cat": case "category":
+        return metaValue("category", rest);
+    case "tag": case "untag":
+        return metaTags(cmd === "tag", rest);
     case "te": case "ter": case "term": case "terminal":
         return rest.length ? { cmd: "term", arg: rest }
                            : { error: "E471: Argument required: :term command  (e.g. :term nvim %)" };
@@ -188,6 +197,51 @@ function parse(line) {
     }
 }
 
+
+// ---- entry metadata: :title :note :category :tag :untag ------------------------------------
+// The same rules as `clipborg_ipc::meta` (the daemon checks them again).
+
+var CATEGORIES = ["url", "color", "file-path", "email", "code", "text", "image", "files"];
+
+// "#Work" -> "work"; null when empty, longer than 64, or holding whitespace or a comma.
+function normalizeTag(tag) {
+    var t = String(tag || "").trim();
+    if (t[0] === "#")
+        t = t.slice(1);
+    t = t.toLowerCase();
+    if (!t.length || t.length > 64 || /[\s,\u0000-\u001f\u007f]/.test(t))
+        return null;
+    return t;
+}
+
+// `:title Some text` sets the clip's own title; `:title` alone unsets it.
+function metaValue(key, rest) {
+    if (!rest.length)
+        return { cmd: "meta", edit: { unset: [key] } };
+    var v = key === "category" ? rest.toLowerCase() : rest;
+    if (key === "category" && CATEGORIES.indexOf(v) < 0)
+        return { error: "E474: category must be one of " + CATEGORIES.join(", ") };
+    if (v.length > 4096)
+        return { error: "E474: " + key + ": longer than 4096 characters" };
+    var set = {};
+    set[key] = v;
+    return { cmd: "meta", edit: { set: set } };
+}
+
+// `:tag a b` / `:untag a b`
+function metaTags(add, rest) {
+    var words = rest.split(/\s+/).filter(function (w) { return w.length; });
+    if (!words.length)
+        return { error: "E471: Argument required: :" + (add ? "tag" : "untag") + " TAG…" };
+    var tags = [];
+    for (var i = 0; i < words.length; i++) {
+        var t = normalizeTag(words[i]);
+        if (t === null)
+            return { error: "E474: invalid tag \"" + words[i] + "\"" };
+        tags.push(t);
+    }
+    return { cmd: "meta", edit: add ? { tag_add: tags } : { tag_remove: tags } };
+}
 function parsePin(arg) {
     if (!arg.length)
         return { error: "E471: Argument required: forever, session, none, or a duration like 24h" };
@@ -297,6 +351,7 @@ function extend(line, word, candidates) {
 function help() {
     return ":set opt=v|opt?|opt&|noopt  ·  :w  :q  :q!  :wq  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  " +
            ":pin forever|session|none|24h  ·  :delete  ·  :!cmd (% = the clip as a file)  :yank  :save  ·  " +
-           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  :fetch (remote images)  :play (media)  ·  options: " +
+           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  :fetch (remote images)  :play (media)  ·  " +
+           ":title :note :category [v]  :tag :untag TAG…  ·  options: " +
            OPTIONS.map(function (o) { return o.name; }).join(" ");
 }

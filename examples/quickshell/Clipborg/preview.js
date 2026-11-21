@@ -614,3 +614,41 @@ function mediaHint(mode, fetched, fetching) {
 // Media that is there to play (a local file, or already fetched) but not opened yet: opening
 // waits for Space.
 var LOCAL_MEDIA_HINT = "\u25B6 media · Space in the preview or :play to play";
+
+// ---- entry metadata ------------------------------------------------------------------------
+// Ports of `clipborg_ipc::Entry::title` and the GPUI popup's `model::split_tag` /
+// `preview::tag_line`, so a clip is named and searched the same way in both front-ends.
+
+// The clip's own title (or a fetched page title), trimmed; "" when it has none.
+function entryTitle(e) {
+    var t = e && e.meta && typeof e.meta.title === "string" ? e.meta.title.trim() : "";
+    return t;
+}
+
+// One metadata value, or "".
+function metaValue(e, key) {
+    var v = e && e.meta && Object.prototype.hasOwnProperty.call(e.meta, key) ? e.meta[key] : "";
+    return typeof v === "string" ? v : "";
+}
+
+// `#work  #to-read`
+function tagLine(tags) {
+    return (tags || []).map(function (t) { return "#" + t; }).join("  ");
+}
+
+// "tag:work rust docs" -> { query: "rust docs", tag: "work" }; the last tag: word wins.
+function splitTag(text) {
+    var tag = "";
+    var words = [];
+    String(text || "").split(/\s+/).forEach(function (w) {
+        if (!w.length)
+            return;
+        if (w.indexOf("tag:") === 0) {
+            if (w.length > 4)
+                tag = w.slice(4);
+        } else {
+            words.push(w);
+        }
+    });
+    return { query: words.join(" "), tag: tag };
+}

@@ -97,13 +97,33 @@ fn clip_row(e: &Entry) -> Row {
     if e.use_count > 1 {
         sub.push_str(&format!("  ·  x{}", e.use_count));
     }
+    if !e.tags.is_empty() {
+        sub.push_str("  ·  ");
+        sub.push_str(&crate::preview::tag_line(&e.tags));
+    }
     Row {
         kind: RowKind::Clip(e.clone()),
         key: format!("id:{}", e.id),
-        label: e.preview.clone(),
+        // its own title (or a fetched page title) reads better than the head of a URL
+        label: e.title().unwrap_or(&e.preview).to_string(),
         sub,
         collapsed: false,
     }
+}
+
+/// `tag:work rust docs` → (`"rust docs"`, `Some("work")`): a `tag:` word in the search box
+/// filters by tag (the last one wins, `tag:a,b` matches either), the rest is the text search.
+pub fn split_tag(text: &str) -> (String, Option<String>) {
+    let mut tag = None;
+    let mut words = Vec::new();
+    for w in text.split_whitespace() {
+        match w.strip_prefix("tag:") {
+            Some(t) if !t.is_empty() => tag = Some(t.to_string()),
+            Some(_) => {}
+            None => words.push(w),
+        }
+    }
+    (words.join(" "), tag)
 }
 
 fn register_row(r: &Register) -> Row {
@@ -272,9 +292,10 @@ impl Model {
         if tab.registers {
             return Request::Registers;
         }
-        let q = text.trim();
+        let (q, tag) = split_tag(text);
         Request::List(ListReq {
-            query: (!q.is_empty()).then(|| q.to_string()),
+            query: (!q.is_empty()).then_some(q),
+            tag,
             category: (!tab.categories.is_empty()).then(|| tab.categories.to_string()),
             limit: Some(100),
             group_by: self
@@ -735,5 +756,33 @@ mod tests {
         let mut m = Model::new();
         m.switch_tab(8);
         assert_eq!(m.query("x"), Request::Registers);
+    }
+
+    #[test]
+    fn tag_word_in_search() {
+        assert_eq!(split_tag("  rust  docs "), ("rust docs".into(), None));
+        assert_eq!(
+            split_tag("tag:work rust tag:"),
+            ("rust".into(), Some("work".into()))
+        );
+        let m = Model::new();
+        match m.query("tag:a,b x") {
+            Request::List(r) => {
+                assert_eq!(r.tag.as_deref(), Some("a,b"));
+                assert_eq!(r.query.as_deref(), Some("x"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rows_show_title_and_tags() {
+        let mut clip = e(1, "brave", "w", "https://example.com/x");
+        assert_eq!(clip_row(&clip).label, "https://example.com/x");
+        clip.meta.insert("title".into(), "Example".into());
+        clip.tags = vec!["a".into(), "b".into()];
+        let row = clip_row(&clip);
+        assert_eq!(row.label, "Example");
+        assert!(row.sub.ends_with("·  #a  #b"), "{}", row.sub);
     }
 }
