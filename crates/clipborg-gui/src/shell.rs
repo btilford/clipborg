@@ -62,12 +62,22 @@ fn clip_refs(cmd: &str) -> Vec<usize> {
     out
 }
 
+/// Terminal editors — the part of [`INTERACTIVE`] that `:edit` is the answer for.
+const TERMINAL_EDITORS: &[&str] = &[
+    "vi", "vim", "nvim", "view", "gvim -v", "nano", "micro", "hx", "helix", "emacs", "kak", "ne",
+    "joe",
+];
+
 /// Programs that need a terminal: under `:!` (pipes, no tty) they hang until the timeout.
 const INTERACTIVE: &[&str] = &[
-    "vi", "vim", "nvim", "view", "gvim -v", "nano", "micro", "hx", "helix", "emacs", "kak", "ne",
-    "joe", "less", "more", "most", "man", "htop", "top", "btop", "fzf", "sk", "ssh", "mosh",
-    "tmux", "screen", "nnn", "ranger", "yazi", "lf", "mc", "tig", "lazygit", "watch", "ipython",
+    "less", "more", "most", "man", "htop", "top", "btop", "fzf", "sk", "ssh", "mosh", "tmux",
+    "screen", "nnn", "ranger", "yazi", "lf", "mc", "tig", "lazygit", "watch", "ipython",
 ];
+
+/// Is `prog` (a bare program name, as [`interactive_program`] returns it) a terminal editor?
+pub fn is_terminal_editor(prog: &str) -> bool {
+    TERMINAL_EDITORS.contains(&prog)
+}
 
 /// The first interactive program the command starts, if any. Each `|` / `&&` / `||` / `;`
 /// segment is checked, after `sudo`, `env` and `VAR=value` prefixes. A guard, not a sandbox:
@@ -81,7 +91,11 @@ pub fn interactive_program(cmd: &str) -> Option<&'static str> {
         });
         let Some(first) = words.next() else { continue };
         let prog = first.rsplit('/').next().unwrap_or(first);
-        if let Some(hit) = INTERACTIVE.iter().find(|p| **p == prog) {
+        if let Some(hit) = TERMINAL_EDITORS
+            .iter()
+            .chain(INTERACTIVE)
+            .find(|p| **p == prog)
+        {
             return Some(hit);
         }
     }
@@ -219,7 +233,7 @@ impl TempClip {
         &self.0
     }
 
-    /// Hand the file to something that outlives this process (`:term`, `:gedit`), which
+    /// Hand the file to something that outlives this process (`:term`, `:edit`, `:gedit`), which
     /// removes it itself.
     pub fn keep(self) -> PathBuf {
         let p = self.0.clone();
@@ -266,10 +280,9 @@ const WAIT_FLAGS: &[(&str, &str)] = &[
     ("gvim", "-f"),
     ("mvim", "-f"),
     ("kate", "--block"),
-    // JetBrains launchers (Toolbox scripts and `idea.sh` alike): `--wait` returns when the
-    // file's tab is closed, not when the IDE quits.
+    // JetBrains launchers (Toolbox scripts and `bin/*.sh` alike — `.sh` is stripped before
+    // the lookup): `--wait` returns when the file's tab is closed, not when the IDE quits.
     ("idea", "--wait"),
-    ("idea.sh", "--wait"),
     ("pycharm", "--wait"),
     ("rustrover", "--wait"),
     ("goland", "--wait"),
@@ -278,16 +291,30 @@ const WAIT_FLAGS: &[(&str, &str)] = &[
     ("phpstorm", "--wait"),
     ("rider", "--wait"),
     ("datagrip", "--wait"),
-    ("fleet", "--wait"),
     ("gnome-text-editor", "--standalone"),
 ];
 
-/// The editor command for `:gedit`, with its blocking flag added when it is known to need one.
-pub fn blocking_editor(editor: &str) -> String {
+/// The blocking flag for `editor`'s program, if it is a graphical editor known to need one.
+fn wait_flag(editor: &str) -> Option<&'static str> {
     let prog = editor.split_whitespace().next().unwrap_or("");
     let prog = prog.rsplit('/').next().unwrap_or(prog);
-    match WAIT_FLAGS.iter().find(|(p, _)| *p == prog) {
-        Some((_, flag)) if !editor.split_whitespace().any(|w| w == *flag) => {
+    let prog = prog.strip_suffix(".sh").unwrap_or(prog);
+    WAIT_FLAGS
+        .iter()
+        .find(|(p, _)| *p == prog)
+        .map(|(_, flag)| *flag)
+}
+
+/// A graphical editor clipborg knows (one in the `--wait` table), so it opens directly.
+pub fn is_gui_editor(editor: &str) -> bool {
+    wait_flag(editor).is_some()
+}
+
+/// The editor command for `:edit` / `:gedit`, with its blocking flag added when it is known
+/// to need one.
+pub fn blocking_editor(editor: &str) -> String {
+    match wait_flag(editor) {
+        Some(flag) if !editor.split_whitespace().any(|w| w == flag) => {
             format!("{editor} {flag}")
         }
         _ => editor.to_string(),
@@ -298,7 +325,7 @@ pub fn needs_terminal(editor: &str) -> bool {
     interactive_program(editor).is_some()
 }
 
-/// The script `:gedit` runs: edit, then hand the file to `clipborg-gui --store-edit`, which
+/// The script `:edit` / `:gedit` run: edit, then hand the file to `clipborg-gui --store-edit`, which
 /// stores it if it changed and removes it either way. In a terminal for a terminal editor.
 pub fn edit_script(editor: &str, file: &Path, store: &[String]) -> String {
     let f = quote(&file.display().to_string());
@@ -658,6 +685,15 @@ mod tests {
             blocking_editor("/opt/jetbrains/bin/idea.sh"),
             "/opt/jetbrains/bin/idea.sh --wait"
         );
+        assert_eq!(
+            blocking_editor("/opt/pycharm/bin/pycharm.sh"),
+            "/opt/pycharm/bin/pycharm.sh --wait"
+        );
+        assert!(is_gui_editor("/usr/bin/code"));
+        assert!(!is_gui_editor("emacsclient -t"));
+        assert!(is_terminal_editor("nvim"));
+        assert!(!is_terminal_editor("htop"));
+        assert_eq!(interactive_program("htop"), Some("htop"));
         assert!(needs_terminal("nvim"));
         assert!(!needs_terminal("zed --wait"));
         let sc = edit_script(

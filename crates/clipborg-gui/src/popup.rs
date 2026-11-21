@@ -52,7 +52,9 @@ enum Launch {
     /// `:term` — in a terminal window; the popup closes.
     Term,
     /// `:edit` / `:gedit` with an external editor; the result is stored if changed.
-    Editor,
+    /// `terminal`: `:edit`'s editor, which opens in the terminal unless it is a known
+    /// graphical one; `:gedit`'s opens directly unless it is a known terminal program.
+    Editor { terminal: bool },
 }
 
 struct PendingShell {
@@ -833,10 +835,16 @@ impl Popup {
             Command::Term(cmd) => self.launch(cmd, Launch::Term, cx),
             Command::Edit(editor) => {
                 let editor = editor
-                    .or_else(|| self.gui_config.commands.editor.clone())
-                    .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()));
+                    .or_else(|| nonblank(&self.gui_config.commands.editor))
+                    .or_else(|| {
+                        std::env::var("EDITOR")
+                            .ok()
+                            .filter(|v| !v.trim().is_empty())
+                    });
                 match editor {
-                    Some(ed) if ed != "builtin" => self.launch(ed, Launch::Editor, cx),
+                    Some(ed) if ed != "builtin" => {
+                        self.launch(ed, Launch::Editor { terminal: true }, cx)
+                    }
                     _ => {
                         self.close_shell();
                         self.open_editor(cx);
@@ -844,8 +852,8 @@ impl Popup {
                 }
             }
             Command::GEdit(editor) => {
-                match editor.or_else(|| self.gui_config.commands.gui_editor.clone()) {
-                    Some(ed) => self.launch(ed, Launch::Editor, cx),
+                match editor.or_else(|| nonblank(&self.gui_config.commands.gui_editor)) {
+                    Some(ed) => self.launch(ed, Launch::Editor { terminal: false }, cx),
                     None => self.say(
                         "E: no graphical editor — set [commands] gui_editor in gui.toml (e.g. \"idea\"), or :gedit EDITOR",
                     ),
@@ -883,10 +891,10 @@ impl Popup {
         if let Some(prog) = shell::interactive_program(&cmd) {
             return self.say(format!(
                 "E: {prog} needs a terminal — :term {cmd}{}",
-                if shell::needs_terminal(prog) && prog != "less" && prog != "man" {
-                    "  or :gedit"
+                if shell::is_terminal_editor(prog) {
+                    format!("  or :edit {prog}")
                 } else {
-                    ""
+                    String::new()
                 }
             ));
         }
@@ -957,8 +965,8 @@ impl Popup {
     fn start_launch_cx(&mut self, p: PendingShell, cx: &mut Context<Self>) {
         match p.launch {
             Launch::Pipe => self.start_shell(p.cmd, p.target, cx),
-            Launch::Term => self.start_external(p.cmd, p.target, false, cx),
-            Launch::Editor => self.start_external(p.cmd, p.target, true, cx),
+            Launch::Term => self.start_external(p.cmd, p.target, None, cx),
+            Launch::Editor { terminal } => self.start_external(p.cmd, p.target, Some(terminal), cx),
         }
     }
 
@@ -975,16 +983,18 @@ impl Popup {
         }
     }
 
-    /// `:term cmd` (edit = false) or `:gedit` (edit = true, `cmd` is the editor): launch
-    /// detached and close the popup, which would lose focus to it anyway. The temp file is
-    /// handed over — the terminal script or the `--store-edit` helper removes it.
+    /// `:term cmd` (`editor` = None) or `:edit` / `:gedit` (`editor` = `Some(terminal)`, see
+    /// [`Launch::Editor`]; `cmd` is the editor): launch detached and close the popup, which
+    /// would lose focus to it anyway. The temp file is handed over — the terminal script or
+    /// the `--store-edit` helper removes it.
     fn start_external(
         &mut self,
         cmd: String,
         target: ShellTarget,
-        edit: bool,
+        editor: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        let edit = editor.is_some();
         let terminal = self.terminal_argv();
         let exe = std::env::current_exe().map(|p| p.display().to_string());
         let task = cx.background_executor().spawn(async move {
@@ -1035,7 +1045,11 @@ impl Popup {
                     shell::exports(&env),
                     shell::edit_script(&cmd, &file, &store)
                 );
-                if shell::needs_terminal(&cmd) {
+                // `:edit` is for terminal editors: any program not known to be graphical
+                // gets a terminal (`emacsclient -t`, `vis`, … aren't in the guard's list).
+                let in_terminal = shell::needs_terminal(&cmd)
+                    || (editor == Some(true) && !shell::is_gui_editor(&cmd));
+                if in_terminal {
                     terminal
                         .into_iter()
                         .chain(["sh".into(), "-c".into(), script])
@@ -1845,6 +1859,11 @@ impl Popup {
     }
 }
 
+/// A gui.toml string that is actually set: `editor = ""` means unset, not "run nothing".
+fn nonblank(v: &Option<String>) -> Option<String> {
+    v.clone().filter(|s| !s.trim().is_empty())
+}
+
 fn call<T: DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
     let mut c = Client::connect()?;
     c.set_timeout(Some(Duration::from_secs(5)))?;
@@ -2365,7 +2384,7 @@ impl Popup {
                         let what = match p.launch {
                             Launch::Pipe => format!("Run  :!{}  on it?", p.cmd),
                             Launch::Term => format!("Run  :term {}  on it?", p.cmd),
-                            Launch::Editor => format!("Open it in {}?", p.cmd),
+                            Launch::Editor { .. } => format!("Open it in {}?", p.cmd),
                         };
                         (what, p.reason.clone())
                     })

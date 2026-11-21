@@ -122,7 +122,7 @@ fn fallback_kind() -> WindowKind {
     WindowKind::Dialog
 }
 
-/// `clipborg-gui --store-edit FILE --hash H [--filetype FT]`: the tail of `:gedit`, run after
+/// `clipborg-gui --store-edit FILE --hash H [--filetype FT]`: the tail of `:edit` / `:gedit`, run after
 /// the editor exits (the popup is long gone by then). Stores the file as a clip if it changed,
 /// through the daemon's `insert` op — so the credential filter applies — and removes it.
 fn store_edit(args: &[String]) -> Result<()> {

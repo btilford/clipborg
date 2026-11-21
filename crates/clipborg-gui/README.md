@@ -226,8 +226,8 @@ line) closes the block, and nothing is stored or logged. To keep it:
 
 **Interactive programs need a terminal.** `:!` runs commands with piped input and output, so
 anything that wants a terminal (`vim`/`nvim`, `less`, `man`, `htop`, `fzf`, `ssh`, `tmux`, …)
-would sit there until the timeout. `:!` refuses those up front and suggests `:term` or
-`:gedit`. The check looks at the first word of each `|`/`&&`/`;` segment, after
+would sit there until the timeout. `:!` refuses those up front and suggests `:term` (or,
+for a terminal editor, `:edit`). The check looks at the first word of each `|`/`&&`/`;` segment, after
 `sudo`/`env`/`VAR=` prefixes. `command nvim …` gets past it on purpose. A `%` glued to other
 characters (`%s`, `%:p`) in a command with no standalone `%` gets a note under the output,
 because it is passed through untouched and is usually a typo for the clip.
@@ -241,15 +241,16 @@ because it is passed through untouched and is usually a typo for the clip.
 | `:edit builtin` | Edits it **in the popup**: gpui-component's code editor with line numbers, syntax highlighting, undo and search. `Ctrl-S` stores the text as a **new** clip (history is append-only; the original stays). `Esc` closes, and asks for a second `Esc` if there are unsaved edits. This is also what `:edit` does when no editor is configured at all (e.g. a fresh Mac), or with `editor = "builtin"`. |
 | `:gedit [editor]`, `:ge` | Edits it in your **graphical editor**: `[commands] gui_editor` (IntelliJ, zed, code, …), opened directly. There is no environment fallback, because `$VISUAL` is a terminal editor as often as not. |
 
-`:term` and `:gedit` run **detached**, in their own session, and outlive the popup. Their temp
+`:term`, `:gedit` and an external `:edit` run **detached**, in their own session, and outlive the popup. Their temp
 file is handed over and removed by the terminal script or by the editor's tail:
 `clipborg-gui --store-edit FILE --hash H`. That helper compares the file with the original,
 stores it through the daemon's `insert` op (so a credential is refused, and the reason stays
-on screen for 3 s), and deletes the file. Whichever command launched it, an editor
-that needs a terminal (nvim, hx, …) runs in one, and any other runs directly. Graphical editors
+on screen for 3 s), and deletes the file. `:edit` runs its editor in a terminal unless it is
+one of the graphical editors listed below; `:gedit` runs its editor directly unless it is a
+known terminal one (nvim, hx, …). Graphical editors
 must **block until closed**, or the file is read back before you've edited it. `--wait` / `-f`
 / `--block` is added automatically for the JetBrains launchers (idea, pycharm, rustrover,
-goland, webstorm, clion, phpstorm, rider, datagrip, fleet), code, codium, zed, subl, gvim,
+goland, webstorm, clion, phpstorm, rider, datagrip, and their `bin/*.sh`), code, codium, zed, subl, gvim,
 mvim, kate and gnome-text-editor. JetBrains' `--wait` returns when the file's tab closes, not
 when the IDE quits. The `$CLIPBORG_*`
 variables travel inside the script as quoted `export`s, because a single-instance terminal may

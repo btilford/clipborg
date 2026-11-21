@@ -131,7 +131,7 @@ pub struct WallustConfig {
     pub pin_accent: Option<bool>,
 }
 
-/// `[commands]` in gui.toml: what `:term` and `:gedit` launch.
+/// `[commands]` in gui.toml: what `:term`, `:edit` and `:gedit` launch.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CommandsConfig {
