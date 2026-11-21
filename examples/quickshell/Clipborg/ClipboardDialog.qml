@@ -76,14 +76,13 @@ PanelWindow {
 
     // The default `brandIcon`: clipborg's icon from the icon theme, so the dialog and the GPUI
     // popup show the same head. `iconPath(_, true)` returns "" when the theme has no such
-    // icon, and the Image hides itself.
+    // icon; the Image then collapses to zero width and the Loader below hides it.
     Component {
         id: defaultBrandIcon
         Image {
             source: Quickshell.iconPath("clipborg", true)
-            visible: source.toString() !== ""
-            width: root.theme.fontSize + 9
-            height: width
+            width: source.toString() !== "" ? root.theme.fontSize + 9 : 0
+            height: root.theme.fontSize + 9
             sourceSize.width: width * 2
             sourceSize.height: height * 2
             fillMode: Image.PreserveAspectFit
@@ -1074,8 +1073,10 @@ PanelWindow {
                     Loader {
                         sourceComponent: root.brandIcon
                         active: root.brandIcon !== null
-                        // An empty default icon (theme icon not installed) takes no space.
-                        visible: item !== null && item.visible
+                        // An empty icon (theme icon not installed) takes no space. Keyed on width,
+                        // NOT `item.visible`: that is the item's *effective* visibility, which is
+                        // false while this Loader is hidden — so it would hide itself forever.
+                        visible: item !== null && item.width > 0
                         anchors.verticalCenter: parent.verticalCenter
                     }
 
