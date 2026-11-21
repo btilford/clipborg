@@ -2560,6 +2560,10 @@ PanelWindow {
 
                     readonly property var entry: (root.previewEntry && root.previewForId === root.selectedId) ? root.previewEntry : null
                     readonly property bool isImage: previewPane.entry && previewPane.entry.kind === "image"
+                    // GIF / WebP may be animated: those go to an AnimatedImage (which plays them,
+                    // and shows a still one as its single frame); everything else stays an Image
+                    readonly property bool animated: !!(previewPane.isImage && previewPane.entry.image_path
+                        && (/\.(gif|webp)$/i.test(previewPane.entry.image_path) || /^image\/(gif|webp)$/.test(previewPane.entry.image_mime || "")))
                     // markdown / code (+ language) / plain — preview.js, a port of the GPUI
                     // popup's classifier, so a clip previews the same way in both
                     readonly property var shownAs: previewPane.entry && !previewPane.isImage ? Preview.classify(previewPane.entry, previewPane.entry.content) : ({ kind: "plain", lang: "" })
@@ -2638,7 +2642,7 @@ PanelWindow {
                         // px wide, which is the bulk of the stall on selecting an image.
                         Image {
                             id: previewImage
-                            visible: previewPane.isImage && status !== Image.Error
+                            visible: previewPane.isImage && !previewPane.animated && status !== Image.Error
                             width: parent.width
                             height: parent.height - y
                             fillMode: Image.PreserveAspectFit
@@ -2651,10 +2655,21 @@ PanelWindow {
                             // upscaled to it.
                             sourceSize.width: 1024
                             sourceSize.height: 1024
-                            source: previewPane.isImage && previewPane.entry.image_path ? ("file://" + previewPane.entry.image_path) : ""
+                            source: previewPane.isImage && !previewPane.animated && previewPane.entry.image_path ? ("file://" + previewPane.entry.image_path) : ""
+                        }
+                        AnimatedImage {
+                            id: previewAnimated
+                            visible: previewPane.animated && status !== Image.Error
+                            width: parent.width
+                            height: parent.height - y
+                            fillMode: Image.PreserveAspectFit
+                            asynchronous: true
+                            cache: false // a movie's frames aren't worth pinning in the pixmap cache
+                            playing: visible && root.visible
+                            source: previewPane.animated ? ("file://" + previewPane.entry.image_path) : ""
                         }
                         Text {
-                            visible: previewPane.isImage && previewImage.status === Image.Error
+                            visible: previewPane.isImage && (previewPane.animated ? previewAnimated.status : previewImage.status) === Image.Error
                             width: parent.width
                             text: previewPane.entry ? ("(image missing: " + previewPane.entry.image_path + ")") : ""
                             color: theme.subtext
