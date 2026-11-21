@@ -3,7 +3,8 @@
 A [quickshell](https://quickshell.org) GUI for clipborg: fullscreen wlr-layershell
 overlay, search + flat/tree list + preview pane + actions + LLM prompts + pin +
 delete + bulk delete. Feature parity with `clipborg tui`, over the same IPC
-socket — no shared state beyond `$XDG_RUNTIME_DIR/clipborg.sock`.
+socket — no shared state beyond `$XDG_RUNTIME_DIR/clipborg.sock`. It is at parity
+with the GPUI popup (`crates/clipborg-gui`); see [Parity](#parity-quickshell-dialog--gpui-popup).
 
 Tested against **quickshell 0.3.0**.
 
@@ -334,3 +335,24 @@ dlg.handleKey({ key: Qt.Key_Colon, text: ":", modifiers: 0, accepted: false });
 
 To look at it, show it from the probe with the grab turned off:
 `WlrLayershell.keyboardFocus: WlrKeyboardFocus.None` on the instance.
+
+## Parity: QuickShell dialog ↔ GPUI popup
+
+The two front-ends speak the same socket protocol and aim for the same features. Where
+they differ, it is on purpose and listed here; keep this table identical in
+`examples/quickshell/README.md` and `crates/clipborg-gui/README.md`.
+
+| Feature | QuickShell dialog | GPUI popup |
+|---|---|---|
+| LLM panel: `Ctrl+L` prompts, streamed run, `t` tmux, `h` backend picker, result view | ✅ | ✅ (plus a `:llm` command) |
+| Per-row app icons (app id → `.desktop` → `Icon=` → icon theme) | ✅ | ✅ Linux; category glyph elsewhere |
+| Mouse: click row = copy, click header = fold, click an action / pin mode | ✅ | ✅ |
+| Open/close fade (`anim_med`) | ✅ | ✅ |
+| `:` command line (`:set`, `:w`/`:q`, `:tab`, `:tree`, `:pin`, `:delete`, `:help`) | ✅ | ✅ |
+| `:!cmd`, `:term`, `:edit`, `:gedit`, `:yank`/`:save`, interactive guard, secret/pinned confirm | ✅ — no built-in editor (`:edit builtin`) | ✅ |
+| Settings panel (`Ctrl+,`, ⚙, `:settings`) | ✅ icon + basic items in `dialog.json`; **no theming** — the host shell themes the dialog | ✅ full theme in `gui.toml` |
+| List / preview focus with vim keys (`j`/`k`, `gg`/`G`, `/`) | ✅ | ✅ |
+| Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
+| Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
+| `Ctrl+D` delete | ✅ | ✅ |
+| Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |
