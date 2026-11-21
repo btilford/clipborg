@@ -29,8 +29,10 @@ The popup closes on **Esc** (from the top level; each sub-mode's Esc only leaves
 on **Enter** (after copying), and when it **loses focus**. Pass `--no-close-on-blur` while
 debugging.
 
-**Icon and launcher.** The app icon is clipborg's head (see `assets/icons/`). It is embedded in
-the popup's header, and installed as `clipborg` in the hicolor theme. `assets/clipborg-gui.desktop`
+**Icon and launcher.** The icon is clipborg's head, in fifteen variants (see
+`assets/icons/README.md`). All are embedded; `icon = "…"` under `[theme]` (or the settings
+panel, or `:set icon=…`) picks the one in the popup's header, and line-art variants are drawn in
+the theme's accent. `assets/icons/install.sh VARIANT` installs one as the desktop app icon. `assets/clipborg-gui.desktop`
 is named after the window's Wayland app id, so docks and task switchers match the popup to it.
 
 ## Popup approach per platform
@@ -109,6 +111,7 @@ Two gpui-kit defaults would otherwise get in the way, and both are overridden:
 accent = "#ff6600"
 surface_opacity = 0.85
 backdrop = "blur"              # none | blur | mica | mica-alt
+icon = "flat"                  # header icon: shaded, flat, duotone, ink, orange, line-ink, claude-line-*, none
 
 font_mono = "JetBrains Mono"   # "monospace"/"sans-serif" are resolved through fontconfig
 
