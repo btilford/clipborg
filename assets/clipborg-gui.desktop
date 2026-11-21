@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=clipborg
+GenericName=Clipboard History
+Comment=Summon the clipborg clipboard-history popup
+# A toggle: running it again closes the open popup.
+Exec=clipborg-gui
+Icon=clipborg
+Terminal=false
+Categories=Utility;
+Keywords=clipboard;history;paste;copy;
+# The GPUI window's Wayland app id, so docks and task switchers match the window to this entry.
+StartupWMClass=clipborg-gui

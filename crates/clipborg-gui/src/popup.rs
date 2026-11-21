@@ -1963,6 +1963,8 @@ impl Render for Popup {
             .pb(px(8.))
             .border_b_1()
             .border_color(accent)
+            // The app icon, immediately left of the wordmark — the QML dialog's `brandIcon` slot.
+            .child(img(brand_icon()).size(px(t.font_size + 9.)).flex_none())
             .child(
                 div()
                     .text_color(accent)
@@ -2650,6 +2652,19 @@ impl Popup {
                     .children(bottom),
             )
     }
+}
+
+/// The flat app icon, embedded: no runtime file lookup, so it shows however clipborg-gui was
+/// installed. 64 px so it stays sharp at 2× scale in the ~22 px header slot.
+fn brand_icon() -> Arc<Image> {
+    static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/icons/hicolor/64x64/apps/clipborg.png").to_vec(),
+        ))
+    })
+    .clone()
 }
 
 /// Vim-numbered errors (`E492: …`) and failures read as errors; everything else is info.
