@@ -1,0 +1,2819 @@
+//! The popup window's view: GPUI rendering + IPC wiring over the pure [`Model`] and
+//! [`keymap`]. Layout follows the QuickShell dialog: header (wordmark · search · count),
+//! tab bar, list | preview, with sub-mode overlays drawn over the body.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clipborg_ipc::client::Client;
+use clipborg_ipc::theme::Rgb;
+use clipborg_ipc::{
+    ActionRef, ActionsResp, ConfigResp, DeleteReq, Entry, EntryReq, GetResp, InsertReq, InsertResp,
+    InspectResp, ListResp, OkResp, RegistersResp, Request,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::text::TextView;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use serde::de::DeserializeOwned;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::keymap::{self, Cmd, Focus, Key, Overlay, SettingsMode};
+use crate::model::{Model, Row, RowKind, parse_duration_secs};
+use crate::preview;
+use crate::settings;
+use crate::shell;
+
+/// What a `:!` command runs on.
+#[derive(Clone)]
+enum ShellTarget {
+    Clip(i64),
+    /// A live nvim register: no entry, just its text.
+    Register(String),
+}
+
+/// The output block over the command line. Shown, never stored: closing it discards the
+/// output unless it was `:yank`ed or `:save`d first.
+struct ShellView {
+    cmd: String,
+    /// "`%s` passed through as-is" — a likely typo for the clip, worth pointing out.
+    note: Option<String>,
+    /// `None` while running.
+    outcome: Option<shell::Outcome>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// How a command reaches the clip.
+#[derive(Clone)]
+enum Launch {
+    /// `:!` — piped, output shown in the block.
+    Pipe,
+    /// `:term` — in a terminal window; the popup closes.
+    Term,
+    /// `:edit` / `:gedit` with an external editor; the result is stored if changed.
+    /// `terminal`: `:edit`'s editor, which opens in the terminal unless it is a known
+    /// graphical one; `:gedit`'s opens directly unless it is a known terminal program.
+    Editor { terminal: bool },
+}
+
+struct PendingShell {
+    /// The command for Pipe/Term, the editor for Editor.
+    cmd: String,
+    target: ShellTarget,
+    reason: String,
+    launch: Launch,
+}
+
+/// The built-in `:edit` editor.
+struct EditView {
+    state: Entity<gpui_component::input::EditorState>,
+    filetype: Option<String>,
+    base: u64,
+    title: String,
+    /// Esc once with unsaved text arms this; Esc again discards.
+    confirm_discard: bool,
+}
+use crate::theme::{Backdrop, GuiConfig, Tokens};
+
+const PIN_MODES: [&str; 4] = ["none", "session", "until", "forever"];
+/// Rows per Page step. The list is virtualized, so this is a step size, not a measurement.
+const PAGE_ROWS: isize = 10;
+const ROW_HEIGHT: f32 = 44.0;
+const PREVIEW_LINE: f32 = 40.0;
+/// Content beyond this is cut from the preview: laying out megabytes of text to show the
+/// first screenful is the one way a picker can feel slow.
+const PREVIEW_MAX_BYTES: usize = 256 * 1024;
+
+fn hsla(c: Rgb) -> Hsla {
+    rgb(c.to_u32()).into()
+}
+
+/// Map Theme.qml's CSS-generic family names (`sans-serif`, `monospace`) to a concrete family:
+/// GPUI loads fonts by family name and does not understand the generics, so passing them
+/// through renders in whatever its fallback is. Anything else is a real family name and
+/// passes through. Resolved once per name.
+fn font_family(name: &str) -> SharedString {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, SharedString>>> = OnceLock::new();
+    let generic = matches!(
+        name,
+        "sans-serif" | "sans" | "serif" | "monospace" | "mono" | "system-ui"
+    );
+    if !generic {
+        return SharedString::from(name.to_string());
+    }
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(name.to_string())
+        .or_insert_with(|| resolve_generic(name).into())
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_generic(name: &str) -> String {
+    match name {
+        "monospace" | "mono" => "Menlo".into(),
+        _ => ".SystemUIFont".into(),
+    }
+}
+
+/// fontconfig is the authority on Linux for what `monospace` means on this machine.
+#[cfg(not(target_os = "macos"))]
+fn resolve_generic(name: &str) -> String {
+    let q = if name == "mono" {
+        "monospace"
+    } else if name == "system-ui" {
+        "sans-serif"
+    } else {
+        name
+    };
+    std::process::Command::new("fc-match")
+        .args(["-f", "%{family[0]}", q])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Push the tokens into gpui-component's global theme so its widgets (the search input,
+/// scrollbars) match the hand-drawn parts.
+pub fn apply_component_theme(t: &Tokens, cx: &mut App) {
+    // Start from gpui-component's stock palette of the same lightness, so every colour not
+    // mapped below (Markdown tables, inline code, links…) fits the bg instead of falling
+    // through to the light defaults. `change` resets the colours; the overrides follow.
+    let mode = if t.is_dark() {
+        gpui_component::ThemeMode::Dark
+    } else {
+        gpui_component::ThemeMode::Light
+    };
+    if gpui_component::Theme::global(cx).mode != mode {
+        gpui_component::Theme::change(mode, None, cx);
+    }
+    let theme = gpui_component::Theme::global_mut(cx);
+    let c = &mut theme.colors;
+    c.background = hsla(t.bg);
+    c.foreground = hsla(t.fg);
+    c.border = hsla(t.surface);
+    c.input = hsla(t.surface);
+    c.ring = hsla(t.accent);
+    c.caret = hsla(t.accent);
+    c.primary = hsla(t.accent);
+    c.selection = hsla(t.accent).opacity(0.35);
+    c.muted = hsla(t.surface);
+    c.muted_foreground = hsla(t.subtext);
+    c.popover = hsla(t.bg);
+    c.scrollbar = transparent_black();
+    c.scrollbar_thumb = hsla(t.subtext).opacity(0.5);
+    c.scrollbar_thumb_hover = hsla(t.subtext);
+    c.list = transparent_black();
+    c.list_hover = hsla(t.accent).opacity(0.08);
+    c.list_active = hsla(t.accent).opacity(0.2);
+    c.list_active_border = hsla(t.accent);
+    // Markdown preview. gpui-component's `accent` is a hover/chip fill, not our accent colour.
+    c.accent = hsla(t.accent).opacity(0.18);
+    c.accent_foreground = hsla(t.fg);
+    c.link = hsla(t.accent);
+    c.link_hover = hsla(t.accent);
+    c.link_active = hsla(t.accent);
+    c.table = transparent_black();
+    c.table_even = hsla(t.surface).opacity(0.4);
+    c.table_head = hsla(t.surface);
+    c.table_head_foreground = hsla(t.fg);
+    c.table_hover = hsla(t.accent).opacity(0.08);
+    c.table_row_border = hsla(t.subtext).opacity(0.3);
+    theme.font_family = font_family(&t.font_ui);
+    theme.mono_font_family = font_family(&t.font_mono);
+    theme.font_size = px(t.font_size);
+    theme.mono_font_size = px(t.font_size);
+    theme.radius = px(t.radius);
+    // Code blocks in the preview: the bundled dark/light syntax palette matching the bg.
+    theme.highlight_theme = if t.is_dark() {
+        gpui_component::highlighter::HighlightTheme::default_dark()
+    } else {
+        gpui_component::highlighter::HighlightTheme::default_light()
+    };
+    // Root (gpui-kit's window root) paints `tokens.background` OPAQUE under everything,
+    // which would defeat `surface_opacity`; the frame draws its own translucent surface, so
+    // the root's must be clear. Tokens are rebuilt from the colours set above first — editing
+    // `colors` alone leaves the tokens, which most widgets read, on the stock theme.
+    theme.colors.window_border = transparent_black();
+    theme.tokens = (&theme.colors).into();
+    theme.tokens.background = transparent_black().into();
+    // Field edits on the global don't reach the Base layer (scrollbars) or the text-view
+    // defaults (the code-block highlighter, which captures `highlight_theme`) until this.
+    gpui_component::Theme::sync_base(cx);
+}
+
+pub struct Options {
+    pub close_on_blur: bool,
+    /// Search text to open with (`--query`).
+    pub query: Option<String>,
+    /// gui.toml — watched, and where the settings screen saves.
+    pub config_path: Option<PathBuf>,
+    /// Open straight into the settings screen (`--settings`).
+    pub open_settings: bool,
+    /// `-c` commands, run in order once the first page of history has loaded (so a `:!`
+    /// has a selected clip to run on).
+    pub commands: Vec<String>,
+}
+
+/// The window backdrop for these tokens. Mica is a Windows 11 material; elsewhere it is plain
+/// blur, so one gui.toml works on every machine.
+pub fn window_background(t: &Tokens) -> WindowBackgroundAppearance {
+    match t.effective_backdrop() {
+        None | Some(Backdrop::None) => WindowBackgroundAppearance::Transparent,
+        Some(Backdrop::Blur) => WindowBackgroundAppearance::Blurred,
+        Some(Backdrop::Mica) if cfg!(windows) => WindowBackgroundAppearance::MicaBackdrop,
+        Some(Backdrop::MicaAlt) if cfg!(windows) => WindowBackgroundAppearance::MicaAltBackdrop,
+        Some(Backdrop::Mica | Backdrop::MicaAlt) => WindowBackgroundAppearance::Blurred,
+    }
+}
+
+pub struct Popup {
+    model: Model,
+    input: Entity<InputState>,
+    focus: Focus,
+    focus_handle: FocusHandle,
+    overlay: Overlay,
+    pending_g: bool,
+    list_scroll: UniformListScrollHandle,
+    preview_scroll: ScrollHandle,
+
+    preview: Option<Entry>,
+    preview_task: Option<Task<()>>,
+    query_task: Option<Task<()>>,
+    query_seq: u64,
+
+    actions: Vec<ActionRef>,
+    actions_index: usize,
+    actions_for: i64,
+    pin_index: usize,
+    pin_for: i64,
+    duration_buf: String,
+    bulk_confirm: Vec<i64>,
+
+    config: ConfigResp,
+    gui_config: GuiConfig,
+    /// `colors.json` text as last read, `None` when the wallust source is off or unreadable.
+    palette: Option<String>,
+    /// gui.toml text as last read; the watcher reloads when it changes.
+    gui_text: Option<String>,
+    /// The config as saved, for Esc in the settings screen to revert to.
+    saved_config: GuiConfig,
+    settings_index: usize,
+    /// The rows list; the selected row is kept scrolled into view.
+    settings_scroll: ScrollHandle,
+    settings_mode: SettingsMode,
+    /// The text-field editor (a gpui-component Input: cursor, selection, paste, undo).
+    settings_input: Entity<InputState>,
+    /// The config as it was when a field edit started, for Esc to restore.
+    edit_before: Option<GuiConfig>,
+    /// The `:` command line is open.
+    cmdline: bool,
+    command_buf: String,
+    /// This session's commands, for ↑/↓.
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    /// What was typed before ↑ started walking the history.
+    history_draft: String,
+    shell: Option<ShellView>,
+    history_loaded: bool,
+    shell_scroll: ScrollHandle,
+    pending_shell: Option<PendingShell>,
+    editor: Option<EditView>,
+    /// Text fetched for `:edit`, waiting for `render` (which has the window) to mount it.
+    editor_pending: Option<(Option<Entry>, String)>,
+    /// Panel-local message: a rejected value, an unknown command, unsaved-changes warnings.
+    settings_msg: Option<SharedString>,
+    /// What the window was last told; `render` re-applies when the tokens disagree.
+    applied_background: WindowBackgroundAppearance,
+    pub tokens: Tokens,
+    status: Option<SharedString>,
+    was_active: bool,
+    opts: Options,
+}
+
+impl Popup {
+    pub fn new(
+        gui_config: GuiConfig,
+        opts: Options,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint(&Model::new(), false)));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _window, cx| {
+            if let InputEvent::Change = ev {
+                this.schedule_query(Duration::from_millis(60), cx);
+            }
+        })
+        .detach();
+
+        let settings_input = cx.new(|cx| InputState::new(window, cx));
+        // Values preview while typed: every time the text parses, the popup repaints with it.
+        // Not the palette path, where a half-typed path would flip the theme to the fallback
+        // palette on each keystroke.
+        cx.subscribe_in(
+            &settings_input,
+            window,
+            |this, input, ev: &InputEvent, _window, cx| {
+                if let InputEvent::Change = ev
+                    && this.settings_mode == SettingsMode::Edit
+                {
+                    let field = settings::FIELDS[this.settings_index];
+                    let text = input.read(cx).value().to_string();
+                    if field != settings::Field::PalettePath
+                        && let Some(base) = this.edit_before.clone()
+                    {
+                        let mut cfg = base;
+                        if field.set_text(&mut cfg, &text).is_ok() {
+                            this.gui_config = cfg;
+                            this.retheme(cx);
+                        }
+                    }
+                }
+            },
+        )
+        .detach();
+
+        let palette = gui_config
+            .wallust_source()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let tokens = gui_config.tokens(palette.as_deref(), &ConfigResp::default().theme);
+
+        let mut this = Self {
+            model: Model::new(),
+            input,
+            focus: Focus::Filter,
+            focus_handle: cx.focus_handle(),
+            overlay: Overlay::None,
+            pending_g: false,
+            list_scroll: UniformListScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            preview: None,
+            preview_task: None,
+            query_task: None,
+            query_seq: 0,
+            actions: Vec::new(),
+            actions_index: 0,
+            actions_for: -1,
+            pin_index: 0,
+            pin_for: -1,
+            duration_buf: String::new(),
+            bulk_confirm: Vec::new(),
+            config: ConfigResp::default(),
+            saved_config: gui_config.clone(),
+            gui_text: opts
+                .config_path
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(p).ok()),
+            settings_index: 0,
+            settings_scroll: ScrollHandle::new(),
+            settings_mode: SettingsMode::Normal,
+            settings_input,
+            edit_before: None,
+            cmdline: false,
+            command_buf: String::new(),
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
+            shell: None,
+            history_loaded: false,
+            shell_scroll: ScrollHandle::new(),
+            pending_shell: None,
+            editor: None,
+            editor_pending: None,
+            settings_msg: None,
+            applied_background: window_background(&tokens),
+            gui_config,
+            palette,
+            tokens,
+            status: None,
+            was_active: false,
+            opts,
+        };
+        apply_component_theme(&this.tokens, cx);
+
+        // Capabilities first (they gate tabs and keys), then the first page of history.
+        this.request(Request::Config, cx, |this, cfg: ConfigResp, cx| {
+            this.model.apply_features(&cfg);
+            this.config = cfg;
+            this.retheme(cx);
+        });
+        this.schedule_query(Duration::ZERO, cx);
+        this.watch_daemon(cx);
+        this.watch_files(cx);
+        if this.opts.open_settings {
+            this.open_settings();
+        }
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active && this.opts.close_on_blur {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        if let Some(q) = this.opts.query.clone() {
+            this.input.update(cx, |s, cx| s.set_value(q, window, cx));
+        }
+        this.input.update(cx, |s, cx| s.focus(window, cx));
+        this
+    }
+
+    // ---- IPC ----------------------------------------------------------------------------
+
+    /// One request on its own connection, off the main thread. Errors land in the status
+    /// line — the most likely one is "daemon not running", and the user should see it.
+    fn request<T: DeserializeOwned + Send + 'static>(
+        &mut self,
+        req: Request,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { call::<T>(&req) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(v) => done(this, v, cx),
+                    Err(e) => this.status = Some(format!("{e:#}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_query(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.query_seq += 1;
+        let seq = self.query_seq;
+        self.query_task = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let _ = this.update(cx, |this, cx| this.run_query(seq, cx));
+        }));
+    }
+
+    fn run_query(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let req = self.model.query(&text);
+        if matches!(req, Request::Registers) {
+            self.request(req, cx, move |this, r: RegistersResp, cx| {
+                if seq == this.query_seq {
+                    this.model.set_registers(r.registers);
+                    this.after_rows_changed(cx);
+                }
+            });
+        } else {
+            self.request(req, cx, move |this, r: ListResp, cx| {
+                // A slow answer to a query the user has since typed past is dropped.
+                if seq == this.query_seq {
+                    this.status = None;
+                    this.history_loaded = true;
+                    this.model.set_entries(r.entries);
+                    this.after_rows_changed(cx);
+                }
+            });
+        }
+    }
+
+    fn requery(&mut self, cx: &mut Context<Self>) {
+        self.schedule_query(Duration::ZERO, cx);
+    }
+
+    /// The `subscribe` feed: requery whenever the daemon says the db changed. Reconnects
+    /// once a second while the daemon is down.
+    fn watch_daemon(&mut self, cx: &mut Context<Self>) {
+        type Feed = Box<dyn Iterator<Item = clipborg_ipc::Event> + Send>;
+        cx.spawn(async move |this, cx| {
+            let mut feed: Option<Feed> = None;
+            loop {
+                let bg = cx.background_executor().clone();
+                let (next_feed, event) = bg
+                    .spawn(async move {
+                        let mut f = match feed {
+                            Some(f) => f,
+                            None => match Client::connect().and_then(Client::subscribe) {
+                                Ok(i) => Box::new(i) as Feed,
+                                Err(_) => {
+                                    std::thread::sleep(Duration::from_secs(1));
+                                    return (None, None);
+                                }
+                            },
+                        };
+                        let ev = f.next();
+                        (ev.as_ref().map(|_| f), ev)
+                    })
+                    .await;
+                feed = next_feed;
+                if event.is_some() && this.update(cx, |this, cx| this.requery(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Poll gui.toml and `colors.json`, and repaint when either changes. Polling rather than
+    /// inotify: both files are tiny, wallust replaces its file by rename (which a naive watch
+    /// on the inode misses), editors do the same on save, and this works unchanged on macOS.
+    /// The palette path is re-read from the config each tick, so turning wallust on, or
+    /// pointing it elsewhere, takes effect live too.
+    fn watch_files(&mut self, cx: &mut Context<Self>) {
+        let config_path = self.opts.config_path.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let Ok(palette_path) = this.update(cx, |this, _| this.gui_config.wallust_source())
+                else {
+                    return;
+                };
+                let cp = config_path.clone();
+                let (gui_text, palette) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let read =
+                            |p: Option<PathBuf>| p.and_then(|p| std::fs::read_to_string(p).ok());
+                        (read(cp), read(palette_path))
+                    })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    if gui_text != this.gui_text {
+                        this.gui_text = gui_text;
+                        changed |= this.reload_config();
+                    }
+                    if palette != this.palette {
+                        this.palette = palette;
+                        changed = true;
+                    }
+                    if changed {
+                        this.retheme(cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Re-parse gui.toml after it changed on disk. A broken file keeps the last good config
+    /// and says why, rather than snapping the popup back to defaults mid-edit.
+    fn reload_config(&mut self) -> bool {
+        let parsed = match &self.gui_text {
+            Some(text) => toml::from_str::<GuiConfig>(text).map_err(|e| e.to_string()),
+            None => Ok(GuiConfig::default()),
+        };
+        match parsed {
+            Ok(cfg) => {
+                self.status = None;
+                self.saved_config = cfg.clone();
+                // Don't yank values out from under an open settings screen.
+                if self.overlay != Overlay::Settings {
+                    self.gui_config = cfg;
+                }
+                true
+            }
+            Err(e) => {
+                self.status = Some(format!("gui.toml: {e}").into());
+                false
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.saved_config = self.gui_config.clone();
+        self.settings_index = 0;
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        self.settings_mode = SettingsMode::Normal;
+        self.settings_msg = None;
+        self.overlay = Overlay::Settings;
+    }
+
+    fn settings_dirty(&self) -> bool {
+        self.gui_config != self.saved_config
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Overlay::None;
+        self.settings_mode = SettingsMode::Normal;
+        self.settings_msg = None;
+        // Back to wherever the user was before the panel took the keys.
+        self.set_focus(self.focus, window, cx);
+    }
+
+    fn start_field_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = settings::FIELDS[self.settings_index];
+        let text = field.edit_text(&self.gui_config, &self.tokens);
+        self.edit_before = Some(self.gui_config.clone());
+        self.settings_mode = SettingsMode::Edit;
+        self.settings_msg = None;
+        self.settings_input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    fn finish_field_edit(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let field = settings::FIELDS[self.settings_index];
+        let base = self
+            .edit_before
+            .take()
+            .unwrap_or_else(|| self.gui_config.clone());
+        if commit {
+            let text = self.settings_input.read(cx).value().to_string();
+            let mut cfg = base.clone();
+            if let Err(e) = field.set_text(&mut cfg, &text) {
+                // Stay in the editor so the value can be fixed.
+                self.edit_before = Some(base);
+                self.settings_msg = Some(e.into());
+                return;
+            }
+            self.gui_config = cfg;
+        } else {
+            self.gui_config = base;
+        }
+        self.settings_mode = SettingsMode::Normal;
+        self.retheme(cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// A message for whichever place the command was typed: the settings panel's bottom line,
+    /// or the popup's status line.
+    fn say(&mut self, msg: impl Into<SharedString>) {
+        if self.overlay == Overlay::Settings {
+            self.settings_msg = Some(msg.into());
+        } else {
+            self.status = Some(msg.into());
+        }
+    }
+
+    fn history_step(&mut self, dir: i32) {
+        if self.history.is_empty() {
+            return;
+        }
+        let last = self.history.len() - 1;
+        let next = match (self.history_pos, dir < 0) {
+            (None, true) => {
+                self.history_draft = self.command_buf.clone();
+                Some(last)
+            }
+            (None, false) => None,
+            (Some(p), true) => Some(p.saturating_sub(1)),
+            (Some(p), false) if p >= last => None,
+            (Some(p), false) => Some(p + 1),
+        };
+        self.history_pos = next;
+        self.command_buf = match next {
+            Some(p) => self.history[p].clone(),
+            None => self.history_draft.clone(),
+        };
+    }
+
+    /// Run the `:` line. The same commands work in the main popup and in the settings panel;
+    /// only `:q` & co. mean different things — close the panel there, the popup here.
+    fn run_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::command::{self, Command, Pin, SetAction};
+        let line = std::mem::take(&mut self.command_buf);
+        self.cmdline = false;
+        self.history_pos = None;
+        if !line.trim().is_empty() && self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+        }
+        let in_settings = self.overlay == Overlay::Settings;
+        let leave = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if in_settings {
+                this.close_settings(window, cx);
+            } else {
+                cx.quit();
+            }
+        };
+        self.status = None;
+        let cmd = match command::parse(&line) {
+            Ok(c) => c,
+            Err(e) if e.is_empty() => return,
+            Err(e) => return self.say(e),
+        };
+        match cmd {
+            Command::Write => {
+                self.save_settings();
+            }
+            Command::WriteQuit => {
+                if self.save_settings() {
+                    leave(self, window, cx);
+                }
+            }
+            Command::Quit if self.settings_dirty() => {
+                self.say("E37: No write since last change (add ! to override)");
+            }
+            Command::Quit => leave(self, window, cx),
+            Command::ForceQuit => {
+                self.gui_config = self.saved_config.clone();
+                self.retheme(cx);
+                leave(self, window, cx);
+            }
+            Command::Set(op) => {
+                let f = op.field;
+                let name = command::option_name(f);
+                let result = match op.action {
+                    SetAction::Show => {
+                        let v = f.display(&self.gui_config, &self.tokens, &self.config.theme);
+                        return self.say(format!("{name}={v}"));
+                    }
+                    SetAction::Reset => {
+                        f.reset(&mut self.gui_config);
+                        Ok(())
+                    }
+                    SetAction::Assign(v) => f.set_text(&mut self.gui_config, &v),
+                    SetAction::Add(n) => {
+                        let cur: f32 = f
+                            .edit_text(&self.gui_config, &self.tokens)
+                            .parse()
+                            .unwrap_or(0.0);
+                        let v = ((cur + n) * 100.0).round() / 100.0;
+                        f.set_text(&mut self.gui_config, &v.to_string())
+                    }
+                    SetAction::Switch(to) => {
+                        let on = to.unwrap_or_else(|| !self.switch_is_on(f));
+                        f.set_text(&mut self.gui_config, if on { "on" } else { "off" })
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        self.retheme(cx);
+                        let v = f.display(&self.gui_config, &self.tokens, &self.config.theme);
+                        let hint = if self.settings_dirty() {
+                            "  [+] :w to save"
+                        } else {
+                            ""
+                        };
+                        self.say(format!("{name}={v}{hint}"));
+                    }
+                    Err(e) => self.say(format!("E474: {e}")),
+                }
+            }
+            Command::Settings => self.open_settings(),
+            Command::Tab(name) => {
+                let i = match name.parse::<usize>() {
+                    Ok(n) if n >= 1 => Some(n - 1),
+                    _ => self.model.tabs.iter().position(|t| t.label == name),
+                };
+                match i {
+                    Some(i) if i < self.model.tabs.len() => {
+                        let changed = self.model.switch_tab(i);
+                        self.tab_changed(changed, cx);
+                    }
+                    _ => {
+                        let names: Vec<&str> = self.model.tabs.iter().map(|t| t.label).collect();
+                        self.say(format!("E474: no tab {name} ({})", names.join(", ")));
+                    }
+                }
+            }
+            Command::Tree => {
+                self.model.toggle_tree();
+                self.refresh_hint(window, cx);
+                self.requery(cx);
+            }
+            Command::Pin(pin) => {
+                let Some(id) = self.model.current_clip().map(|e| e.id) else {
+                    return self.say("E35: no clip selected");
+                };
+                if !self.config.feature("pinning") {
+                    return self.say("pinning is disabled in clipborg's config");
+                }
+                let mut req = EntryReq::id(id);
+                match pin {
+                    Pin::Mode(m) => req.pin_mode = Some(m.into()),
+                    Pin::UntilSecs(secs) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        req.pin_mode = Some("until".into());
+                        req.expires_at = Some(now + secs);
+                    }
+                }
+                self.request(Request::Pin(req), cx, |this, _: OkResp, cx| {
+                    this.requery(cx)
+                });
+            }
+            Command::Delete => {
+                if let Some(id) = self.model.current_clip().map(|e| e.id) {
+                    self.delete(
+                        DeleteReq {
+                            ids: vec![id],
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                } else {
+                    self.say("E35: no clip selected");
+                }
+            }
+            Command::Help => self.say(command::help()),
+            Command::Shell(cmd) => self.shell_command(cmd, cx),
+            Command::Yank => self.yank_output(cx),
+            Command::SaveOutput => self.save_output(cx),
+            Command::Term(cmd) => self.launch(cmd, Launch::Term, cx),
+            Command::Edit(editor) => {
+                let editor = editor
+                    .or_else(|| nonblank(&self.gui_config.commands.editor))
+                    .or_else(|| {
+                        std::env::var("EDITOR")
+                            .ok()
+                            .filter(|v| !v.trim().is_empty())
+                    });
+                match editor {
+                    Some(ed) if ed != "builtin" => {
+                        self.launch(ed, Launch::Editor { terminal: true }, cx)
+                    }
+                    _ => {
+                        self.close_shell();
+                        self.open_editor(cx);
+                    }
+                }
+            }
+            Command::GEdit(editor) => {
+                match editor.or_else(|| nonblank(&self.gui_config.commands.gui_editor)) {
+                    Some(ed) => self.launch(ed, Launch::Editor { terminal: false }, cx),
+                    None => self.say(
+                        "E: no graphical editor — set [commands] gui_editor in gui.toml (e.g. \"idea\"), or :gedit EDITOR",
+                    ),
+                }
+            }
+        }
+        // While an output block is showing, the command line under it stays open (it is what
+        // Esc closes, discarding the output) — unless a confirm prompt has the keys.
+        if self.shell.is_some() && self.overlay != Overlay::ShellConfirm {
+            self.cmdline = true;
+        }
+    }
+
+    /// `:!cmd`: check the clip first (pinned, or credential-shaped → y/N), then run.
+    /// The terminal emulator argv prefix: gui.toml, then the daemon's `terminal`, then
+    /// `$TERMINAL`, then ghostty — the daemon's own chain, so actions and `:term` agree.
+    fn terminal_argv(&self) -> Vec<String> {
+        let t = self
+            .gui_config
+            .commands
+            .terminal
+            .clone()
+            .or_else(|| self.config.terminal.clone())
+            .or_else(|| std::env::var("TERMINAL").ok().filter(|t| !t.is_empty()))
+            .unwrap_or_else(|| "ghostty".into());
+        let mut argv: Vec<String> = t.split_whitespace().map(String::from).collect();
+        argv.push("-e".into());
+        argv
+    }
+
+    fn shell_command(&mut self, cmd: String, cx: &mut Context<Self>) {
+        // The command line stays open under the output, vim style.
+        self.cmdline = true;
+        // A program that needs a terminal would hang on our pipes until the timeout.
+        if let Some(prog) = shell::interactive_program(&cmd) {
+            return self.say(format!(
+                "E: {prog} needs a terminal — :term {cmd}{}",
+                if shell::is_terminal_editor(prog) {
+                    format!("  or :edit {prog}")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        self.launch(cmd, Launch::Pipe, cx);
+    }
+
+    /// Check the selected clip (pinned, credential-shaped → y-only confirm), then launch.
+    fn launch(&mut self, cmd: String, launch: Launch, cx: &mut Context<Self>) {
+        let (target, pinned) = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Clip(e)) => (ShellTarget::Clip(e.id), e.pin_mode != "none"),
+            Some(RowKind::Register(r)) => (ShellTarget::Register(r.content.clone()), false),
+            _ => return self.say("E35: no clip selected"),
+        };
+        let ShellTarget::Clip(id) = target else {
+            return self.start_launch_cx(
+                PendingShell {
+                    cmd,
+                    target,
+                    reason: String::new(),
+                    launch,
+                },
+                cx,
+            );
+        };
+        let check = cx
+            .background_executor()
+            .spawn(async move { call::<InspectResp>(&Request::Inspect(EntryReq::id(id))) });
+        cx.spawn(async move |this, cx| {
+            let res = check.await;
+            let _ = this.update(cx, |this, cx| {
+                let reason = match (&res, pinned) {
+                    (Ok(InspectResp { secret: Some(rule) }), _) => {
+                        Some(format!("looks like a credential ({rule})"))
+                    }
+                    (_, true) => Some("is pinned".to_string()),
+                    // A daemon too old to answer, or not answering: assume the worst.
+                    (Err(_), _) => Some("couldn't be checked for secrets".to_string()),
+                    _ => None,
+                };
+                match reason {
+                    Some(reason) => {
+                        // The confirm owns the keyboard; the command line comes back after.
+                        this.cmdline = false;
+                        this.pending_shell = Some(PendingShell {
+                            cmd,
+                            target,
+                            reason,
+                            launch,
+                        });
+                        this.overlay = Overlay::ShellConfirm;
+                    }
+                    None => this.start_launch_cx(
+                        PendingShell {
+                            cmd,
+                            target,
+                            reason: String::new(),
+                            launch,
+                        },
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_launch_cx(&mut self, p: PendingShell, cx: &mut Context<Self>) {
+        match p.launch {
+            Launch::Pipe => self.start_shell(p.cmd, p.target, cx),
+            Launch::Term => self.start_external(p.cmd, p.target, None, cx),
+            Launch::Editor { terminal } => self.start_external(p.cmd, p.target, Some(terminal), cx),
+        }
+    }
+
+    /// The clip's full entry and text, off the main thread.
+    fn fetch_target(target: ShellTarget) -> Result<(Option<Entry>, Option<String>), String> {
+        match target {
+            ShellTarget::Clip(id) => call::<GetResp>(&Request::Get(EntryReq::id(id)))
+                .map(|r| {
+                    let c = r.entry.content.clone();
+                    (Some(r.entry), c)
+                })
+                .map_err(|e| format!("{e:#}")),
+            ShellTarget::Register(text) => Ok((None, Some(text))),
+        }
+    }
+
+    /// `:term cmd` (`editor` = None) or `:edit` / `:gedit` (`editor` = `Some(terminal)`, see
+    /// [`Launch::Editor`]; `cmd` is the editor): launch detached and close the popup, which
+    /// would lose focus to it anyway. The temp file is handed over — the terminal script or
+    /// the `--store-edit` helper removes it.
+    fn start_external(
+        &mut self,
+        cmd: String,
+        target: ShellTarget,
+        editor: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = editor.is_some();
+        let terminal = self.terminal_argv();
+        let exe = std::env::current_exe().map(|p| p.display().to_string());
+        let task = cx.background_executor().spawn(async move {
+            let (entry, content) = Self::fetch_target(target)?;
+            if edit && entry.as_ref().is_some_and(|e| e.kind == "image") {
+                return Err("E: an image clip can't be edited as text".to_string());
+            }
+            let ext = match (&entry, &content) {
+                (Some(e), Some(c)) => shell::extension(e, c),
+                _ => "txt",
+            };
+            let image = entry
+                .as_ref()
+                .filter(|e| e.kind == "image")
+                .and_then(|e| e.image_path.clone())
+                .map(PathBuf::from);
+            let needs_file = edit || shell::wants_file(&cmd);
+            let tmp: Option<PathBuf> = match (needs_file, &image, &content) {
+                (false, _, _) => None,
+                (true, Some(_), _) => None,
+                (true, None, Some(c)) => Some(
+                    shell::TempClip::write(c, ext)
+                        .map_err(|e| format!("writing the clip to a temp file: {e}"))?
+                        .keep(),
+                ),
+                (true, None, None) => return Err("this clip has no text or file for %".into()),
+            };
+            let file = tmp.clone().or(image);
+            let env = entry
+                .as_ref()
+                .map(|e| shell::env_for(e, file.as_deref()))
+                .unwrap_or_default();
+            let argv: Vec<String> = if edit {
+                let file = file.expect("edit always has a file");
+                let exe = exe.map_err(|e| format!("locating clipborg-gui: {e}"))?;
+                let mut store = vec![
+                    exe,
+                    "--store-edit".into(),
+                    file.display().to_string(),
+                    "--hash".into(),
+                    shell::content_hash(content.as_deref().unwrap_or("")).to_string(),
+                ];
+                if let Some(ft) = entry.as_ref().and_then(|e| e.filetype.clone()) {
+                    store.extend(["--filetype".into(), ft]);
+                }
+                let script = format!(
+                    "{}{}",
+                    shell::exports(&env),
+                    shell::edit_script(&cmd, &file, &store)
+                );
+                // `:edit` is for terminal editors: any program not known to be graphical
+                // gets a terminal (`emacsclient -t`, `vis`, … aren't in the guard's list).
+                let in_terminal = shell::needs_terminal(&cmd)
+                    || (editor == Some(true) && !shell::is_gui_editor(&cmd));
+                if in_terminal {
+                    terminal
+                        .into_iter()
+                        .chain(["sh".into(), "-c".into(), script])
+                        .collect()
+                } else {
+                    vec!["sh".into(), "-c".into(), script]
+                }
+            } else {
+                let quoted = file
+                    .as_ref()
+                    .map(|f| shell::quote(&f.display().to_string()));
+                let line = shell::expand(&cmd, quoted.as_deref().unwrap_or(""));
+                let script = shell::term_script(&env, &line, tmp.as_deref());
+                terminal
+                    .into_iter()
+                    .chain(["sh".into(), "-c".into(), script])
+                    .collect()
+            };
+            shell::spawn_detached(&argv).map_err(|e| {
+                // Nothing will clean the handed-over file up now.
+                if let Some(t) = &tmp {
+                    let _ = std::fs::remove_file(t);
+                }
+                format!("launching {}: {e}", argv[0])
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    this.say(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `:edit` — the clip in the popup's own code editor.
+    fn open_editor(&mut self, cx: &mut Context<Self>) {
+        let target = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Clip(e)) if e.kind == "image" => {
+                return self.say("E: an image clip can't be edited as text");
+            }
+            Some(RowKind::Clip(e)) => ShellTarget::Clip(e.id),
+            Some(RowKind::Register(r)) => ShellTarget::Register(r.content.clone()),
+            _ => return self.say("E35: no clip selected"),
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { Self::fetch_target(target) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((entry, content)) => {
+                        this.editor_pending = Some((entry, content.unwrap_or_default()))
+                    }
+                    Err(e) => this.say(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Builds the editor once the text has arrived; needs the window, so `render` calls it.
+    fn mount_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((entry, text)) = self.editor_pending.take() else {
+            return;
+        };
+        let lang = match entry.as_ref().map(|e| preview::classify(e, &text)) {
+            Some(preview::Kind::Code(l)) if !l.is_empty() => l,
+            Some(preview::Kind::Markdown) => "markdown".into(),
+            _ => "text".into(),
+        };
+        let base = shell::content_hash(&text);
+        let state = cx.new(|cx| {
+            gpui_component::input::EditorState::new(window, cx)
+                .language(lang.clone())
+                .soft_wrap(true)
+        });
+        state.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        let title = match &entry {
+            Some(e) => format!("clip {}  ·  {}", e.id, lang),
+            None => format!("register  ·  {lang}"),
+        };
+        self.editor = Some(EditView {
+            state,
+            filetype: entry.and_then(|e| e.filetype),
+            base,
+            title,
+            confirm_discard: false,
+        });
+        self.cmdline = false;
+        self.overlay = Overlay::Editor;
+    }
+
+    fn editor_text(&self, cx: &App) -> Option<String> {
+        self.editor
+            .as_ref()
+            .map(|v| v.state.read(cx).value().to_string())
+    }
+
+    fn editor_dirty(&self, cx: &App) -> bool {
+        match (&self.editor, self.editor_text(cx)) {
+            (Some(v), Some(t)) => shell::content_hash(&t) != v.base,
+            _ => false,
+        }
+    }
+
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor = None;
+        self.overlay = Overlay::None;
+        self.set_focus(self.focus, window, cx);
+    }
+
+    /// Ctrl-S in the editor: store the text as a new clip (the original is left as it was —
+    /// history is append-only), through the daemon's `insert` and its credential filter.
+    fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor_dirty(cx) {
+            self.say("unchanged, nothing saved");
+            return self.close_editor(window, cx);
+        }
+        let text = self.editor_text(cx).unwrap_or_default();
+        let filetype = self.editor.as_ref().and_then(|v| v.filetype.clone());
+        let req = Request::Insert(InsertReq {
+            text,
+            source: Some("gui-edit".into()),
+            filetype,
+        });
+        self.close_editor(window, cx);
+        self.request(req, cx, |this, r: InsertResp, cx| {
+            match (r.entry_id, r.skipped) {
+                (Some(id), _) => this.say(format!("saved as clip {id}")),
+                (_, Some(why)) => this.say(format!("not saved: {why}")),
+                _ => this.say("not saved"),
+            }
+            this.requery(cx);
+        });
+    }
+
+    fn start_shell(&mut self, cmd: String, target: ShellTarget, cx: &mut Context<Self>) {
+        if let Some(old) = &self.shell {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shell = Some(ShellView {
+            note: shell::stuck_percent(&cmd)
+                .map(|t| format!("{t} passed through as-is — % alone is the clip")),
+            cmd: cmd.clone(),
+            outcome: None,
+            cancel: cancel.clone(),
+        });
+        self.cmdline = true;
+        self.shell_scroll.set_offset(point(px(0.), px(0.)));
+        let run_cancel = cancel.clone();
+        let task = cx.background_executor().spawn(async move {
+            let failed = |msg: String| shell::Outcome {
+                stdout: String::new(),
+                stderr: String::new(),
+                status: shell::Status::Failed(msg),
+                truncated: false,
+            };
+            // The full entry: list rows carry no content.
+            let (entry, content) = match target {
+                ShellTarget::Clip(id) => match call::<GetResp>(&Request::Get(EntryReq::id(id))) {
+                    Ok(r) => {
+                        let c = r.entry.content.clone();
+                        (Some(r.entry), c)
+                    }
+                    Err(e) => return failed(format!("{e:#}")),
+                },
+                ShellTarget::Register(text) => (None, Some(text)),
+            };
+            // Held until the command exits; dropping it deletes the temp file.
+            let mut _tmp = None;
+            let file: Option<PathBuf> = if shell::wants_file(&cmd) {
+                match (&entry, &content) {
+                    (Some(e), _) if e.kind == "image" && e.image_path.is_some() => {
+                        e.image_path.as_ref().map(PathBuf::from)
+                    }
+                    (_, Some(c)) => {
+                        let ext = entry
+                            .as_ref()
+                            .map(|e| shell::extension(e, c))
+                            .unwrap_or("txt");
+                        match shell::TempClip::write(c, ext) {
+                            Ok(t) => {
+                                let p = t.path().to_path_buf();
+                                _tmp = Some(t);
+                                Some(p)
+                            }
+                            Err(e) => {
+                                return failed(format!("writing the clip to a temp file: {e}"));
+                            }
+                        }
+                    }
+                    _ => return failed("this clip has no text or file for %".into()),
+                }
+            } else {
+                None
+            };
+            let quoted = file
+                .as_ref()
+                .map(|f| shell::quote(&f.display().to_string()));
+            let line = shell::expand(&cmd, quoted.as_deref().unwrap_or(""));
+            let env = entry
+                .as_ref()
+                .map(|e| shell::env_for(e, file.as_deref()))
+                .unwrap_or_default();
+            shell::run(&line, &env, content, run_cancel, shell::TIMEOUT)
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // Only if this run's block is still the one showing; a closed block (Esc)
+                // means the output is discarded unread.
+                if let Some(view) = this.shell.as_mut()
+                    && Arc::ptr_eq(&view.cancel, &cancel)
+                {
+                    view.outcome = Some(outcome);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn shell_output(&self) -> Option<&shell::Outcome> {
+        self.shell.as_ref().and_then(|v| v.outcome.as_ref())
+    }
+
+    fn close_shell(&mut self) {
+        if let Some(v) = self.shell.take() {
+            v.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `:yank` / Ctrl-Y. Puts the output on the clipboard — where the daemon captures it like
+    /// any other copy, through the same credential filter.
+    fn yank_output(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .shell_output()
+            .map(|o| o.stdout.clone())
+            .filter(|t| !t.is_empty())
+        else {
+            return self.say("E353: Nothing to yank");
+        };
+        let lines = text.lines().count();
+        self.request(Request::CopyText { text }, cx, move |this, _: OkResp, _| {
+            this.say(format!(
+                "{lines} line{} yanked",
+                if lines == 1 { "" } else { "s" }
+            ));
+        });
+    }
+
+    /// `:save` / Ctrl-S. Stores the output as a clip; the daemon refuses a credential, by name.
+    fn save_output(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .shell_output()
+            .map(|o| o.stdout.clone())
+            .filter(|t| !t.trim().is_empty())
+        else {
+            return self.say("E353: Nothing to save");
+        };
+        let req = Request::Insert(InsertReq {
+            text,
+            source: Some("gui-command".into()),
+            filetype: None,
+        });
+        self.request(req, cx, |this, r: InsertResp, cx| {
+            match (r.entry_id, r.skipped) {
+                (Some(id), _) => this.say(format!("saved as clip {id}")),
+                (_, Some(why)) => this.say(format!("not saved: {why}")),
+                _ => this.say("not saved"),
+            }
+            this.requery(cx);
+        });
+    }
+
+    /// The effective state of a switch, for `:set opt!` to toggle.
+    fn switch_is_on(&self, f: settings::Field) -> bool {
+        let w = &self.gui_config.wallust;
+        match f {
+            settings::Field::Wallust => self.gui_config.wallust_source().is_some(),
+            settings::Field::WarmBase => w.warm_base.unwrap_or(self.config.theme.warm_base),
+            settings::Field::PinAccent => w.pin_accent.unwrap_or(self.config.theme.pin_accent),
+            _ => false,
+        }
+    }
+
+    /// Write gui.toml. Returns whether it worked; the panel stays open either way.
+    fn save_settings(&mut self) -> bool {
+        let Some(path) = self.opts.config_path.clone() else {
+            self.say("no gui.toml path to save to");
+            return false;
+        };
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        match settings::write(&self.gui_config, &existing).and_then(|text| {
+            settings::save(&path, &text)?;
+            Ok(text)
+        }) {
+            Ok(text) => {
+                self.gui_text = Some(text);
+                self.saved_config = self.gui_config.clone();
+                self.say(format!("\"{}\" written", path.display()));
+                true
+            }
+            Err(e) => {
+                self.say(format!("{e:#}"));
+                false
+            }
+        }
+    }
+
+    fn retheme(&mut self, cx: &mut Context<Self>) {
+        self.tokens = self
+            .gui_config
+            .tokens(self.palette.as_deref(), &self.config.theme);
+        apply_component_theme(&self.tokens, cx);
+        cx.refresh_windows();
+    }
+
+    // ---- selection + preview --------------------------------------------------------------
+
+    fn after_rows_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.model.cursor {
+            self.list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        self.load_preview(cx);
+        cx.notify();
+    }
+
+    /// Debounced `get` for the selected clip. Register rows already carry their content.
+    fn load_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.model.current().cloned() else {
+            self.preview = None;
+            self.preview_task = None;
+            return;
+        };
+        let RowKind::Clip(e) = &row.kind else {
+            self.preview_task = None;
+            return;
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.id == e.id && p.modified_at == e.modified_at)
+        {
+            return;
+        }
+        let id = e.id;
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { call::<GetResp>(&Request::Get(EntryReq::id(id))) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // late response after the selection moved on — drop it
+                if this.model.current_clip().map(|e| e.id) == Some(id) {
+                    if let Ok(r) = res {
+                        this.preview = Some(r.entry);
+                        this.preview_scroll.set_offset(point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn moved(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.model.cursor {
+            self.list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        self.load_preview(cx);
+        cx.notify();
+    }
+
+    fn scroll_preview(&mut self, dy: Pixels) {
+        let off = self.preview_scroll.offset();
+        let max = self.preview_scroll.max_offset();
+        let y = (off.y - dy).clamp(-max.y, px(0.));
+        self.preview_scroll.set_offset(point(off.x, y));
+    }
+
+    // ---- keys -------------------------------------------------------------------------------
+
+    /// Returns true when the key was consumed (the caller stops propagation, so the filter
+    /// input never sees it).
+    pub fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = Key {
+            key: ks.key.to_lowercase(),
+            ctrl: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+            text: ks.key_char.clone(),
+        };
+        let state = keymap::State {
+            focus: self.focus,
+            overlay: self.overlay,
+            bulk: self.model.bulk.is_some(),
+            tree: self.model.tree_mode,
+            pending_g: self.pending_g,
+            settings: self.settings_mode,
+            cmdline: self.cmdline,
+            query_empty: self.input.read(cx).value().is_empty(),
+        };
+        let Some(cmd) = keymap::map(&key, &state) else {
+            self.pending_g = false;
+            return false;
+        };
+        self.pending_g = matches!(cmd, Cmd::PendingG);
+        self.run(cmd, window, cx);
+        cx.notify();
+        true
+    }
+
+    fn set_focus(&mut self, f: Focus, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus = f;
+        match f {
+            Focus::Filter => self.input.update(cx, |s, cx| s.focus(window, cx)),
+            _ => window.focus(&self.focus_handle, cx),
+        }
+    }
+
+    fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        let pinning = self.config.feature("pinning");
+        let actions_on = self.config.feature("actions");
+        match cmd {
+            Cmd::Close => cx.quit(),
+            Cmd::Move(d) => {
+                self.model.move_by(d);
+                self.moved(cx);
+            }
+            Cmd::Page(d) => {
+                self.model.move_by(d * PAGE_ROWS);
+                self.moved(cx);
+            }
+            Cmd::Top => {
+                self.model.top();
+                self.moved(cx);
+            }
+            Cmd::Bottom => {
+                self.model.bottom();
+                self.moved(cx);
+            }
+            Cmd::PendingG | Cmd::Swallow => {}
+            Cmd::Copy => self.copy_current(cx),
+            Cmd::FocusFilter => self.set_focus(Focus::Filter, window, cx),
+            Cmd::FocusNext | Cmd::FocusPrev => {
+                let order = [Focus::Filter, Focus::List, Focus::Preview];
+                let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+                let next = if cmd == Cmd::FocusNext {
+                    (i + 1) % 3
+                } else {
+                    (i + 2) % 3
+                };
+                self.set_focus(order[next], window, cx);
+            }
+            Cmd::PreviewScroll(n) => self.scroll_preview(px(PREVIEW_LINE * n)),
+            Cmd::PreviewPage(f) => {
+                let h = self.preview_scroll.bounds().size.height;
+                self.scroll_preview(h * f);
+            }
+            Cmd::PreviewTop => self.preview_scroll.set_offset(point(px(0.), px(0.))),
+            Cmd::PreviewBottom => {
+                let max = self.preview_scroll.max_offset();
+                self.preview_scroll.set_offset(point(px(0.), -max.y));
+            }
+            Cmd::TabGoto(i) => {
+                let changed = self.model.switch_tab(i);
+                self.tab_changed(changed, cx);
+            }
+            Cmd::TabNext => {
+                let changed = self.model.next_tab();
+                self.tab_changed(changed, cx);
+            }
+            Cmd::TabPrev => {
+                let changed = self.model.prev_tab();
+                self.tab_changed(changed, cx);
+            }
+            Cmd::Collapse => {
+                self.model.collapse_or_up();
+                self.moved(cx);
+            }
+            Cmd::Expand => {
+                self.model.expand_or_into();
+                self.moved(cx);
+            }
+            Cmd::ExpandAll => {
+                self.model.expand_all();
+                self.moved(cx);
+            }
+            Cmd::CollapseAll => {
+                self.model.collapse_all();
+                self.moved(cx);
+            }
+            Cmd::ToggleTree => {
+                self.model.toggle_tree();
+                self.refresh_hint(window, cx);
+                self.requery(cx);
+            }
+            Cmd::ToggleBulk => {
+                self.model.toggle_bulk();
+                self.refresh_hint(window, cx);
+            }
+            Cmd::Delete => {
+                if let Some(id) = self.model.current_clip().map(|e| e.id) {
+                    self.delete(
+                        DeleteReq {
+                            ids: vec![id],
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+            }
+            Cmd::DeleteApp => {
+                if let Some(app) = self.model.current_clip().map(|e| e.app_class.clone())
+                    && !app.is_empty()
+                {
+                    self.delete(
+                        DeleteReq {
+                            app: Some(app),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+            }
+            Cmd::OpenPinPicker => {
+                if let Some(e) = self.model.current_clip().filter(|_| pinning) {
+                    self.pin_for = e.id;
+                    self.pin_index = PIN_MODES.iter().position(|m| *m == e.pin_mode).unwrap_or(0);
+                    self.overlay = Overlay::PinPicker;
+                }
+            }
+            Cmd::OpenActions => {
+                if let Some(id) = self
+                    .model
+                    .current_clip()
+                    .filter(|_| actions_on)
+                    .map(|e| e.id)
+                {
+                    self.actions_for = id;
+                    self.request(
+                        Request::Actions(EntryReq::id(id)),
+                        cx,
+                        |this, r: ActionsResp, _| {
+                            this.actions = r.actions;
+                            this.actions_index = 0;
+                            if !this.actions.is_empty() {
+                                this.overlay = Overlay::Actions;
+                            }
+                        },
+                    );
+                }
+            }
+            Cmd::Unported(why) => self.status = Some(why.into()),
+            Cmd::OpenSettings => self.open_settings(),
+            Cmd::SettingsEdit => self.start_field_edit(window, cx),
+            Cmd::EditCommit => self.finish_field_edit(true, window, cx),
+            Cmd::EditCancel => self.finish_field_edit(false, window, cx),
+            Cmd::SettingsLeave => {
+                if self.settings_dirty() {
+                    self.settings_msg = Some("unsaved changes  ·  :w save  ·  :q! discard".into());
+                } else {
+                    self.close_settings(window, cx);
+                }
+            }
+            Cmd::CommandStart => {
+                self.command_buf.clear();
+                self.cmdline = true;
+                self.history_pos = None;
+                self.settings_msg = None;
+                self.status = None;
+            }
+            Cmd::CommandPush(t) => self.command_buf.push_str(&t),
+            Cmd::CommandPop => {
+                // Backspace on an empty line leaves it, as in vim — and takes the output with it.
+                if self.command_buf.pop().is_none() {
+                    self.cmdline = false;
+                    self.close_shell();
+                }
+            }
+            Cmd::CommandCancel => {
+                self.command_buf.clear();
+                self.cmdline = false;
+                // Closing the command line discards the output block, unkept.
+                self.close_shell();
+            }
+            Cmd::Interrupt => match &self.shell {
+                Some(v) if v.outcome.is_none() => v.cancel.store(true, Ordering::Relaxed),
+                _ => {
+                    self.command_buf.clear();
+                    self.cmdline = false;
+                    self.close_shell();
+                }
+            },
+            Cmd::EditorSave => self.save_editor(window, cx),
+            Cmd::EditorLeave => {
+                let dirty = self.editor_dirty(cx);
+                match self.editor.as_mut() {
+                    Some(v) if dirty && !v.confirm_discard => {
+                        v.confirm_discard = true;
+                        self.say(
+                            "unsaved edits  ·  Ctrl-S save as a new clip  ·  Esc again to discard",
+                        );
+                    }
+                    _ => self.close_editor(window, cx),
+                }
+            }
+            Cmd::OutputYank => self.yank_output(cx),
+            Cmd::OutputSave => self.save_output(cx),
+            Cmd::OutputScroll(f) => {
+                let off = self.shell_scroll.offset();
+                let max = self.shell_scroll.max_offset();
+                let h = self.shell_scroll.bounds().size.height;
+                let y = (off.y - h * f).clamp(-max.y, px(0.));
+                self.shell_scroll.set_offset(point(off.x, y));
+            }
+            Cmd::CommandComplete => {
+                if let Some(done) = crate::command::complete(&self.command_buf) {
+                    self.command_buf = done;
+                }
+            }
+            Cmd::CommandHistory(d) => self.history_step(d),
+            Cmd::CommandRun => self.run_command(window, cx),
+            Cmd::SettingsAdjust(d) => {
+                let field = settings::FIELDS[self.settings_index];
+                field.adjust(&mut self.gui_config, &self.tokens, d);
+                self.retheme(cx);
+            }
+            Cmd::SettingsReset => {
+                settings::FIELDS[self.settings_index].reset(&mut self.gui_config);
+                self.retheme(cx);
+            }
+            Cmd::OverlayMove(d) => {
+                let (idx, len) = match self.overlay {
+                    Overlay::Settings => (&mut self.settings_index, settings::FIELDS.len()),
+                    Overlay::Actions => (&mut self.actions_index, self.actions.len()),
+                    Overlay::PinPicker => (&mut self.pin_index, PIN_MODES.len()),
+                    _ => return,
+                };
+                *idx = (*idx as isize + d).clamp(0, len.saturating_sub(1) as isize) as usize;
+                if self.overlay == Overlay::Settings {
+                    self.settings_scroll.scroll_to_item(self.settings_index);
+                }
+            }
+            Cmd::OverlayClose => {
+                if self.overlay == Overlay::ShellConfirm {
+                    self.pending_shell = None;
+                    self.cmdline = true;
+                    self.say("not run");
+                }
+                if self.overlay == Overlay::Settings {
+                    // Esc in settings = discard the unsaved edits.
+                    self.gui_config = self.saved_config.clone();
+                    self.retheme(cx);
+                }
+                self.overlay = Overlay::None;
+                self.bulk_confirm.clear();
+            }
+            Cmd::OverlayAccept => self.accept_overlay(cx),
+            Cmd::BulkToggle => self.model.bulk_toggle_current(),
+            Cmd::BulkAll => self.model.bulk_select_all(),
+            Cmd::BulkNone => self.model.bulk_clear(),
+            Cmd::BulkAccept => {
+                let ids: Vec<i64> = self.model.bulk.iter().flatten().copied().collect();
+                if !ids.is_empty() {
+                    self.bulk_confirm = ids;
+                    self.overlay = Overlay::BulkConfirm;
+                }
+            }
+            Cmd::DurationPush(s) => self.duration_buf.push_str(&s),
+            Cmd::DurationPop => {
+                self.duration_buf.pop();
+            }
+        }
+    }
+
+    fn tab_changed(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if changed {
+            self.preview = None;
+            self.requery(cx);
+        }
+    }
+
+    fn refresh_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = hint(&self.model, self.model.bulk.is_some());
+        self.input
+            .update(cx, |s, cx| s.set_placeholder(text, window, cx));
+    }
+
+    fn accept_overlay(&mut self, cx: &mut Context<Self>) {
+        match self.overlay {
+            Overlay::Actions => {
+                if let Some(a) = self.actions.get(self.actions_index) {
+                    let req = Request::Act(EntryReq {
+                        id: Some(self.actions_for),
+                        action: Some(a.id.clone()),
+                        ..Default::default()
+                    });
+                    // QML runAction: fire, then close the dialog. Blocking so the request is
+                    // on the wire before the process exits.
+                    self.fire_and_quit(req, cx);
+                }
+            }
+            Overlay::PinPicker => {
+                let mode = PIN_MODES[self.pin_index];
+                self.overlay = Overlay::None;
+                if mode == "until" {
+                    self.duration_buf.clear();
+                    self.overlay = Overlay::PinDuration;
+                } else {
+                    let req = Request::Pin(EntryReq {
+                        id: Some(self.pin_for),
+                        pin_mode: Some(mode.into()),
+                        ..Default::default()
+                    });
+                    self.request(req, cx, |this, _: OkResp, cx| this.requery(cx));
+                }
+            }
+            Overlay::PinDuration => {
+                // An unparseable duration keeps the prompt open, as in QML.
+                if let Some(secs) = parse_duration_secs(&self.duration_buf) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let req = Request::Pin(EntryReq {
+                        id: Some(self.pin_for),
+                        pin_mode: Some("until".into()),
+                        expires_at: Some(now + secs),
+                        ..Default::default()
+                    });
+                    self.overlay = Overlay::None;
+                    self.request(req, cx, |this, _: OkResp, cx| this.requery(cx));
+                }
+            }
+            // Enter in the settings panel edits a field; saving is `:w`. Never reached.
+            Overlay::Settings => {}
+            Overlay::BulkConfirm => {
+                let ids = std::mem::take(&mut self.bulk_confirm);
+                self.overlay = Overlay::None;
+                self.model.bulk = None;
+                self.delete(
+                    DeleteReq {
+                        ids,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+            Overlay::ShellConfirm => {
+                self.overlay = Overlay::None;
+                if let Some(p) = self.pending_shell.take() {
+                    self.start_launch_cx(p, cx);
+                }
+            }
+            // Ctrl-S saves the editor; Enter is a newline there.
+            Overlay::Editor | Overlay::None => {}
+        }
+    }
+
+    fn delete(&mut self, req: DeleteReq, cx: &mut Context<Self>) {
+        self.request(
+            Request::Delete(req),
+            cx,
+            |this, r: clipborg_ipc::DeleteResp, cx| {
+                this.status = Some(format!("deleted {}", r.deleted).into());
+                this.requery(cx);
+            },
+        );
+    }
+
+    fn fire_and_quit(&mut self, req: Request, cx: &mut Context<Self>) {
+        match call::<serde_json::Value>(&req) {
+            Ok(_) => cx.quit(),
+            Err(e) => {
+                self.overlay = Overlay::None;
+                self.status = Some(format!("{e:#}").into());
+            }
+        }
+    }
+
+    /// Enter: the same `copy` op the QML dialog sends (the daemon owns the clipboard
+    /// source, so this process may exit right after), or `copy_text` for a register.
+    fn copy_current(&mut self, cx: &mut Context<Self>) {
+        let req = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Clip(e)) => Request::Copy(EntryReq::id(e.id)),
+            Some(RowKind::Register(r)) => Request::CopyText {
+                text: r.content.clone(),
+            },
+            _ => return,
+        };
+        self.fire_and_quit(req, cx);
+    }
+}
+
+/// A gui.toml string that is actually set: `editor = ""` means unset, not "run nothing".
+fn nonblank(v: &Option<String>) -> Option<String> {
+    v.clone().filter(|s| !s.trim().is_empty())
+}
+
+fn call<T: DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
+    let mut c = Client::connect()?;
+    c.set_timeout(Some(Duration::from_secs(5)))?;
+    c.call(req)
+}
+
+/// The search field's placeholder doubles as the key hint, as in QML.
+fn hint(model: &Model, bulk: bool) -> SharedString {
+    if bulk {
+        "Bulk delete  ·  Space toggle  ·  a all  ·  A none  ·  Enter delete  ·  Esc leave".into()
+    } else if model.tab().registers {
+        "Live nvim registers  ·  Enter copies  ·  Alt+[ / Alt+] switch tab".into()
+    } else if model.tree_mode {
+        "Clipboard (tree)  ·  Alt+H/L fold  ·  Alt+R/M all  ·  Ctrl+T flat  ·  Ctrl+Shift+X bulk delete".into()
+    } else {
+        "Search  ·  Enter copies  ·  Tab list/preview  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin  ·  Ctrl+, settings".into()
+    }
+}
+
+fn fmt_ts(secs: i64) -> String {
+    if secs <= 0 {
+        return "?".into();
+    }
+    // Local time via libc: no date crate for one format string.
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r writes only into `tm`, which outlives the call.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return "?".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+fn glyph(category: &str) -> &'static str {
+    match category {
+        "url" => "🔗",
+        "color" => "🎨",
+        "email" => "✉",
+        "file-path" | "files" => "🗂",
+        "code" => "💻",
+        "image" | "image-path" => "🖼",
+        _ => "📝",
+    }
+}
+
+impl Focusable for Popup {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Popup {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.tokens.clone();
+        // Rounds the compositor blur region (and the transparent corners) to the frame.
+        window.set_client_corner_radii(Corners::all(px(t.radius)));
+        // `-c` commands, once there is a history to run them against. Here because running a
+        // command can need the window (focus, closing the panel), and render has it.
+        if self.history_loaded && !self.opts.commands.is_empty() {
+            for c in std::mem::take(&mut self.opts.commands) {
+                self.command_buf = c.trim_start_matches(':').to_string();
+                self.run_command(window, cx);
+            }
+        }
+        if self.editor_pending.is_some() {
+            self.mount_editor(window, cx);
+        }
+        // Backdrop changes (settings screen, gui.toml edits) apply live.
+        let background = window_background(&t);
+        if background != self.applied_background {
+            window.set_background_appearance(background);
+            self.applied_background = background;
+        }
+
+        let (fg, sub, accent, surface, bg) = (
+            hsla(t.fg),
+            hsla(t.subtext),
+            hsla(t.accent),
+            hsla(t.surface),
+            hsla(t.bg),
+        );
+        let mono = font_family(&t.font_mono);
+        let fs = px(t.font_size);
+
+        let count = self.model.rows.iter().filter(|r| !r.is_header()).count();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(t.pad))
+            .pb(px(8.))
+            .border_b_1()
+            .border_color(accent)
+            .child(
+                div()
+                    .text_color(accent)
+                    .font_weight(FontWeight::BOLD)
+                    .child("clipborg"),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(sub))
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&self.input).appearance(false).cleanable(false)),
+            )
+            .child(div().text_size(fs - px(2.)).text_color(sub).child(format!(
+                "{count} {}",
+                if count == 1 { "result" } else { "results" }
+            )))
+            // The way into settings for a mouse, and a reminder of the key for everyone else.
+            .child(
+                div()
+                    .id("settings")
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(if self.overlay == Overlay::Settings {
+                        accent
+                    } else {
+                        sub
+                    })
+                    .hover(|d| d.text_color(accent).bg(accent.opacity(0.12)))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Settings  (Ctrl+,)")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.overlay == Overlay::None {
+                            this.open_settings();
+                            cx.notify();
+                        }
+                    }))
+                    .child("⚙"),
+            );
+
+        let tabs =
+            div()
+                .flex()
+                .gap(px(4.))
+                .py(px(6.))
+                .children(self.model.tabs.iter().enumerate().map(|(i, tab)| {
+                    let active = i == self.model.tab_index;
+                    div()
+                        .id(("tab", i))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .text_size(fs - px(2.))
+                        .text_color(if active { accent } else { sub })
+                        .when(active, |d| {
+                            d.bg(accent.opacity(0.15)).border_b_2().border_color(accent)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let changed = this.model.switch_tab(i);
+                            this.tab_changed(changed, cx);
+                            cx.notify();
+                        }))
+                        .child(tab.label)
+                }));
+
+        // Under the editor the list would ghost through its panel; it isn't usable there anyway.
+        let list = (self.overlay != Overlay::Editor).then(|| self.render_list(&t, cx));
+        // The Markdown TextView paints its text in a later layer than our overlays, so it would
+        // show through the settings panel that sits over it. The panel covers the pane anyway.
+        let preview = (self.overlay != Overlay::Settings && self.overlay != Overlay::Editor)
+            .then(|| self.render_preview(&t));
+
+        let focus_ring = |f: Focus| {
+            if self.focus == f {
+                accent.opacity(0.5)
+            } else {
+                transparent_black()
+            }
+        };
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(t.pad))
+            .child(
+                div()
+                    .flex_basis(relative(0.55))
+                    .min_w_0()
+                    .h_full()
+                    .border_1()
+                    .rounded(px(t.radius))
+                    .border_color(focus_ring(Focus::List))
+                    .children(list),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(t.radius))
+                    .border_1()
+                    .border_color(focus_ring(Focus::Preview))
+                    .bg(bg.opacity(0.5))
+                    .children(preview),
+            );
+
+        // Vim's bottom line: the command being typed, else the focus hint and the last message.
+        let status = if self.cmdline && self.overlay != Overlay::Settings {
+            div()
+                .pt(px(6.))
+                .flex()
+                .justify_between()
+                .gap(px(12.))
+                .text_size(fs)
+                .text_color(fg)
+                .child(div().flex_none().child(format!(":{}▏", self.command_buf)))
+                .children(self.status.clone().map(|s| {
+                    let c = if is_error(&s) { hsla(t.urgent) } else { sub };
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(fs - px(2.))
+                        .text_color(c)
+                        .child(s)
+                }))
+        } else {
+            div()
+                .pt(px(6.))
+                .flex()
+                .justify_between()
+                .gap(px(12.))
+                .text_size(fs - px(2.))
+                .text_color(sub)
+                .child(div().flex_none().child(match self.focus {
+                    Focus::Filter => "filter  ·  : command (empty search)  ·  Tab: list",
+                    Focus::List => {
+                        "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  : command  ·  Tab: preview"
+                    }
+                    Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  : command  ·  Tab: filter",
+                }))
+                .children(self.status.clone().map(|s| {
+                    let c = if is_error(&s) { hsla(t.urgent) } else { fg };
+                    div().min_w_0().truncate().text_color(c).child(s)
+                }))
+        };
+
+        let frame = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(t.pad))
+            .bg(surface.opacity(t.surface_opacity))
+            .border_1()
+            .border_color(accent)
+            .rounded(px(t.radius))
+            .text_color(fg)
+            .text_size(fs)
+            .font_family(mono)
+            .child(header)
+            .child(tabs)
+            .child(body)
+            .children(self.render_shell(&t))
+            .child(status)
+            .children(self.render_overlay(&t));
+
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .child(frame)
+    }
+}
+
+impl Popup {
+    fn render_list(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.model.rows.clone();
+        let cursor = self.model.cursor;
+        let bulk = self.model.bulk.clone();
+        let (fg, sub, accent) = (hsla(t.fg), hsla(t.subtext), hsla(t.accent));
+        let fs = px(t.font_size);
+        uniform_list(
+            "history",
+            rows.len(),
+            cx.processor(move |_this, range: std::ops::Range<usize>, _window, _cx| {
+                range
+                    .map(|i| {
+                        let row: &Row = &rows[i];
+                        let selected = Some(i) == cursor;
+                        let marked = row
+                            .clip()
+                            .is_some_and(|e| bulk.as_ref().is_some_and(|b| b.contains(&e.id)));
+                        let indent = match row.kind {
+                            RowKind::HeaderApp | RowKind::HeaderHost => 0.,
+                            RowKind::HeaderWindow => 14.,
+                            _ if row.clip().is_some() && rows.iter().any(Row::is_header) => 28.,
+                            _ => 0.,
+                        };
+                        let base = div()
+                            .id(i)
+                            .h(px(ROW_HEIGHT))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .pl(px(8. + indent))
+                            .pr(px(8.))
+                            .rounded(px(4.))
+                            .when(selected, |d| {
+                                d.bg(accent.opacity(0.2)).border_l_2().border_color(accent)
+                            });
+                        if row.is_header() {
+                            base.text_color(accent)
+                                .font_weight(FontWeight::BOLD)
+                                .child(if row.collapsed { "▸" } else { "▾" })
+                                .child(div().truncate().child(row.label.clone()))
+                        } else {
+                            let icon = match &row.kind {
+                                RowKind::Clip(e) => glyph(&e.category),
+                                _ => "⌨",
+                            };
+                            base.child(
+                                div()
+                                    .w(px(18.))
+                                    .text_color(if marked { accent } else { sub })
+                                    .child(if bulk.is_some() {
+                                        if marked { "■" } else { "□" }
+                                    } else {
+                                        icon
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div().truncate().text_color(fg).child(
+                                            row.label.lines().next().unwrap_or("").to_string(),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(fs - px(3.))
+                                            .text_color(sub)
+                                            .child(row.sub.clone()),
+                                    ),
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.list_scroll)
+        .size_full()
+    }
+
+    fn render_preview(&self, t: &Tokens) -> impl IntoElement {
+        let sub = hsla(t.subtext);
+        let fs = px(t.font_size);
+        let small = fs - px(2.);
+        let meta_line = |k: &str, v: String| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(div().text_color(sub).child(format!("{k}:")))
+                .child(v)
+        };
+
+        let content = match self.model.current().map(|r| &r.kind) {
+            Some(RowKind::Register(r)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(small)
+                        .child(meta_line("register", format!("\"{}", r.register))),
+                )
+                .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(6.)))
+                .child(div().whitespace_normal().child(clip_text(&r.content))),
+            Some(RowKind::Clip(e)) => {
+                let full = self.preview.as_ref().filter(|p| p.id == e.id);
+                let e = full.unwrap_or(e);
+                let pin = if e.pin_mode == "until" {
+                    format!(
+                        "until ({})",
+                        e.expires_at.map(fmt_ts).unwrap_or_else(|| "?".into())
+                    )
+                } else {
+                    e.pin_mode.clone()
+                };
+                let meta = div()
+                    .flex()
+                    .flex_col()
+                    .text_size(small)
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(meta_line("id", e.id.to_string()))
+                            .child(meta_line("kind", e.kind.clone()))
+                            .child(meta_line("category", e.category.clone())),
+                    )
+                    .child(meta_line("app", e.app_class.clone()))
+                    .child(meta_line(
+                        "title",
+                        if e.window_title.is_empty() {
+                            "(none)".into()
+                        } else {
+                            e.window_title.clone()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(meta_line("source", e.source.clone()))
+                            .child(meta_line("pin", pin)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(meta_line("created", fmt_ts(e.created_at)))
+                            .child(meta_line(
+                                "used",
+                                format!("{} (x{})", fmt_ts(e.last_used_at), e.use_count),
+                            )),
+                    );
+                let body: AnyElement = match (&e.image_path, &e.content) {
+                    (Some(path), _) if e.kind == "image" => img(PathBuf::from(path))
+                        .max_w_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    (_, Some(text)) => match preview::classify(e, text) {
+                        preview::Kind::Plain => div()
+                            .whitespace_normal()
+                            .child(clip_text(text))
+                            .into_any_element(),
+                        kind => TextView::markdown(
+                            ("preview-md", e.id as u64),
+                            preview::markdown_source(&kind, text),
+                        )
+                        .selectable(true)
+                        .w_full()
+                        .into_any_element(),
+                    },
+                    _ => div()
+                        .text_color(sub)
+                        .child(e.preview.clone())
+                        .into_any_element(),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(meta)
+                    .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(8.)))
+                    .child(body)
+            }
+            _ => div().text_color(sub).child("nothing selected"),
+        };
+
+        div()
+            .id("preview")
+            .size_full()
+            .p(px(t.pad))
+            .overflow_y_scroll()
+            .track_scroll(&self.preview_scroll)
+            .child(content)
+    }
+
+    fn render_overlay(&self, t: &Tokens) -> Option<AnyElement> {
+        let (fg, sub, accent, urgent, bg) = (
+            hsla(t.fg),
+            hsla(t.subtext),
+            hsla(t.accent),
+            hsla(t.urgent),
+            hsla(t.bg),
+        );
+        let picker = |title: String, items: Vec<String>, sel: usize| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_color(accent)
+                        .font_weight(FontWeight::BOLD)
+                        .pb(px(6.))
+                        .child(title),
+                )
+                .children(items.into_iter().enumerate().map(move |(i, label)| {
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .text_color(if i == sel { fg } else { sub })
+                        .when(i == sel, |d| d.bg(accent.opacity(0.2)))
+                        .child(label)
+                }))
+        };
+        if self.overlay == Overlay::Settings {
+            return Some(self.render_settings(t).into_any_element());
+        }
+        if self.overlay == Overlay::Editor {
+            return self.render_editor(t).map(IntoElement::into_any_element);
+        }
+        let inner: AnyElement = match self.overlay {
+            Overlay::None | Overlay::Settings | Overlay::Editor => return None,
+            Overlay::ShellConfirm => {
+                let (what, reason) = self
+                    .pending_shell
+                    .as_ref()
+                    .map(|p| {
+                        let what = match p.launch {
+                            Launch::Pipe => format!("Run  :!{}  on it?", p.cmd),
+                            Launch::Term => format!("Run  :term {}  on it?", p.cmd),
+                            Launch::Editor { .. } => format!("Open it in {}?", p.cmd),
+                        };
+                        (what, p.reason.clone())
+                    })
+                    .unwrap_or_default();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .max_w(px(560.))
+                    .child(
+                        div()
+                            .text_color(urgent)
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("This clip {reason}.")),
+                    )
+                    .child(div().child(what))
+                    .child(
+                        div()
+                            .text_color(sub)
+                            .child("y run  ·  any other key cancels"),
+                    )
+                    .into_any_element()
+            }
+            Overlay::Actions => picker(
+                "Actions  ·  Enter run  ·  Esc".into(),
+                self.actions.iter().map(|a| a.label.clone()).collect(),
+                self.actions_index,
+            )
+            .into_any_element(),
+            Overlay::PinPicker => picker(
+                "Pin  ·  Enter set  ·  Esc".into(),
+                PIN_MODES.iter().map(|m| m.to_string()).collect(),
+                self.pin_index,
+            )
+            .into_any_element(),
+            Overlay::PinDuration => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_color(accent)
+                        .font_weight(FontWeight::BOLD)
+                        .child("Pin until  ·  e.g. 30m 24h 7d 1w"),
+                )
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .border_1()
+                        .border_color(if parse_duration_secs(&self.duration_buf).is_some() {
+                            accent
+                        } else {
+                            sub
+                        })
+                        .rounded(px(4.))
+                        .child(format!("{}▏", self.duration_buf)),
+                )
+                .into_any_element(),
+            Overlay::BulkConfirm => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_color(urgent)
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("Delete {} entries?", self.bulk_confirm.len())),
+                )
+                .child(
+                    div()
+                        .text_color(sub)
+                        .child("y / Enter delete  ·  any other key cancels"),
+                )
+                .into_any_element(),
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(bg.opacity(0.4))
+                .child(
+                    div()
+                        .min_w(px(320.))
+                        .p(px(t.pad))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(accent)
+                        .rounded(px(t.radius))
+                        .child(inner),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Popup {
+    /// The settings panel. Docked over the preview pane with no dimming scrim, unlike the
+    /// other sub-modes: the list behind it stays visible as the live preview of the edits.
+    fn render_settings(&self, t: &Tokens) -> impl IntoElement {
+        let (fg, sub, accent, bg, urgent) = (
+            hsla(t.fg),
+            hsla(t.subtext),
+            hsla(t.accent),
+            hsla(t.bg),
+            hsla(t.urgent),
+        );
+        let small = px(t.font_size - 2.);
+        let rows = settings::FIELDS.iter().enumerate().map(|(i, f)| {
+            let sel = i == self.settings_index;
+            let set = f.is_set(&self.gui_config);
+            let editing = sel && self.settings_mode == SettingsMode::Edit;
+            let value: AnyElement = if editing {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .border_b_1()
+                    .border_color(accent)
+                    .child(
+                        Input::new(&self.settings_input)
+                            .appearance(false)
+                            .cleanable(false),
+                    )
+                    .into_any_element()
+            } else {
+                let arrows = sel && f.kind() == settings::Kind::Stepped;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(if set { accent } else { fg })
+                    .children(f.color(&self.tokens).map(|c| {
+                        div()
+                            .size(px(12.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(sub)
+                            .bg(hsla(c))
+                    }))
+                    .min_w_0()
+                    .child(div().truncate().child(format!(
+                        "{}{}{}",
+                        if arrows { "◂ " } else { "" },
+                        f.display(&self.gui_config, &self.tokens, &self.config.theme),
+                        if arrows { " ▸" } else { "" }
+                    )))
+                    .into_any_element()
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .when(sel, |d| d.bg(accent.opacity(0.2)))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(if sel { fg } else { sub })
+                        .child(f.label()),
+                )
+                .child(value)
+        });
+
+        let hint = match self.settings_mode {
+            SettingsMode::Normal => {
+                "j/k move  ·  h/l step  ·  Enter type a value  ·  r reset  ·  :w save  ·  :q close  ·  :set …"
+            }
+            SettingsMode::Edit => "Enter apply  ·  Esc cancel  ·  empty = inherited",
+        };
+        // Bottom line, vim style: the command being typed, else the last message.
+        let bottom: Option<AnyElement> = if self.cmdline {
+            Some(
+                div()
+                    .text_color(fg)
+                    .child(format!(":{}▏", self.command_buf))
+                    .into_any_element(),
+            )
+        } else {
+            self.settings_msg.clone().map(|m| {
+                let bad = is_error(&m) || m.contains("unsaved");
+                div()
+                    .text_color(if bad { urgent } else { sub })
+                    .child(m)
+                    .into_any_element()
+            })
+        };
+        let path = self
+            .opts
+            .config_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(no config path)".into());
+
+        div()
+            .absolute()
+            .top(px(t.pad + 74.))
+            .bottom(px(t.pad + 22.))
+            .right(px(t.pad))
+            .w(px(440.))
+            .flex()
+            .flex_col()
+            .p(px(t.pad))
+            .gap(px(1.))
+            .bg(bg.opacity(0.97))
+            .border_1()
+            .border_color(accent)
+            .rounded(px(t.radius))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(12.))
+                    .pb(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(accent)
+                            .font_weight(FontWeight::BOLD)
+                            // vim's modified flag
+                            .child(if self.settings_dirty() {
+                                "Settings [+]"
+                            } else {
+                                "Settings"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(small)
+                            .text_color(sub)
+                            .truncate()
+                            .child(path),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-rows")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .text_size(small)
+                    .text_color(sub)
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .h(px(t.font_size + 6.))
+                    .text_size(px(t.font_size))
+                    .children(bottom),
+            )
+    }
+}
+
+/// Vim-numbered errors (`E492: …`) and failures read as errors; everything else is info.
+fn is_error(msg: &str) -> bool {
+    let mut c = msg.chars();
+    (c.next() == Some('E') && c.next().is_some_and(|d| d.is_ascii_digit()))
+        || msg.contains("error")
+        || msg.contains("failed")
+        || msg.starts_with("clipborg:")
+}
+
+impl Popup {
+    /// The `:edit` editor, over the list and preview.
+    fn render_editor(&self, t: &Tokens) -> Option<impl IntoElement> {
+        let v = self.editor.as_ref()?;
+        let (sub, accent, bg) = (hsla(t.subtext), hsla(t.accent), hsla(t.bg));
+        let small = px(t.font_size - 2.);
+        Some(
+            div()
+                .absolute()
+                .top(px(t.pad + 74.))
+                .bottom(px(t.pad + 22.))
+                .left(px(t.pad))
+                .right(px(t.pad))
+                .flex()
+                .flex_col()
+                .bg(bg.opacity(0.97))
+                .border_1()
+                .border_color(accent)
+                .rounded(px(t.radius))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .px(px(t.pad))
+                        .py(px(6.))
+                        .text_size(small)
+                        .border_b_1()
+                        .border_color(accent.opacity(0.4))
+                        .child(
+                            div()
+                                .text_color(accent)
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!("Editing {}", v.title)),
+                        )
+                        .child(
+                            div()
+                                .text_color(sub)
+                                .child("Ctrl-S save as a new clip  ·  Esc close"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(gpui_component::input::Editor::new(&v.state).h_full()),
+                ),
+        )
+    }
+
+    /// The `:!` output block, directly above the command line.
+    fn render_shell(&self, t: &Tokens) -> Option<impl IntoElement> {
+        let view = self.shell.as_ref()?;
+        let (fg, sub, accent, urgent) =
+            (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.urgent));
+        let small = px(t.font_size - 2.);
+        let (state, state_color) = match view.outcome.as_ref().map(|o| &o.status) {
+            None => ("running…  ^C stop".to_string(), accent),
+            Some(shell::Status::Exited(0)) => ("exit 0".to_string(), sub),
+            Some(shell::Status::Exited(c)) => (format!("exit {c}"), urgent),
+            Some(shell::Status::Signaled) => ("killed by a signal".to_string(), urgent),
+            Some(shell::Status::Killed) => ("stopped".to_string(), urgent),
+            Some(shell::Status::TimedOut) => (
+                format!("timed out after {}s", shell::TIMEOUT.as_secs()),
+                urgent,
+            ),
+            Some(shell::Status::Failed(e)) => (e.clone(), urgent),
+        };
+        let body = view.outcome.as_ref().map(|o| {
+            div()
+                .flex()
+                .flex_col()
+                .children((!o.stdout.is_empty()).then(|| {
+                    div()
+                        .text_color(fg)
+                        .whitespace_normal()
+                        .child(o.stdout.clone())
+                }))
+                .children((!o.stderr.is_empty()).then(|| {
+                    div()
+                        .text_color(urgent.opacity(0.85))
+                        .whitespace_normal()
+                        .child(o.stderr.clone())
+                }))
+                .children(
+                    (o.stdout.is_empty() && o.stderr.is_empty())
+                        .then(|| div().text_color(sub).child("(no output)")),
+                )
+                .children(
+                    view.note
+                        .clone()
+                        .map(|n| div().text_color(sub).child(format!("note: {n}"))),
+                )
+                .children(o.truncated.then(|| {
+                    div().text_color(sub).child(format!(
+                        "… output capped at {} KiB",
+                        shell::OUTPUT_CAP / 1024
+                    ))
+                }))
+        });
+        Some(
+            div()
+                .mt(px(6.))
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(accent.opacity(0.5))
+                .pt(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .text_size(small)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(accent)
+                                .child(format!(":!{}", view.cmd)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .gap(px(12.))
+                                .child(div().text_color(state_color).child(state))
+                                .child(
+                                    div()
+                                        .text_color(sub)
+                                        .child("^Y copy  ^S save  PgUp/PgDn  Esc discard"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("shell-output")
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.shell_scroll)
+                        .pt(px(4.))
+                        .children(body),
+                ),
+        )
+    }
+}
+
+fn clip_text(s: &str) -> String {
+    if s.len() <= PREVIEW_MAX_BYTES {
+        return s.to_string();
+    }
+    let mut end = PREVIEW_MAX_BYTES;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n\n… ({} more bytes)", &s[..end], s.len() - end)
+}

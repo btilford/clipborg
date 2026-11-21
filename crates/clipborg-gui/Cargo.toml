@@ -1,0 +1,39 @@
+[package]
+name = "clipborg-gui"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform GPUI popup for clipborg: a summon-on-hotkey clipboard picker that talks to the daemon over clipborg.sock."
+license = "MIT"
+publish = false
+# No `repository` key: see the root Cargo.toml for why.
+
+[[bin]]
+name = "clipborg-gui"
+path = "src/main.rs"
+
+[dependencies]
+clipborg-ipc = { path = "../clipborg-ipc", version = "0.1.0" }
+anyhow = "1.0.103"
+dirs = "6.0.0"
+libc = "0.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+toml = "1.1.2"
+# Settings screen: rewrite only the keys it manages, keeping the user's comments and layout.
+toml_edit = "0.25.12"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# GPUI is pre-1.0 and moves with Zed, so everything GPUI is pinned EXACTLY (`=`), never a range.
+#
+# `gpui-kit` is longbridge's umbrella over GPUI + gpui-base + gpui-component + the native
+# platform crate; 0.10.0 pins `gpui-pre =0.3.12` (a crates.io republish of Zed's gpui,
+# re-exported as `gpui_kit::*`) and `gpui-pre-platform =0.3.12`. gpui-component is named
+# again only to pin it to `=` too — gpui-kit's own requirement on it is a caret.
+# All from crates.io: deny.toml rejects git sources, and a crates.io release is an immutable,
+# reviewable artifact where a Zed git rev is neither. See ADR-001 for why this library.
+gpui-kit = "=0.10.0"
+# `syntect` = the preview's code highlighter. Chosen over the tree-sitter backend because the
+# workspace already builds syntect (the TUI uses it) and it covers every language with one
+# feature instead of one grammar crate each.
+gpui-component = { version = "=0.10.0", features = ["syntect"] }

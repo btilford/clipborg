@@ -1,0 +1,15 @@
+[package]
+name = "clipborg-ipc"
+version = "0.1.0"
+edition = "2024"
+description = "Wire types for clipborg's daemon socket (clipborg.sock): requests, responses, the entry shape, and the theme tokens the `config` op serves."
+license = "MIT"
+# No `repository` key: see the root Cargo.toml for why.
+
+# Deliberately small. Both the daemon and the GUI link this, so anything added here
+# lands in both binaries — keep it to serde and the socket path.
+[dependencies]
+anyhow = "1.0.103"
+dirs = "6.0.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"

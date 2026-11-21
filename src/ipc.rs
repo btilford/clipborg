@@ -11,13 +11,15 @@
 //! still work, they just don't trigger the push notification since they
 //! don't go through this server.
 use anyhow::{Context, Result};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
+
+// Request shapes live in `clipborg-ipc` so clients serialize exactly what this decodes.
+use clipborg_ipc::{DeleteReq, EntryReq, InsertReq, ListReq, LlmReq};
 
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, ListFilter};
@@ -50,10 +52,10 @@ impl Default for Subscribers {
     }
 }
 
+/// Shared with every client through `clipborg-ipc`, so the daemon and a front-end can't
+/// disagree about where the socket is.
 pub fn socket_path() -> PathBuf {
-    crate::platform::runtime_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("clipborg.sock")
+    clipborg_ipc::socket_path()
 }
 
 /// Bind and serve forever. Meant to run on its own thread; a bind failure
@@ -243,63 +245,6 @@ fn write_line(stream: &mut UnixStream, v: &Value) -> std::io::Result<()> {
     stream.write_all(s.as_bytes())
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ListReq {
-    query: Option<String>,
-    app: Option<String>,
-    category: Option<String>,
-    kind: Option<String>,
-    pin_mode: Option<String>,
-    expiring_before: Option<i64>,
-    sort: Option<String>,
-    limit: Option<u64>,
-    group_by: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct EntryReq {
-    id: Option<i64>,
-    app: Option<String>,
-    action: Option<String>,
-    pin_mode: Option<String>,
-    expires_at: Option<i64>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct LlmReq {
-    id: Option<i64>,
-    prompt: Option<String>,
-    harness: Option<String>,
-    /// Per-run backend override in `api = "provider/model"` form — the IPC
-    /// equivalent of picking an api row in the TUI's `h` menu.
-    api: Option<String>,
-    /// "capture" | "tmux"; unset = config default. A prompt's pinned mode wins.
-    /// "foreground" is rejected here — exec-replace needs a real terminal.
-    mode: Option<String>,
-}
-
-/// Bulk-delete request, mirroring `cli::Command::Delete`'s filter shape. `dry_run`
-/// lets a UI (the QS bulk-delete screen) ask "how many would this delete" before
-/// showing a confirm step, without actually deleting anything.
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct DeleteReq {
-    ids: Vec<i64>,
-    app: Option<String>,
-    category: Option<String>,
-    kind: Option<String>,
-    pin_mode: Option<String>,
-    expiring_before: Option<i64>,
-    pattern: Option<String>,
-    query: Option<String>,
-    all: bool,
-    include_pinned: bool,
-    dry_run: bool,
-}
-
 /// Returns (response, whether-a-subscriber-notification-is-warranted).
 fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, bool) {
     let conn = match db::open(db_path) {
@@ -323,6 +268,9 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     "files": config.capture.files,
                 },
                 "theme": config.theme,
+                // How the daemon's terminal-mode actions open a terminal. Served so a GUI's
+                // `:term` / `:gedit` open the same one — not presentation, so it belongs here.
+                "terminal": config.terminal,
             }),
             false,
         ),
@@ -633,6 +581,44 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             };
             match crate::copyback::copy_text(text) {
                 Ok(()) => (json!({"ok": true}), false),
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        // Store text that didn't come off the clipboard (the GUI's `:save` of a command's
+        // output). Same gates as `clipborg insert`, so a credential is refused, by name.
+        "insert" => {
+            let r: InsertReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            let meta = crate::insert::Meta {
+                source: r.source.unwrap_or_else(|| "ipc".into()),
+                filetype: r.filetype,
+                ..Default::default()
+            };
+            match crate::insert::insert_text(&conn, config, r.text, meta) {
+                Ok(crate::insert::Inserted::Stored(id)) => {
+                    (json!({"ok": true, "entry_id": id}), true)
+                }
+                Ok(crate::insert::Inserted::Skipped(why)) => {
+                    (json!({"ok": true, "skipped": why}), false)
+                }
+                Err(e) => (json!({"error": format!("{e:#}")}), false),
+            }
+        }
+        // Whether an entry looks like a credential — the GUI asks before running a shell
+        // command on it. Checked against the built-in patterns even when `skip_secrets` is
+        // off: that switch decides what is stored, not what deserves a warning.
+        "inspect" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            match db::get(&conn, id) {
+                Ok(e) => {
+                    let secret = e.content.as_deref().and_then(crate::insert::secret_rule);
+                    (json!({"secret": secret}), false)
+                }
                 Err(e) => (json!({"error": e.to_string()}), false),
             }
         }

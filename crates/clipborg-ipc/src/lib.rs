@@ -1,0 +1,372 @@
+//! The clipborg daemon's socket protocol, as types.
+//!
+//! Newline-delimited JSON over a unix socket at `$XDG_RUNTIME_DIR/clipborg.sock`. Every
+//! request is one object with an `op` field; every response is one object, either the op's
+//! payload or `{"error": "..."}`. The exceptions are `subscribe` (one `{"ok":true}`, then a
+//! `{"event":"changed"}` line per change, forever) and `llm_stream` (delta frames ending in
+//! exactly one `done`).
+//!
+//! The daemon still dispatches on the `op` string and reads each request out of a
+//! `serde_json::Value`; these structs are what it deserializes into, and what a client
+//! serializes from. Sharing them is the whole point of this crate: the protocol is described
+//! once, in Rust, instead of once in the daemon and again by every front-end.
+//!
+//! Wire-format stability is tested in `tests/wire.rs` against literal JSON — a field rename
+//! here would otherwise silently break the QuickShell dialog, which speaks the same protocol
+//! from QML and links none of this.
+
+#[cfg(unix)]
+pub mod client;
+pub mod theme;
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// One clipboard history row, as the daemon serializes it.
+///
+/// This is the daemon's own `db::Entry` (it re-exports this type), so the wire shape and the
+/// storage shape cannot drift apart. `content` is omitted from `list` responses to keep them
+/// light; `get` fills it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Entry {
+    pub id: i64,
+    pub hash: String,
+    pub kind: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    pub preview: String,
+    pub image_path: Option<String>,
+    pub image_mime: Option<String>,
+    pub app_class: String,
+    pub window_title: String,
+    pub source: String,
+    pub file_path: Option<String>,
+    pub filetype: Option<String>,
+    pub line_range: Option<String>,
+    pub register: Option<String>,
+    pub pin_mode: String,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    pub modified_at: i64,
+    pub last_used_at: i64,
+    pub use_count: i64,
+}
+
+impl Entry {
+    /// True if under any protection level (favorite, session, or a not-yet-expired
+    /// manual pin). Convenience for call sites that only care "is this protected at all",
+    /// not which mode. The one true predicate used for query filtering lives in SQL
+    /// (`PROTECTED_SQL` in the daemon) since expiry depends on "now" at query time, not
+    /// read time.
+    pub fn is_pinned(&self) -> bool {
+        self.pin_mode != "none"
+    }
+}
+
+// ---- requests -------------------------------------------------------------------------
+//
+// Every field is optional on the wire and `#[serde(default)]` on the way in, which is what
+// lets the QML client leave keys out (`undefined` never reaches JSON). `skip_serializing_if`
+// on the way out keeps a Rust client's requests the same shape a QML client sends.
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct ListReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Comma-list; the daemon matches it with `category IN (...)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiring_before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    /// Unset = the daemon's default of 100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// `"app"` or `"host"`: clusters rows server-side so a tree view can build headers in
+    /// one pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+}
+
+/// The request shape shared by every single-entry op (`get`, `copy`, `actions`, `act`,
+/// `pin`, `llm_prompts`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct EntryReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+impl EntryReq {
+    pub fn id(id: i64) -> Self {
+        Self {
+            id: Some(id),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct LlmReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Per-run backend override in `api = "provider/model"` form — the IPC
+    /// equivalent of picking an api row in the TUI's `h` menu.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// "capture" | "tmux"; unset = config default. A prompt's pinned mode wins.
+    /// "foreground" is rejected here — exec-replace needs a real terminal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// Bulk-delete request, mirroring `clipborg delete`'s filter shape. `dry_run`
+/// lets a UI ask "how many would this delete" before showing a confirm step, without
+/// actually deleting anything.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct DeleteReq {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiring_before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub all: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub include_pinned: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub dry_run: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// `insert`: store text that didn't come off the clipboard — the GUI's `:save` of a command's
+/// output. Passes the same credential and blocklist gates as `clipborg insert`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct InsertReq {
+    pub text: String,
+    /// Shown as the entry's source; unset = `"ipc"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filetype: Option<String>,
+}
+
+/// A whole request, `op` included — what a client writes to the socket.
+///
+/// The daemon doesn't deserialize this enum: it reads `op` first and then the matching
+/// struct above out of the same object, which is equivalent and predates this crate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Config,
+    List(ListReq),
+    Get(EntryReq),
+    Copy(EntryReq),
+    Actions(EntryReq),
+    Act(EntryReq),
+    Pin(EntryReq),
+    Delete(DeleteReq),
+    LlmPrompts(EntryReq),
+    Llm(LlmReq),
+    LlmStream(LlmReq),
+    LlmBackends(LlmReq),
+    Registers,
+    CopyText {
+        text: String,
+    },
+    Insert(InsertReq),
+    /// Does this entry look like a credential? Asked before running a command on it.
+    Inspect(EntryReq),
+    LlmInsert {
+        text: String,
+    },
+    Subscribe,
+}
+
+// ---- responses ------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ListResp {
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GetResp {
+    pub entry: Entry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct OkResp {
+    #[serde(default)]
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ActionRef {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ActionsResp {
+    pub actions: Vec<ActionRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct DeleteResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub deleted: usize,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Register {
+    pub register: String,
+    pub preview: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct RegistersResp {
+    pub registers: Vec<Register>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct InsertResp {
+    #[serde(default)]
+    pub ok: bool,
+    /// Set when stored (or merged into an existing entry).
+    #[serde(default)]
+    pub entry_id: Option<i64>,
+    /// Set when refused: `"empty"`, `"filtered"`, or the credential rule it matched.
+    #[serde(default)]
+    pub skipped: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct InspectResp {
+    /// The built-in credential rule the content matches, whatever `skip_secrets` says.
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+/// The `config` op: what clipborg can *do*, for a front-end that can't read config.toml.
+///
+/// `features` stays a `Value`: the daemon's `Features` struct carries LLM sub-switches that
+/// grow with the config, and a client that only asks "is X on" shouldn't have to be rebuilt
+/// every time one is added. [`ConfigResp::feature`] reads it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ConfigResp {
+    #[serde(default)]
+    pub features: serde_json::Value,
+    #[serde(default)]
+    pub capture: serde_json::Value,
+    #[serde(default)]
+    pub theme: theme::ThemeConfig,
+    /// The daemon's `terminal` (unset = `$TERMINAL`, then ghostty), run as `TERMINAL -e …`.
+    #[serde(default)]
+    pub terminal: Option<String>,
+}
+
+impl ConfigResp {
+    /// `feature("pinning")`, `feature("llm.enabled")`. Missing = on, matching the QML
+    /// dialog's all-on defaults: a front-end should be fully usable before (or without) an
+    /// answer, and a daemon too old to know a switch can't have turned it off.
+    pub fn feature(&self, path: &str) -> bool {
+        let mut v = &self.features;
+        for part in path.split('.') {
+            match v.get(part) {
+                Some(next) => v = next,
+                None => return true,
+            }
+        }
+        match v {
+            serde_json::Value::Bool(b) => *b,
+            // `llm` is a table; "is llm on" means its `enabled` switch.
+            serde_json::Value::Object(o) => {
+                o.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// One line of a `subscribe` feed after the initial `{"ok":true}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Changed,
+}
+
+// ---- where the socket lives -----------------------------------------------------------
+
+/// XDG first, platform default second — the daemon's `platform::xdg_or`, duplicated here
+/// because a GUI must find the socket the daemon bound without linking the daemon.
+///
+/// `dirs` knows the platform-correct answer but on macOS ignores `XDG_*`; a person who syncs
+/// one set of dotfiles across Linux and a Mac has `XDG_RUNTIME_DIR` set on both, and the
+/// daemon honours it, so the client must too.
+fn xdg_or(var: &str, fallback: Option<PathBuf>) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or(fallback)
+}
+
+/// Where the IPC socket lives. macOS has no runtime dir, so it lands beside the data.
+pub fn runtime_dir() -> Option<PathBuf> {
+    xdg_or(
+        "XDG_RUNTIME_DIR",
+        dirs::runtime_dir().or_else(dirs::data_dir),
+    )
+}
+
+/// `$XDG_RUNTIME_DIR/clipborg.sock`, or the temp dir when there is no runtime dir at all.
+pub fn socket_path() -> PathBuf {
+    runtime_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("clipborg.sock")
+}

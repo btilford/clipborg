@@ -9,6 +9,7 @@ mod editing;
 mod highlight;
 mod imagepreview;
 mod init;
+mod insert;
 mod ipc;
 mod llm;
 mod platform;

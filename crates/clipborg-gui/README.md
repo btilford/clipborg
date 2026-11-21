@@ -1,0 +1,372 @@
+# clipborg-gui
+
+A cross-platform, keyboard-driven clipboard-history popup for the clipborg daemon,
+built in [GPUI](https://www.gpui.rs/). It is modelled on the QuickShell dialog
+(`examples/quickshell/Clipborg/ClipboardDialog.qml`) and does not replace it.
+
+**Status: prototype.** It runs on Linux under Wayland (verified on Hyprland). X11 and macOS
+are written for but have not run. The LLM panel and the shader effects are out of scope.
+
+```sh
+cargo run -p clipborg-gui            # summon; run again to dismiss
+clipborg-gui --help
+```
+
+It talks to the daemon **only** over `clipborg.sock`, using the request and response types in
+`crates/clipborg-ipc`. It never opens the database.
+
+## Summon model
+
+`clipborg-gui` is a toggle. The first launch opens the popup and binds
+`$XDG_RUNTIME_DIR/clipborg-gui.sock`. A second launch finds that socket, tells the open popup
+to close, and exits. No process stays resident: each summon is a fresh window. Launch to mapped surface measured
+~200 ms for a release build and ~430 ms for a debug build on Hyprland. That is good enough
+for a prototype; a resident mode that shows and hides one window is the obvious next step if
+it isn't. Bind it to the same key you would bind to
+`qs ipc call clipboard toggle`.
+
+The popup closes on **Esc** (from the top level; each sub-mode's Esc only leaves the sub-mode),
+on **Enter** (after copying), and when it **loses focus**. Pass `--no-close-on-blur` while
+debugging.
+
+## Popup approach per platform
+
+| Platform | How it floats | Verified |
+|---|---|---|
+| **Wayland (Hyprland, wlroots, KDE)** | `zwlr_layer_shell_v1` surface: `Layer::Overlay`, no anchors (the compositor centres it), namespace `clipborg-gui`, `KeyboardInteractivity::OnDemand`. **No window rule needed:** a layer surface is not a toplevel, so tiling, decoration and z-order rules don't apply. Use `layerrule` with namespace `clipborg-gui` for blur or animation. | Hyprland 0.57: surface on the overlay layer, centred, gets keyboard focus on map, closes on focus loss. |
+| **Wayland without layer-shell** (GNOME) | falls back to the X11 route below: an xdg toplevel | not yet run |
+| **X11** (no `WAYLAND_DISPLAY`), or `--window` | `WindowKind::Dialog` without a parent: a WM-managed, undecorated, focusable window. **Not** `PopUp`: on X11, GPUI makes that an override-redirect NOTIFICATION window, and the WM never gives such a window keyboard focus. Staying on top is up to the WM. | `--window` on Hyprland: opens and toggles, but is **tiled**. Hyprland doesn't float a parentless dialog, so this route needs the rule below. X11 itself has not been run. |
+| **macOS** | `WindowKind::PopUp` (GPUI makes it a floating panel) plus `ActivationPolicy::Accessory`, so the app has no Dock icon and no menu bar. | **Not type-checked.** `scripts/check-macos.sh -p clipborg-gui` fails inside `gpui-pre-apple`: its build.rs is `#[cfg(target_os = "macos")]` on the *build host*, so on Linux it never writes `stitched_shaders.metal`, and its `include_str!` breaks. GPUI for macOS can only be checked on a Mac. `clipborg-ipc` and the daemon do check for macOS. |
+| **Windows** | Not supported yet. The daemon socket is a unix socket, and `clipborg-ipc`'s client is `cfg(unix)`. | — |
+
+Why `OnDemand` and not `Exclusive`: `Exclusive` holds the keyboard. It is the setting that
+locked the whole session when the QuickShell dialog failed to activate (see that file's
+header comment). `OnDemand` still receives focus on map on Hyprland, and it is the mode that
+lets focus leave, which close-on-blur depends on. `--window` forces an ordinary toplevel
+instead of the layer surface. On Hyprland that toplevel needs a rule (app id `clipborg-gui`),
+written here in the Lua config shape:
+
+```lua
+hl.window_rule({
+  name = "clipborg-gui",
+  match = { class = "^(clipborg-gui)$" },
+  float = true,
+  center = true,
+  pin = true,              -- every workspace, above tiled windows
+  no_screen_share = true,  -- it shows clipboard history
+})
+```
+
+The default layer-surface route needs none of this. Blur comes from the app itself (below).
+Keeping it out of screen sharing is a layer rule keyed on the namespace `clipborg-gui`.
+
+## Theming
+
+The tokens are the `Theme.qml` set: `bg`, `surface`, `surface_opacity`, `fg`, `subtext`,
+`accent`, `radius`, `pad`, `font_size`, `font_ui`, `font_mono`, `anim_med`, plus `urgent` for
+destructive confirms. Three layers apply, and later layers win:
+
+1. **Defaults:** the values in `examples/quickshell/Clipborg/Theme.qml`.
+2. **wallust:** a `colors.json` palette. It is mapped by `clipborg_ipc::theme::Colors::resolve`,
+   the same code the TUI uses. It keeps the same slots as the dotfiles Theme.qml
+   (`background`/`color0`/`foreground`/`color8`/`color12`/`color9`), the same `warm_base` and
+   `pin_accent` pins, and the same per-slot fallbacks. The file is polled every 400 ms, so a
+   wallpaper switch recolours the open popup. Polling rather than inotify, because wallust
+   replaces the file by rename and polling works unchanged on macOS.
+3. **`gui.toml` `[theme]`:** any token you set explicitly. `gui.toml` is watched too, so an
+   edit applies to the open popup, opacity and backdrop included. A file that fails to parse
+   keeps the last good config and shows the error in the status line.
+
+**Translucency and backdrop.** The frame paints `surface` at `surface_opacity`. `backdrop`
+decides what shows through, and changes apply live (GPUI's `set_background_appearance`):
+
+| `backdrop` | Wayland | macOS | Windows | X11 |
+|---|---|---|---|---|
+| `blur` (default) | `ext-background-effect-v1`, else KDE blur; none on GNOME | `NSVisualEffectView` | GPUI's blur-behind | compositor's call |
+| `mica`, `mica-alt` | = `blur` | = `blur` | Windows 11 Mica / Mica Alt | = `blur` |
+| `none` | plain alpha | plain alpha | plain alpha | plain alpha |
+
+Verified on Hyprland 0.57, which advertises `ext-background-effect-v1`, so no compositor rule
+is needed. The blur region is rounded to `radius`. No protocol lets an app choose blur
+**strength**: on Hyprland it is `decoration:blur:size` and `passes`, for every window. At
+`surface_opacity = 1` the frame is opaque and no backdrop is requested.
+
+Two gpui-kit defaults would otherwise get in the way, and both are overridden:
+- Client-side decorations make its `Root` pad the window with a 20 px shadow inset and draw a
+  1 px light window border, which shows as a white line round the frame. The popup asks for
+  server decorations instead.
+- `Root` paints the theme background opaque under everything, which would cancel
+  `surface_opacity`. That token is set transparent.
+
+`$XDG_CONFIG_HOME/clipborg/gui.toml`, every key optional:
+
+```toml
+[theme]
+accent = "#ff6600"
+surface_opacity = 0.85
+backdrop = "blur"              # none | blur | mica | mica-alt
+
+font_mono = "JetBrains Mono"   # "monospace"/"sans-serif" are resolved through fontconfig
+
+[wallust]
+enabled = true                 # default: on when the palette file exists (TUI behaviour)
+path = "~/.config/quickshell/wallust/colors.json"   # default: ~/.config/clipborg/colors.json
+warm_base = true               # default: the daemon's [theme] warm_base
+pin_accent = true              # default: the daemon's [theme] pin_accent
+```
+
+## Settings screen
+
+Open it with `Ctrl-,`, the ⚙ in the header, or `clipborg-gui --settings`. It edits:
+- opacity, backdrop, font size, corner radius, padding;
+- the UI and mono fonts;
+- the six colours: accent, background, surface, text, muted text, urgent;
+- the wallust switches (follow wallust, which file, warm base, pin accent).
+
+It works the way vim does. Enter in this popup means "copy and close" everywhere else, so it
+never saves here:
+
+| Mode | Keys |
+|---|---|
+| normal | `j`/`k` move (the list scrolls to follow) · `h`/`l` (←/→) step a number or choice · `Enter`/`i` type a value into any field · `r` reset to inherited · `:` command line · `Esc` leave (refused while edits are unsaved) |
+| editing a field | a full text input (cursor, selection, paste), previewed live while the text parses. `Enter` applies, `Esc` restores, empty means inherited. Numbers are range-checked, not clamped (opacity 0.1–1, font size 8–32, radius 0–32, padding 0–48). Colours are `#rrggbb`, backdrop is `none`/`blur`/`mica`/`mica-alt`, and switches are `on`/`off`/`inherit` |
+| `:` command line | the shared command line below. In the panel, `:q` & co. close the panel rather than the popup |
+
+- Every change previews live on the popup itself. The panel sits over the preview pane with
+  no dimming, so the list and frame behind it stay visible. `[+]` in the title means unsaved
+  edits.
+- Values set in gui.toml show in the accent colour. Inherited ones say where they come from:
+  `(wallust)`, `(default)`, `(daemon)`, `(auto)`. Colours have a swatch.
+- `:w` writes with `toml_edit`. Only this panel's keys are rewritten, an unchanged value is
+  left alone, and a changed one keeps its inline comment. Comments, ordering and keys the
+  panel doesn't manage survive. A gui.toml that doesn't parse is reported, not overwritten.
+  The write goes through a temp file and a rename.
+
+**Why in the popup and not a tray icon:** a tray icon needs a resident process, and the popup
+deliberately has none; each summon is a fresh, short-lived window. The popup is also the thing
+being themed, so it is the best preview there is.
+
+## Command line
+
+`:` opens a vim-style command line from anywhere: the list, the preview, the settings panel,
+and the search field **while it is empty**. Typed mid-search, `:` is just a character, so
+`foo:bar` still searches. While open it
+takes every key. `Enter` runs, `Esc` / `Ctrl-C` cancels, `Tab` completes the command or option
+name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`E492`, `E518`,
+`E37`, …).
+
+| Command | Does |
+|---|---|
+| `:set opt=v`, `:set opt v`, `:set opt:v` | set an option, same names and checks as the settings panel, previewed at once |
+| `:set opt+=n` / `opt-=n` | step a number (`opacity`, `fontsize`, `radius`, `padding`) |
+| `:set opt?` (or bare `:set opacity`) | show the effective value and where it comes from |
+| `:set opt&` | back to inherited |
+| `:set wallust` / `nowallust` / `wallust!` / `invwallust` | switches: on / off / toggle |
+| `:w` | save to gui.toml (same comment-preserving writer as the panel) |
+| `:wq`, `:x` | save and close |
+| `:q` | close; refused with E37 while `:set` changes are unsaved |
+| `:q!` | discard and close |
+| `:settings` | open the settings panel |
+| `:tab urls`, `:tab 3` | switch tab by name or number |
+| `:tree` | flat ⇄ tree |
+| `:pin forever\|session\|none`, `:pin 24h` | pin the selected clip |
+| `:delete`, `:d` | delete the selected clip |
+| `:!cmd` | run a shell command on the selected clip, see below |
+| `:yank`, `:save` | keep the last command's output: copy it, or store it as a clip |
+| `:term cmd` | run a command in a terminal window (for interactive ones) |
+| `:edit [editor\|builtin]` / `:gedit [editor]` | edit the clip in your terminal editor (or the popup's own) / your graphical editor; saved as a new clip |
+| `:help` | one-line summary |
+
+Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
+`accent`, `bg`, `surface`, `fg`, `subtext`, `urgent`, `wallust`, `wallust_path`, `warm_base`,
+`pin_accent`. `:set` changes the open popup only, until `:w`.
+
+### `:!cmd` — run a shell command on the selected clip
+
+```
+:!jq . %                  pretty-print a JSON clip
+:!wc -l                   the clip arrives on stdin too
+:!bat %                   % is a file with the right extension (.rs, .json, .md, …)
+:!convert % -resize 50% /tmp/small.png     image clips: % is the image file
+:!printf '%s\n' "$CLIPBORG_FILETYPE"         % inside a word is left for the shell
+```
+
+**The clip never becomes part of the command text.** It is untrusted data (anything ever
+copied), and splicing it into `sh -c` would let a clip run itself. It reaches the command
+three ways, none of them parsed by the shell:
+- `%` becomes the single-quoted path of a file holding the clip. That is a private temp
+  file (`$XDG_RUNTIME_DIR/clipborg-gui/`, directory 0700, file 0600, deleted when the
+  command exits), or the image file for an image clip. Only a `%` standing as its own word
+  expands (`cat %`, `<%`, `"$(cat %)"`), so `printf %s`, `date +%Y`, `50%` and `%20` reach
+  the shell untouched. `\%` is always a literal `%`.
+- stdin carries the clip's text.
+- The environment carries `$CLIPBORG_ID`, `_KIND`, `_CATEGORY`, `_APP`, `_TITLE`, `_SOURCE`,
+  `_FILETYPE`, `_FILE_PATH`, `_LINE_RANGE`, `_IMAGE`, and `_FILE` (what `%` expanded to).
+
+A test feeds a clip of `$(touch …); echo pwned` through all three, and checks that it comes
+out as text and that the file is never created.
+
+**Confirm first.** Before running, the GUI asks the daemon (`inspect`) whether the clip
+matches a credential pattern. That check always runs, whatever `skip_secrets` says. A
+credential-shaped or pinned clip, or one the daemon couldn't check, gets a prompt: only `y`
+runs; Enter and every other key cancel.
+
+**Output.** Output appears in a block directly above the command line, which stays open. The
+block grows to about 260 px, then scrolls (PgUp/PgDn). Its header shows the exit status, and
+stderr is tinted. The output is **discarded by default**: `Esc` (or Backspace on an empty
+line) closes the block, and nothing is stored or logged. To keep it:
+- `Ctrl-Y` or `:yank` copies it. The clipboard then captures it like any copy, through the
+  same credential filter.
+- `Ctrl-S` or `:save` stores it as a clip with source `gui-command`. This goes through the
+  daemon's `insert` op, which applies the same gates as `clipborg insert`, so a
+  credential-shaped output is refused by name.
+
+`Ctrl-C` stops a running command. Commands time out after 30 s, and each stream is capped at
+256 KiB (drained past the cap, so a chatty command never blocks).
+
+**Interactive programs need a terminal.** `:!` runs commands with piped input and output, so
+anything that wants a terminal (`vim`/`nvim`, `less`, `man`, `htop`, `fzf`, `ssh`, `tmux`, …)
+would sit there until the timeout. `:!` refuses those up front and suggests `:term` (or,
+for a terminal editor, `:edit`). The check looks at the first word of each `|`/`&&`/`;` segment, after
+`sudo`/`env`/`VAR=` prefixes. `command nvim …` gets past it on purpose. A `%` glued to other
+characters (`%s`, `%:p`) in a command with no standalone `%` gets a note under the output,
+because it is passed through untouched and is usually a typo for the clip.
+
+### `:term`, `:edit`, `:gedit`
+
+| Command | What it does |
+|---|---|
+| `:term cmd` | Runs `cmd` in a terminal window, with `%` and `$CLIPBORG_*` handled exactly as for `:!`. The window stays open on `[exit N — press Enter to close]`, like vim's `:terminal`. The popup closes, since the terminal takes the focus anyway. |
+| `:edit [editor]`, `:e` | Edits the clip in your **terminal editor**: `[commands] editor`, then `$EDITOR`. It opens in the terminal and the popup closes. `:e hx` overrides the editor for one run. |
+| `:edit builtin` | Edits it **in the popup**: gpui-component's code editor with line numbers, syntax highlighting, undo and search. `Ctrl-S` stores the text as a **new** clip (history is append-only; the original stays). `Esc` closes, and asks for a second `Esc` if there are unsaved edits. This is also what `:edit` does when no editor is configured at all (e.g. a fresh Mac), or with `editor = "builtin"`. |
+| `:gedit [editor]`, `:ge` | Edits it in your **graphical editor**: `[commands] gui_editor` (IntelliJ, zed, code, …), opened directly. There is no environment fallback, because `$VISUAL` is a terminal editor as often as not. |
+
+`:term`, `:gedit` and an external `:edit` run **detached**, in their own session, and outlive the popup. Their temp
+file is handed over and removed by the terminal script or by the editor's tail:
+`clipborg-gui --store-edit FILE --hash H`. That helper compares the file with the original,
+stores it through the daemon's `insert` op (so a credential is refused, and the reason stays
+on screen for 3 s), and deletes the file. `:edit` runs its editor in a terminal unless it is
+one of the graphical editors listed below; `:gedit` runs its editor directly unless it is a
+known terminal one (nvim, hx, …). Graphical editors
+must **block until closed**, or the file is read back before you've edited it. `--wait` / `-f`
+/ `--block` is added automatically for the JetBrains launchers (idea, pycharm, rustrover,
+goland, webstorm, clion, phpstorm, rider, datagrip, and their `bin/*.sh`), code, codium, zed, subl, gvim,
+mvim, kate and gnome-text-editor. JetBrains' `--wait` returns when the file's tab closes, not
+when the IDE quits. The `$CLIPBORG_*`
+variables travel inside the script as quoted `export`s, because a single-instance terminal may
+not pass its environment through.
+
+```toml
+[commands]
+terminal = "ghostty"   # run as `ghostty -e sh -c …`; unset = the daemon's `terminal`, $TERMINAL, ghostty
+editor = "nvim"        # :edit — terminal editor; "builtin" = the popup's; unset = $EDITOR, then builtin
+gui_editor = "idea"    # :gedit — graphical editor; no fallback
+```
+
+The daemon's `config` op now also serves its `terminal`, so `:term` opens the same terminal as
+your terminal-mode actions.
+
+Tested end to end with stand-in scripts named `nvim` and `idea`, plus a fake terminal. `nvim`
+was routed through the terminal, `idea` ran directly with `--wait`, and both edits were stored
+with source `gui-edit` and the clip's filetype. The test also covered `:term`'s script with `jq`
+reading `%` and the env, the unchanged-edit no-op, and the temp-file cleanup.
+
+`clipborg-gui -c CMD` runs a command once the history has loaded, like vim's `-c`. It can be
+repeated: `-c 'set opacity 0.6' -c '!wc -l %'`.
+
+The `inspect` and `insert` ops are new in this branch. Against an older daemon, every `:!`
+asks for confirmation ("couldn't be checked") and `:save` fails.
+
+## Components
+
+[gpui-kit](https://gpui-kit.com) `=0.10.0` provides GPUI (`gpui-pre =0.3.12`), gpui-base and
+gpui-component. From gpui-component this crate uses the **Input** (the search field: IME,
+selection, clipboard, caret) and the **Theme** global (the input and scrollbars take their
+colours from the tokens), and the **Markdown `TextView`** with its **syntect** highlighter
+backend for the preview (see Preview below). The list is GPUI's own `uniform_list`, which is virtualised. It is
+not gpui-component's `List`, because that delegate owns its own search box and key handling,
+and both would fight the QML key map. Everything else is plain `div`s.
+
+## Preview
+
+Text clips render as one of three things, chosen by `src/preview.rs`:
+
+| Shown as | When |
+|---|---|
+| **Markdown** | `filetype` is `markdown`, or the text has a standalone heading, a fence, a checkbox or a link plus enough other Markdown structure. A run of `#` lines is a comment block, not headings, and bullets alone are not enough, because YAML lists look the same. |
+| **Highlighted code** | `filetype` is set (nvim yanks, the TUI's rule), or the content sniffs as code: a shebang, valid JSON, XML/HTML, a diff, config files (TOML / INI / YAML), keyword shapes (Rust, Python, Lua, Go, SQL, JS), or a shell command line. A `code` clip that names no language still gets a code block. |
+| **Plain text** | everything else, and anything over 128 KiB |
+
+Markdown and code both go through gpui-component's Markdown `TextView`. Code is wrapped in a
+fence whose info string is the language, and the fence is longer than any backtick run inside
+the clip. The **syntect** backend (cargo feature `syntect` on gpui-component) highlights it,
+in gpui-component's dark or light syntax palette, picked from `bg`'s luminance. Syntect is
+already in the workspace for the TUI, and it covers every language with one feature, where
+the tree-sitter backend would need a grammar crate for each. Images render from the entry's
+`image_path`.
+
+## Key map
+
+The handler is `src/keymap.rs`, a pure function with unit tests. Its structure follows the
+QML `Keys.onPressed`: each sub-mode takes all input until it closes, and the global keys come
+after.
+
+**One deliberate difference: focus.** The QML dialog has a single focus target, the search
+field. Here the filter, the list and the preview are separate focus states, as in the TUI, so
+that `j`/`k`/`gg`/`G` work in the list without taking letters away from the search. The popup
+opens in **filter** focus, so you can type to search at once, as in QML. `Tab` and `Shift-Tab`
+cycle filter → list → preview, and `/` (or `i` in the list) returns to the filter.
+
+| QML binding | Meaning | Ported | Notes |
+|---|---|---|---|
+| ↓ / Ctrl-N | next row | ✅ | filter + list focus |
+| ↑ / Ctrl-P | previous row | ✅ | |
+| j / k | next / previous row | ✅ | list focus. In QML these only scroll the preview. |
+| gg / G | top / bottom | ✅ | list focus |
+| PageDown / PageUp | page the list | ✅ | 10 rows a step |
+| Ctrl-U | page up | ✅ | list focus. Ctrl-D stays **delete**, as in QML. |
+| Enter | copy back (`copy` op, `copy_text` for a register) and close | ✅ | |
+| Esc | close; inside a sub-mode, leave it | ✅ | |
+| Tab | list ⇄ preview focus | ✅ | cycles filter → list → preview |
+| j/k, ↑/↓ (preview) | scroll preview 40 px | ✅ | |
+| PgDn/PgUp, Ctrl-D/U (preview) | page the preview | ✅ | |
+| g / G (preview) | preview top / bottom | ✅ | |
+| Alt-1…9 | jump to tab | ✅ | |
+| Alt-] / Alt-[ | next / previous tab | ✅ | tabs are also clickable |
+| Ctrl-T | flat ⇄ tree (`group_by` app, or host on the urls tab) | ✅ | |
+| Alt-H / Alt-L | fold, or step out / unfold, or step in (tree) | ✅ | |
+| Alt-R / Alt-M | unfold all / fold all | ✅ | |
+| Ctrl-D | delete entry | ✅ | sends `ids: [id]` (see Known gaps) |
+| Ctrl-Shift-D | delete every entry from this app | ✅ | |
+| Ctrl-Shift-X | bulk-delete mode | ✅ | |
+| Space / a / A (bulk) | toggle / all / none | ✅ | |
+| Enter → y/Enter (bulk) | confirm and delete | ✅ | any other key cancels |
+| Alt-P | pin picker: none/session/until/forever | ✅ | gated on `features.pinning` |
+| "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
+| Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |
+| registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
+| `:` | command line (not in QML): `:set`, `:w`, `:q`, `:tab`, `:pin`, … | new | anywhere, incl. an empty search; see Command line |
+| Ctrl-, / ⚙ | settings panel (not in QML) | new | `--settings` opens on it; vim keys, `:w` saves; see Settings screen |
+| Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
+| t / h (LLM list) | tmux run / backend picker | ❌ | LLM |
+| c/y, i, j/k, Enter (LLM result) | copy / insert / scroll | ❌ | LLM |
+
+## Known gaps
+
+- **LLM panel.** None of it is ported: `llm_prompts`, `llm`/`llm_stream`, `llm_backends`, the
+  result view.
+- **Preview.** Language detection without a `filetype` is a heuristic: a wrong guess shows
+  wrong colours, never wrong text. Syntax colours are gpui-component's stock dark/light
+  palette, not derived from wallust. App icons are category glyphs rather than freedesktop
+  icon lookups.
+- **No shader effects** (EnergyBorder, Shimmer, Reflection) and no open/close animation.
+  `anim_med` is carried but unused.
+- **Copy and act block the UI thread** for the one round trip before exit, a few ms. Every
+  other request runs on the background executor.
+- **macOS blur corners.** `NSVisualEffectView` fills the window rectangle, so blur may show
+  outside the rounded frame. That needs a Mac to fix and verify.
+- **Not run on X11, macOS or Windows yet**, and the macOS build isn't even type-checked. See the table above.
+- **QML dialog bug found while porting.** Its Ctrl-D sends `{"op":"delete","id":N}`, but the
+  `delete` op only reads `ids`. The daemon therefore sees an unconstrained delete and refuses
+  it, and Ctrl-D in the QuickShell dialog does nothing. This crate sends `ids: [N]`. The QML
+  is not changed here.

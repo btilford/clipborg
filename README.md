@@ -408,6 +408,12 @@ Ready-to-use setups live in [`examples/`](examples/):
   drive `shown` from your shell, and theme it with your own tokens. Written to be
   wrapped by a dotfiles shell rather than copied into one — see its README.
 
+- **GPUI popup (prototype)** ([`crates/clipborg-gui/`](crates/clipborg-gui/)) — a
+  cross-platform floating picker with the same keys as the quickshell dialog,
+  talking to the daemon over the same socket. `cargo run -p clipborg-gui` summons
+  it; running it again dismisses it. Follows a wallust palette live. Linux-verified
+  only so far — see its README for what is and isn't ported.
+
 ## nvim integration
 
 Add to your nvim config (requires nvim ≥ 0.10 for `vim.system`):

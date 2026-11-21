@@ -309,23 +309,8 @@ impl Capture {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ThemeConfig {
-    /// Keep the warm ghostty bg/surface regardless of wallpaper (mirrors Theme.qml's warmBase).
-    pub warm_base: bool,
-    /// Pin the brand orange accent regardless of palette (mirrors Theme.qml's pinAccent).
-    pub pin_accent: bool,
-}
-
-impl Default for ThemeConfig {
-    fn default() -> Self {
-        Self {
-            warm_base: true,
-            pin_accent: true,
-        }
-    }
-}
+/// Lives in `clipborg-ipc`: the `config` op serves it, and the GUI resolves colours from it.
+pub use clipborg_ipc::theme::ThemeConfig;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]

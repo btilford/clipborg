@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use std::io::{Read, Write as _};
 
 use crate::config::Config;
-use crate::db::{self, DeleteFilter, ListFilter, NewEntry};
-use crate::{categorize, copyback};
+use crate::db::{self, DeleteFilter, ListFilter};
+use crate::copyback;
 
 #[derive(Parser)]
 #[command(
@@ -445,38 +445,18 @@ pub fn run() -> Result<()> {
         } => {
             let mut content = String::new();
             std::io::stdin().read_to_string(&mut content)?;
-            if content.trim().is_empty() {
-                return Ok(());
-            }
-            if content.len() > config.storage.max_text_bytes {
-                bail!("content exceeds max_text_bytes");
-            }
-            let filters = config.compiled_filters()?;
-            // Same gate as the clipboard path, and in the same order: a yank of a token
-            // out of a config file in nvim is at least as likely as copying one from a
-            // browser, and the named reason beats the silent one.
-            if let Some(rule) = filters.secret_shape(&content) {
-                tracing::info!(rule, "skipping: content is a credential");
-                return Ok(());
-            }
-            if filters.blocks_content(&content) {
-                return Ok(());
-            }
-            let entry = NewEntry {
-                hash: blake3::hash(content.as_bytes()).to_hex().to_string(),
-                kind: "text".into(),
-                category: categorize::categorize_text(&content, filetype.as_deref()).into(),
-                preview: categorize::preview_of(&content, 120),
-                content: Some(content),
-                source,
-                file_path,
-                filetype,
-                line_range,
-                register,
-                ..Default::default()
-            };
-            db::insert_or_merge(&conn, &entry, config.capture.dedup_window_secs)?;
-            unlink_images(&db::prune(&conn, &config.retention)?);
+            crate::insert::insert_text(
+                &conn,
+                &config,
+                content,
+                crate::insert::Meta {
+                    source,
+                    file_path,
+                    filetype,
+                    line_range,
+                    register,
+                },
+            )?;
         }
         Command::Llm {
             id,
@@ -674,7 +654,7 @@ fn confirm(prompt: &str) -> Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
-fn unlink_images(paths: &[String]) {
+pub(crate) fn unlink_images(paths: &[String]) {
     for p in paths {
         if let Err(e) = std::fs::remove_file(p)
             && e.kind() != std::io::ErrorKind::NotFound
