@@ -2699,7 +2699,9 @@ PanelWindow {
                                     if (!e || !e.content)
                                         return "";
                                     const cap = 100000;
-                                    return e.content.length > cap ? e.content.slice(0, cap) + "\n… (truncated)" : e.content;
+                                    const body = e.content.length > cap ? e.content.slice(0, cap) + "\n… (truncated)" : e.content;
+                                    // links in the accent, not Qt's palette blue (see colorLinks)
+                                    return markdown ? Preview.colorLinks(body, root.hexColor(theme.accent)) : body;
                                 }
                             }
                             // Through a Loader on purpose: see CodeHighlighter.qml. A missing KDE

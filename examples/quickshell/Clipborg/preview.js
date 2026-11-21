@@ -191,3 +191,54 @@ function highlightFile(lang) {
         return "";
     return LANG_FILES[lang] || ("x." + lang);
 }
+
+// Markdown links in the theme's colour. Qt's Markdown reader paints links in the application
+// palette's link colour (a saturated blue, unreadable on a dark frame), and neither
+// `palette.link` on the item nor `Text.linkColor` reaches it. Inline HTML does: each
+// `[text](url)` and `<https://…>` autolink becomes `<a href><span style="color:…">`, which the
+// reader passes through. Code fences and code spans are left alone, so a link-shaped string
+// inside code stays literal. Reference-style links (`[text][ref]`) keep Qt's colour.
+function colorLinks(md, hex) {
+    var out = [];
+    var fence = null; // the fence marker while inside a fenced block
+    var ls = String(md).split("\n");
+    for (var i = 0; i < ls.length; i++) {
+        var l = ls[i];
+        var m = l.match(/^\s{0,3}(`{3,}|~{3,})/);
+        if (fence) {
+            if (m && m[1][0] === fence[0] && m[1].length >= fence.length)
+                fence = null;
+            out.push(l);
+            continue;
+        }
+        if (m) {
+            fence = m[1];
+            out.push(l);
+            continue;
+        }
+        // odd segments are code spans: leave them as they are
+        out.push(l.split(/(`+[^`]*`+)/).map(function (seg, k) {
+            return k % 2 ? seg : linkSegment(seg, hex);
+        }).join(""));
+    }
+    return out.join("\n");
+}
+
+function escapeAttr(s) {
+    return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function linkSegment(s, hex) {
+    var a = function (url, text) {
+        return "<a href=\"" + escapeAttr(url) + "\"><span style=\"color:" + hex + "\">" + text + "</span></a>";
+    };
+    // [text](url) / [text](<url>) / [text](url "title"); not images (`![alt](src)`), not `\[`
+    s = s.replace(/(^|[^!\\])\[([^\]\n]+)\]\(\s*<?([^\s)<>]+)>?(?:\s+"[^"]*")?\s*\)/g, function (all, pre, text, url) {
+        return pre + a(url, text);
+    });
+    // <https://…> autolinks
+    s = s.replace(/<((?:https?|ftp|mailto):[^\s<>]+)>/g, function (all, url) {
+        return a(url, escapeAttr(url));
+    });
+    return s;
+}

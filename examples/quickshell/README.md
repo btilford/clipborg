@@ -189,8 +189,10 @@ Arch, `qml6-module-org-kde-syntaxhighlighting` on Debian), in its dark or light 
 picked from `bg`'s luminance. It is an **optional** dependency: the highlighter lives
 in `CodeHighlighter.qml`, loaded through a `Loader`, so without the module code shows
 as plain monospace and nothing else changes. The preview header says what it chose
-(`code (rust)`, `markdown`). Known gap: Markdown links use Qt's default link colour,
-not the theme's accent.
+(`code (rust)`, `markdown`). Links are drawn in the theme's `accent`: Qt's Markdown reader
+would paint them in the application palette's link blue, which no item property
+reaches, so `[text](url)` and `<https://…>` links are rewritten to inline HTML with
+an explicit colour first (code fences and code spans are left alone).
 
 ## Command line
 
@@ -275,8 +277,8 @@ clip by `clipborg insert --source dialog-edit` (so the daemon's credential gate
 applies, and `clipborg` must be on `PATH`); an unchanged one is not. Graphical editors
 must block until closed: `--wait` / `-f` / `--block` is added for code, codium, zed,
 subl, gvim, mvim, kate, gnome-text-editor and the JetBrains launchers, exactly as in
-the GPUI popup. The GPUI popup's built-in editor (`:edit builtin`) is **not** ported:
-the dialog has no text editor of its own.
+the GPUI popup. The GPUI popup's built-in editor (`:edit builtin`) is deliberately
+not part of the dialog: an external editor covers it.
 
 ## Settings
 
@@ -349,7 +351,7 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Mouse: click row = copy, click header = fold, click an action / pin mode | ✅ | ✅ |
 | Open/close fade (`anim_med`) | ✅ | ✅ |
 | `:` command line (`:set`, `:w`/`:q`, `:tab`, `:tree`, `:pin`, `:delete`, `:help`) | ✅ | ✅ |
-| `:!cmd`, `:term`, `:edit`, `:gedit`, `:yank`/`:save`, interactive guard, secret/pinned confirm | ✅ — no built-in editor (`:edit builtin`) | ✅ |
+| `:!cmd`, `:term`, `:edit`, `:gedit`, `:yank`/`:save`, interactive guard, secret/pinned confirm | ✅ (no `:edit builtin`: not needed, an external editor covers it) | ✅ |
 | Settings panel (`Ctrl+,`, ⚙, `:settings`) | ✅ icon + basic items in `dialog.json`; **no theming** — the host shell themes the dialog | ✅ full theme in `gui.toml` |
 | List / preview focus with vim keys (`j`/`k`, `gg`/`G`, `/`) | ✅ | ✅ |
 | Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
