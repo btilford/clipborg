@@ -224,9 +224,29 @@ replaces wholesale, since there's no id to key on and no way to guess between "a
 "instead of". An explicitly empty array (`actions = []`) clears the base's.
 
 Any string in either file may contain **`${VAR}`**, expanded from the environment at load;
-`$${` is a literal `${`. **A referenced variable that is unset is a hard error at
-startup** — a missing `ANTHROPIC_API_KEY` fails loudly rather than becoming an empty auth
-header and a puzzling 401 three layers down.
+`$${` is a literal `${`. **`${VAR:-default}`** uses `default` when `VAR` is unset *or*
+empty, as in the shell. Defaults nest, and are expanded only when used:
+
+```toml
+[storage]
+db_path = "${XDG_DATA_HOME:-${HOME}/.local/share}/clipborg/db.sqlite3"
+```
+
+(That particular one is also what you get by leaving `db_path` unset.) Inside a default,
+`$${` is still the escape, and any `}` that doesn't close a placeholder ends it. Only the
+`:-` form exists: `${VAR-x}` without the colon is an error, as is `${}`. `storage.db_path`
+and `storage.image_dir` also expand a leading `~`.
+
+**An unset variable with no default is an error**, naming the variable and every key that
+referenced it (never a value). An empty expansion is a different value, not a missing one:
+`"${XDG_DATA_HOME}/clipborg"` would quietly become `/clipborg`. Write `${VAR:-}` to say a
+variable may legitimately be unset.
+
+**The exception is a secret** (`api_key`). Config load serves every subcommand, the daemon
+included, so a missing `ANTHROPIC_API_KEY` must not stop clipboard history. An unset one
+expands to the empty string with a warning, and is checked where it is used: an LLM run or
+model discovery against that provider fails with `llm provider <id> has an empty api_key`,
+not a puzzling 401.
 
 [`examples/config.toml`](examples/config.toml) is a complete, copy-paste starting point:
 a test fails the build if a key exists in the code but not in that file, so it is

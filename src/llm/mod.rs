@@ -82,9 +82,9 @@ pub enum ProviderKind {
 }
 
 /// An HTTPS endpoint a prompt can run against, as opposed to a subprocess to
-/// spawn. `api_key` is expected to be an `${ENV}` placeholder in config — it is
-/// expanded at load, and an unset variable is a hard error there, so a live key
-/// never has to be written into a committed file.
+/// spawn. `api_key` is expected to be an `${ENV}` placeholder in config, expanded
+/// at load, so a live key never has to be written into a committed file. An unset
+/// variable expands to empty with a warning; `Provider::key` rejects that at use.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
@@ -144,6 +144,23 @@ impl Provider {
             ProviderKind::Anthropic => "https://api.anthropic.com",
             ProviderKind::Openai => "https://api.openai.com/v1",
         })
+    }
+
+    /// The key to send, or an error naming this provider when it is empty.
+    ///
+    /// Checked here, at the point of use, rather than at config load: an unset `${VAR}`
+    /// expands to an empty string (with a warning) so that every subcommand — the daemon
+    /// above all, which never calls an LLM — still starts. Only an actual request needs
+    /// the key, and it must fail with the provider named, not with an anonymous 401.
+    pub fn key(&self) -> Result<&str> {
+        if self.api_key.is_empty() {
+            bail!(
+                "llm provider {} has an empty api_key (set the environment variable it \
+                 references, or write the key in a local config)",
+                self.id
+            );
+        }
+        Ok(&self.api_key)
     }
 
     /// The models this provider offers *right now*, without going to the network:
@@ -461,6 +478,9 @@ impl LlmConfig {
             None => (spec, None),
         };
         let provider = self.provider(id)?;
+        // Before anything else, and before the discovery round trip below: with no key,
+        // nothing this target could do would succeed.
+        provider.key()?;
         let model = match model {
             Some(m) => {
                 // A configured list is a closed set — a model that isn't in it is
@@ -479,7 +499,9 @@ impl LlmConfig {
                     // Nothing cached and no pin: this is the run that has to ask.
                     provider
                         .refresh_models(Duration::from_secs(self.timeout_secs))
-                        .with_context(|| format!("llm provider {id}: asking which models it has"))?;
+                        .with_context(|| {
+                            format!("llm provider {id}: asking which models it has")
+                        })?;
                     provider.default_model().map_err(|_| e)?
                 }
                 Err(e) => return Err(e),
@@ -618,9 +640,7 @@ impl LlmConfig {
             if providers[..i].iter().any(|q| q.id == p.id) {
                 bail!("duplicate llm provider id: {}", p.id);
             }
-            if p.api_key.is_empty() {
-                bail!("llm provider {} has an empty api_key", p.id);
-            }
+            // An empty `api_key` is deliberately *not* checked here — see `Provider::key`.
             if p.discover && !p.models.is_empty() {
                 bail!(
                     "llm provider {} sets both `models` and `discover`; it either lists its \
@@ -1668,6 +1688,35 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate")
+        );
+    }
+
+    /// An empty key is a load-time non-event — the daemon must start without it — and a
+    /// use-time error that names the provider, before any request goes out.
+    #[test]
+    fn an_empty_api_key_validates_but_fails_at_use_naming_the_provider() {
+        let mut p = provider("anthropic");
+        p.api_key = String::new();
+        let cfg = LlmConfig {
+            providers: vec![p.clone()],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        let err = cfg.api_target("anthropic").unwrap_err().to_string();
+        assert!(
+            err.contains("llm provider anthropic has an empty api_key"),
+            "{err}"
+        );
+        // Discovery is a request too; it must not go out keyless. Unroutable base_url so a
+        // regression fails fast rather than reaching the real endpoint.
+        p.base_url = Some("http://127.0.0.1:1".into());
+        let err = api::fetch_models(&p, Duration::from_millis(50))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("llm provider anthropic has an empty api_key"),
+            "{err}"
         );
     }
 

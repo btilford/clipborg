@@ -68,14 +68,15 @@ pub fn fetch_models(provider: &super::Provider, timeout: Duration) -> Result<Vec
         .http_status_as_error(false)
         .build()
         .into();
+    let key = provider.key()?;
     let request = match provider.kind {
         ProviderKind::Anthropic => agent
             .get(&url)
-            .header("x-api-key", &provider.api_key)
+            .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01"),
         ProviderKind::Openai => agent
             .get(&url)
-            .header("authorization", &format!("Bearer {}", provider.api_key)),
+            .header("authorization", &format!("Bearer {key}")),
     };
     let mut response = request
         .call()
@@ -141,7 +142,7 @@ fn stream_to(
 
     let url = endpoint(target);
     let body = request_body(target, prompt);
-    let key = &target.provider.api_key;
+    let key = target.provider.key()?;
 
     let request = match target.provider.kind {
         ProviderKind::Anthropic => agent
@@ -302,6 +303,26 @@ mod tests {
             },
             model: "m".into(),
         }
+    }
+
+    /// A keyless run ends in one `Error` naming the provider — not a 401 from the far end.
+    #[test]
+    fn a_run_with_an_empty_key_errors_naming_the_provider() {
+        let mut t = target(ProviderKind::Openai);
+        t.provider.api_key = String::new();
+        t.provider.base_url = Some("http://127.0.0.1:1/v1".into());
+        let rx = run_prompt_streaming(
+            t,
+            "hi".into(),
+            Duration::from_millis(50),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let deltas: Vec<Delta> = rx.iter().collect();
+        assert_eq!(deltas.len(), 1, "{deltas:?}");
+        let Delta::Error(msg) = &deltas[0] else {
+            panic!("expected an error: {deltas:?}");
+        };
+        assert!(msg.contains("llm provider p has an empty api_key"), "{msg}");
     }
 
     fn collect(kind: ProviderKind, sse: &str) -> Vec<Delta> {
