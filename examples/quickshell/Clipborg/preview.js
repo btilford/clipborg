@@ -6,12 +6,32 @@
 //
 // classify(entry, content) -> { kind: "markdown" | "code" | "plain", lang: "" | "rust" | … }
 
-var RICH_MAX = 128 * 1024;
+var RICH_MAX = 128 * 1024; // bytes of UTF-8, as `RICH_MAX_BYTES` there
 var PROSE_FILETYPES = ["text", "markdown", "gitcommit", "mail"];
+
+// UTF-8 length of `s` past `max` (stops counting there): a JS length is UTF-16 code units,
+// so non-ASCII text would otherwise pass a cap the Rust side measures in bytes.
+function utf8Over(s, max) {
+    if (s.length > max)
+        return true;
+    if (s.length * 3 <= max)
+        return false;
+    var n = 0;
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c < 0x80) n += 1;
+        else if (c < 0x800) n += 2;
+        else if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { n += 4; i++; }
+        else n += 3;
+        if (n > max)
+            return true;
+    }
+    return false;
+}
 
 function classify(e, content) {
     var s = String(content || "");
-    if (s.length > RICH_MAX)
+    if (utf8Over(s, RICH_MAX))
         return { kind: "plain", lang: "" };
     var ft = e && e.filetype ? String(e.filetype) : "";
     if (ft.length) {
@@ -50,11 +70,16 @@ function fenceLang(ft) {
     }
 }
 
+// Rust's `str::lines`: no empty last line after a trailing "\n", and "\r\n" endings dropped.
+// A bare `split("\n")` makes `"key: value\n"` two lines (so YAML) and leaves a `\r` on each.
 function lines(s) {
-    return s.split("\n");
+    var ls = s.split("\n");
+    if (ls.length && ls[ls.length - 1] === "")
+        ls.pop();
+    return ls.map(function (l) { return l.replace(/\r$/, ""); });
 }
-function hasLine(t, needle) {
-    return lines(t).some(function (l) { return l.replace(/^\s+/, "").indexOf(needle) === 0; });
+function hasLine(ls, needle) {
+    return ls.some(function (l) { return l.replace(/^\s+/, "").indexOf(needle) === 0; });
 }
 
 // A shebang, a whole valid JSON document, an XML/HTML prolog, a unified diff.
@@ -83,7 +108,8 @@ function sniffStrong(s) {
 
 function sniffCode(s) {
     var t = s.replace(/^\s+/, "");
-    var has = function (n) { return hasLine(t, n); };
+    var tl = lines(t); // split once: every check below walks the same lines
+    var has = function (n) { return hasLine(tl, n); };
     var contains = function (n) { return t.indexOf(n) >= 0; };
     if ((has("fn ") && (contains("let ") || contains("->") || contains("::"))) || has("impl ") || has("use std"))
         return "rust";
@@ -100,7 +126,7 @@ function sniffCode(s) {
         return "javascript";
     // Config files: past a leading comment block, `[section]` headers or `key = value` lines;
     // TOML when values look typed, INI otherwise.
-    var body = lines(t).map(function (l) { return l.trim(); })
+    var body = tl.map(function (l) { return l.trim(); })
         .filter(function (l) { return l.length && l[0] !== "#" && l[0] !== ";"; });
     var isSection = function (l) { return l[0] === "[" && l[l.length - 1] === "]"; };
     var isAssign = function (l) {
@@ -115,10 +141,10 @@ function sniffCode(s) {
         });
         return tomlish ? "toml" : "ini";
     }
-    var nonEmpty = lines(t).filter(function (l) { return l.trim().length; }).slice(0, 5);
-    if (nonEmpty.every(isYamlLine) && contains(":") && lines(t).length > 1)
+    var nonEmpty = tl.filter(function (l) { return l.trim().length; }).slice(0, 5);
+    if (nonEmpty.every(isYamlLine) && contains(":") && tl.length > 1)
         return "yaml";
-    if (looksLikeShell(t))
+    if (looksLikeShell(tl))
         return "bash";
     return null;
 }
@@ -140,8 +166,8 @@ var SHELL_COMMANDS = ["sudo", "cd", "ls", "cp", "mv", "rm", "mkdir", "chmod", "c
     "source", "paru", "pacman", "yay", "apt", "brew", "gpg", "tmux", "nvim", "env", "insmod",
     "modprobe", "for", "if", "while", "set", "printf", "tee", "xargs", "jq", "hyprctl", "stow"];
 
-function looksLikeShell(t) {
-    var firstLine = (lines(t)[0] || "").replace(/^! /, "").trim();
+function looksLikeShell(tl) {
+    var firstLine = (tl[0] || "").replace(/^! /, "").trim();
     var word = firstLine.split(/\s+/)[0] || "";
     return SHELL_COMMANDS.indexOf(word) >= 0
         || word.indexOf("./") === 0 || word.indexOf("~/") === 0
@@ -201,18 +227,29 @@ function highlightFile(lang) {
 function colorLinks(md, hex) {
     var out = [];
     var fence = null; // the fence marker while inside a fenced block
+    // Indented code (4 spaces / a tab) can't interrupt a paragraph, so it starts after a
+    // blank line; raw HTML there would show literally. A list continuation indented the same
+    // way is left alone too, which costs only its links' colour.
+    var prevBlank = true, indented = false;
     var ls = String(md).split("\n");
     for (var i = 0; i < ls.length; i++) {
         var l = ls[i];
-        var m = l.match(/^\s{0,3}(`{3,}|~{3,})/);
+        var m = l.match(/^ {0,3}(`{3,}|~{3,})/);
         if (fence) {
             if (m && m[1][0] === fence[0] && m[1].length >= fence.length)
                 fence = null;
             out.push(l);
             continue;
         }
+        var blank = !l.trim().length;
+        indented = !blank && /^( {4}|\t)/.test(l) && (prevBlank || indented);
+        prevBlank = blank;
         if (m) {
             fence = m[1];
+            out.push(l);
+            continue;
+        }
+        if (indented) {
             out.push(l);
             continue;
         }
@@ -229,12 +266,24 @@ function escapeAttr(s) {
 }
 
 function linkSegment(s, hex) {
+    // Images first, and always: Qt's Markdown reader fetches `![](http://…)` over the network
+    // just to render it (verified), so previewing a copied tracking pixel would tell its host
+    // what you copied. Every image — inline, reference or shortcut form — becomes a link to
+    // the same target (`[🖼 alt](url)`), which shows where it points and loads nothing. Raw
+    // `<img>` tags lose their tag the same way.
+    // a badge `[![alt](img)](url)` first: one link to `url`, the image dropped
+    s = s.replace(/\[!\[([^\[\]\n]*)\]\([^()\s]*\)\]\(/g, "[\u{1F5BC} $1](");
+    s = s.replace(/(^|[^\\])!\[/g, "$1[\u{1F5BC} ");
+    s = s.replace(/<img\b[^>]*>/gi, "\u{1F5BC}");
     var a = function (url, text) {
         return "<a href=\"" + escapeAttr(url) + "\"><span style=\"color:" + hex + "\">" + text + "</span></a>";
     };
-    // [text](url) / [text](<url>) / [text](url "title"); not images (`![alt](src)`), not `\[`
-    s = s.replace(/(^|[^!\\])\[([^\]\n]+)\]\(\s*<?([^\s)<>]+)>?(?:\s+"[^"]*")?\s*\)/g, function (all, pre, text, url) {
-        return pre + a(url, text);
+    // [text](url) / [text](<url>) / [text](url "title"), one level of parens in the url
+    // (`…/Foo_(bar)`). Not images (`![alt](src)`), not `\[`, and not a link whose text holds a
+    // bracket: `[![badge](img)](url)` stays whole for Qt rather than being split mid-image.
+    s = s.replace(/\[([^\[\]\n]+)\]\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+"[^"]*")?\s*\)/g, function (all, text, url, at, str) {
+        var before = at > 0 ? str[at - 1] : "";
+        return before === "!" || before === "\\" ? all : a(url, text);
     });
     // <https://…> autolinks
     s = s.replace(/<((?:https?|ftp|mailto):[^\s<>]+)>/g, function (all, url) {

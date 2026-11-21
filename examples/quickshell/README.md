@@ -192,7 +192,13 @@ as plain monospace and nothing else changes. The preview header says what it cho
 (`code (rust)`, `markdown`). Links are drawn in the theme's `accent`: Qt's Markdown reader
 would paint them in the application palette's link blue, which no item property
 reaches, so `[text](url)` and `<https://…>` links are rewritten to inline HTML with
-an explicit colour first (code fences and code spans are left alone).
+an explicit colour first (code fences, code spans and indented code are left alone).
+
+**Images are never loaded in the preview.** Qt's Markdown reader fetches
+`![](http://…)` over the network just to render it, so previewing a copied tracking
+pixel would tell its host what you copied. Every Markdown image — inline, reference,
+or a `[![badge](img)](url)` — is shown as a link instead (`🖼 alt`), and raw `<img>`
+tags are dropped.
 
 ## Command line
 
