@@ -295,8 +295,11 @@ function disarm(s, fetched) {
         var spans = imageSpans(s);
         var swapped = "", at = 0;
         for (var i = 0; i < spans.length; i++) {
+            // own properties only: a URL like `__proto__` must not find the prototype
+            if (!Object.prototype.hasOwnProperty.call(fetched, spans[i].url))
+                continue;
             var path = fetched[spans[i].url];
-            if (!path)
+            if (typeof path !== "string" || !path)
                 continue;
             swapped += s.slice(at, spans[i].start) + "" + kept.length + "";
             kept.push("![" + spans[i].alt.replace(/[\[\]<>\\\r\n]/g, "") + "](" + fileUri(path) + ")");

@@ -1271,8 +1271,13 @@ PanelWindow {
     readonly property string remoteImagesMode: root.remote.preview_images || "off"
     // { id, items, map: url -> path } for the clip last fetched
     property var remoteFetch: null
-    property int fetchingId: -1
-    property bool fetchManual: false
+    // In-flight fetches, oldest first: { id, manual }. Replies on the fetch socket come back in
+    // request order, so each one belongs to the head — never to whatever is selected now.
+    // Reassigned, never mutated, so bindings on it update.
+    property var fetchQueue: []
+    function isFetching(id) {
+        return root.fetchQueue.some(function (q) { return q.id === id; });
+    }
     // Ctrl+I / `:fetch` pressed before the clip's preview loaded: fetch when it lands
     property int fetchPendingId: -1
     readonly property var fetchSocket: fetchLoader.item
@@ -1299,17 +1304,15 @@ PanelWindow {
                 root.setStatus("no remote images in this clip", false);
             return;
         }
-        if (root.fetchingId === e.id || (!manual && root.remoteFetchFor(e.id)))
+        if (root.isFetching(e.id) || (!manual && root.remoteFetchFor(e.id)))
             return;
         if (!root.fetchSocket || !root.fetchSocket.connected) {
             if (manual)
                 root.setStatus("fetch: the clipborg daemon is not reachable", true);
             return;
         }
-        // One fetch at a time on this socket: replies come back in order, and a slow host
-        // holds up only this channel, never list/get.
-        root.fetchingId = e.id;
-        root.fetchManual = manual;
+        // Its own socket: a slow host holds up only this channel, never list/get.
+        root.fetchQueue = root.fetchQueue.concat([{ id: e.id, manual: manual }]);
         root.fetchSocket.write(JSON.stringify({ op: "fetch", id: e.id, kind: "image" }) + "\n");
         root.fetchSocket.flush();
     }
@@ -1321,7 +1324,7 @@ PanelWindow {
             connected: true
             onError: error => {
                 console.log("clipborg: fetch socket error", error);
-                root.fetchingId = -1;
+                root.fetchQueue = []; // their replies are gone with the socket
                 fetchRespawn.restart();
             }
             parser: SplitParser {
@@ -1333,14 +1336,17 @@ PanelWindow {
                     } catch (err) {
                         return;
                     }
-                    const id = root.fetchingId;
-                    root.fetchingId = -1;
+                    const head = root.fetchQueue.length ? root.fetchQueue[0] : null;
+                    root.fetchQueue = root.fetchQueue.slice(1);
+                    if (!head)
+                        return;
                     if (msg.error) {
                         root.setStatus("fetch: " + msg.error, true);
                         return;
                     }
                     const items = msg.items || [];
-                    const map = {};
+                    // no prototype: a clip URL like `__proto__` must not find anything here
+                    const map = Object.create(null);
                     const refused = [];
                     let loaded = 0;
                     items.forEach(function (i) {
@@ -1351,9 +1357,9 @@ PanelWindow {
                             refused.push(i.refused);
                         }
                     });
-                    if (root.fetchManual || refused.length)
+                    if (head.manual || refused.length)
                         root.setStatus(Preview.fetchSummary(loaded, refused), refused.length > 0);
-                    root.remoteFetch = { id: id, items: items, map: map };
+                    root.remoteFetch = { id: head.id, items: items, map: map };
                 }
             }
         }
@@ -2809,7 +2815,7 @@ PanelWindow {
                             text: entry && !previewPane.isImage && previewPane.shownAs.kind === "markdown"
                                 ? Preview.remoteHint(root.remoteImagesMode, Preview.imageUrls(entry.content || "").length,
                                     root.remoteFetchFor(entry.id) ? root.remoteFetchFor(entry.id).items : null,
-                                    root.fetchingId === entry.id)
+                                    root.isFetching(entry.id))
                                 : ""
                             visible: text.length > 0
                             width: parent.width

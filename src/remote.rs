@@ -99,9 +99,27 @@ pub fn handle_fetch(
     });
     items.extend(fetched);
 
-    cache.sweep_orphans(|id| db::get(conn, id).is_ok());
+    cache.sweep_orphans(|id| entry_exists(conn, id));
     cache.enforce_cap(remote.cache_max_bytes);
     Ok(FetchResp { items })
+}
+
+/// Whether entry `id` is still in the db. Only a definite "no such row" is `false`: a busy or
+/// failing db must never read as "gone" and wipe a live clip's downloads.
+fn entry_exists(conn: &Connection, id: i64) -> bool {
+    use rusqlite::OptionalExtension;
+    conn.query_row("SELECT 1 FROM entries WHERE id = ?1", [id], |_| Ok(()))
+        .optional()
+        .map_or(true, |row| row.is_some())
+}
+
+/// Drop the downloads of clips that are gone. Called wherever clips are deleted — the IPC
+/// `delete`, retention pruning, the CLI — so a clip's cache goes with it, and a reused entry
+/// id never inherits an old clip's files.
+pub fn clear_deleted(conn: &Connection, config: &Config) {
+    if let Ok(dir) = config.image_dir() {
+        Cache::new(&dir).sweep_orphans(|id| entry_exists(conn, id));
+    }
 }
 
 fn refused(url: String, why: impl Into<String>) -> FetchItem {
@@ -323,7 +341,15 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
                 let o = v6.octets();
                 return is_public_v4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
             }
+            // 6to4 (2002::/16) reaches the IPv4 address in its next 32 bits
+            if s[0] == 0x2002 {
+                let o = v6.octets();
+                return is_public_v4(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+            }
             !(v6.is_loopback()
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo: tunnels to an embedded address
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) // local-use NAT64
+                || s[..4] == [0x100, 0, 0, 0] // discard-only
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (s[0] & 0xfe00) == 0xfc00 // unique local
@@ -522,8 +548,19 @@ impl Cache {
         crate::secure_fs::create_dir_private(&self.root)?;
         let dir = self.entry_dir(id);
         crate::secure_fs::create_dir_private(&dir)?;
-        let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
-        crate::secure_fs::write_private(&tmp, bytes)?;
+        // Unique per call, and created exclusively: two requests for the same image (both
+        // GUIs in `on` mode) must not write into one temp file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = dir.join(format!(
+            ".{key}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        {
+            use std::io::Write;
+            let mut f = crate::secure_fs::create_new_private(&tmp)?;
+            f.write_all(bytes)?;
+        }
         let path = dir.join(format!("{key}.{ext}"));
         std::fs::rename(&tmp, &path)?;
         Ok(path)
@@ -725,6 +762,11 @@ mod tests {
         assert!(!p("2001:db8::1"));
         assert!(!p("64:ff9b::a00:1")); // NAT64 of 10.0.0.1
         assert!(p("64:ff9b::101:101")); // NAT64 of 1.1.1.1
+        assert!(!p("2002:a00:1::1")); // 6to4 of 10.0.0.1
+        assert!(p("2002:101:101::1")); // 6to4 of 1.1.1.1
+        assert!(!p("2001:0:4136:e378::1")); // Teredo
+        assert!(!p("64:ff9b:1::1"));
+        assert!(!p("100::1"));
         assert!(!p("::"));
     }
 
@@ -1008,10 +1050,25 @@ mod tests {
         );
         assert_eq!(s.seen.lock().unwrap().len(), before);
 
-        // deleting the clip (here: out from under the cache) clears its downloads
+        // deleting the clip (as retention or the CLI does) clears its downloads, and only its
+        let live = match crate::insert::insert_text(
+            &conn,
+            &config,
+            "another clip".into(),
+            crate::insert::Meta::default(),
+        )
+        .unwrap()
+        {
+            crate::insert::Inserted::Stored(live) => live,
+            other => panic!("{other:?}"),
+        };
+        let other = Cache::new(&config.image_dir().unwrap())
+            .store(live, "k", "png", PNG)
+            .unwrap();
         conn.execute("DELETE FROM entries WHERE id = ?1", [id])
             .unwrap();
-        Cache::new(&config.image_dir().unwrap()).sweep_orphans(|id| db::get(&conn, id).is_ok());
+        clear_deleted(&conn, &config);
+        assert!(other.exists(), "a live clip keeps its downloads");
         assert!(!Path::new(&path).exists());
         std::fs::remove_dir_all(dir).ok();
     }

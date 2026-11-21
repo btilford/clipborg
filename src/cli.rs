@@ -446,6 +446,7 @@ pub fn run() -> Result<()> {
             }
             let images = db::delete_ids(&conn, &victims)?;
             unlink_images(&images);
+            crate::remote::clear_deleted(&conn, &config);
             eprintln!("deleted {} entries", victims.len());
         }
         Command::Insert {
@@ -611,6 +612,7 @@ pub fn run() -> Result<()> {
         }
         Command::Prune => {
             unlink_images(&db::prune(&conn, &config.retention)?);
+            crate::remote::clear_deleted(&conn, &config);
         }
         Command::Tui => {
             use std::io::IsTerminal;

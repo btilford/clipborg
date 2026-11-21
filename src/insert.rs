@@ -67,6 +67,7 @@ pub fn insert_text(
         | db::InsertOutcome::Bumped(id) => id,
     };
     unlink_images(&db::prune(conn, &config.retention)?);
+    crate::remote::clear_deleted(conn, config);
     Ok(Inserted::Stored(id))
 }
 

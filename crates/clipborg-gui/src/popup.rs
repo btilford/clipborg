@@ -255,6 +255,9 @@ pub struct Popup {
     preview_task: Option<Task<()>>,
     /// `fetch` answers for the previewed clip, by entry id: its remote images as cached files.
     remote_images: Option<(i64, FetchResp)>,
+    /// Bumped by every `fetch` answer: the preview's TextView id, so a re-fetch that changes
+    /// which images loaded is re-parsed even when the item count is the same.
+    fetch_seq: u64,
     /// The entry a `fetch` is running for, so the preview can say so.
     fetching: Option<i64>,
     /// Ctrl-I / `:fetch` pressed before this entry's preview loaded: fetch when it lands.
@@ -382,6 +385,7 @@ impl Popup {
             preview: None,
             preview_task: None,
             remote_images: None,
+            fetch_seq: 0,
             fetching: None,
             fetch_pending: None,
             query_task: None,
@@ -1650,6 +1654,7 @@ impl Popup {
                             this.say(preview::fetch_summary(loaded, &refused));
                         }
                         this.remote_images = Some((id, resp));
+                        this.fetch_seq += 1;
                     }
                     Err(e) => this.say(format!("fetch: {e:#}")),
                 }
@@ -2615,8 +2620,11 @@ impl Popup {
                             // The TextView keeps its first source per id, so a fetch that
                             // swapped images in needs a new one.
                             ElementId::NamedInteger(
-                                format!("preview-md-{}", fetched.map_or(0, |r| r.items.len()))
-                                    .into(),
+                                format!(
+                                    "preview-md-{}",
+                                    if fetched.is_some() { self.fetch_seq } else { 0 }
+                                )
+                                .into(),
                                 e.id as u64,
                             ),
                             preview::markdown_source(&kind, text, &|url| {
