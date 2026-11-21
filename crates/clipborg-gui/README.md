@@ -374,6 +374,13 @@ rules cover the page URL and its redirects. Open the page
 with Ctrl-A. The metadata is fetched on demand and cached with the clip; storing it on the
 entry (search by title, background fetch) is a separate, later change.
 
+Video pages are different: a screenshot of a player (or a consent wall) is the wrong picture.
+YouTube, Rumble and Vimeo cards come from their oEmbed endpoints (title, channel, thumbnail),
+asked with a canonical URL so share trackers like `?si=` never leave the machine; YouTube falls
+back to its per-video thumbnail. Twitch, Dailymotion, Odysee and other video hosts use their
+page metadata — OpenGraph, Twitter cards, JSON-LD (`VideoObject`) or schema.org microdata —
+and every video card shows the site's own image, with the screenshot as the fallback.
+
 ## App icons
 
 Each row carries the icon of the app it was copied from, found the freedesktop way, as the
@@ -519,5 +526,6 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Preview never loads remote images itself (Markdown images shown as `🖼` links) | ✅ | ✅ |
 | Opt-in remote images: `[remote] preview_images = off\|ask\|on`; `Ctrl+I` / `:fetch`; the daemon downloads (`fetch` op), the preview shows its cached files | ✅ | ✅ |
 | URL card: page screenshot (headless Chromium, run by the daemon) + title / site / description; `[remote] page_thumbnails`, `Ctrl+I` / `:fetch`; `og:image` without a browser; no embedded web view | ✅ | ✅ |
+| Video-site cards: YouTube / Rumble / Vimeo from oEmbed, other video hosts from `og:` / JSON-LD / microdata; the site's image, not a screenshot | ✅ | ✅ |
 | Animated GIF / WebP previews: image clips, fetched remote images (from the daemon's cache) and card thumbnails | ✅ `AnimatedImage` (laid over each remote image in the text layout) | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

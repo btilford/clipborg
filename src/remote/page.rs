@@ -90,25 +90,60 @@ pub(super) fn fetch_page(
     // Metadata, and where the page really is: a redirect the rules refuse stops everything
     // (the browser would follow it too); any other failure (a bot wall, not HTML) only costs
     // the metadata.
+    let video = super::video::video_host(url);
     let (meta, page) = match cached_meta(cache, entry_id, url) {
         // `screenshot` re-runs the URL rules and the resolve check on this address.
         Some(m) => {
             let page = m.final_url.clone().unwrap_or_else(|| url.to_string());
             (Some(m), page)
         }
-        None => match download_from(remote, url, "text/html,application/xhtml+xml", META_BYTES) {
-            Ok((body, final_url)) => {
-                let mut m = parse_meta(&String::from_utf8_lossy(&body), &final_url);
-                m.final_url = Some(final_url.clone());
-                if let Ok(json) = serde_json::to_vec(&m) {
-                    let _ = cache.store(entry_id, &meta_key(url), "json", &json);
+        None => {
+            let found = match &video {
+                // oEmbed first for the hosts that have it; their HTML is a consent wall in
+                // some places and a megabyte of script in all of them
+                Some(host) => match oembed(remote, host, url) {
+                    Some(m) => Ok((Some(m), super::video::canonical(host, url))),
+                    None => page_meta(remote, url),
+                },
+                None => page_meta(remote, url),
+            };
+            match found {
+                Ok((mut m, page)) => {
+                    // YouTube's thumbnail is known from the id alone
+                    if let Some(host) = &video {
+                        let m = m.get_or_insert_with(Meta::default);
+                        m.image = m
+                            .image
+                            .take()
+                            .or_else(|| super::video::known_thumbnail(host));
+                    }
+                    if let Some(m) = &mut m {
+                        m.final_url = Some(page.clone());
+                        if let Ok(json) = serde_json::to_vec(m) {
+                            let _ = cache.store(entry_id, &meta_key(url), "json", &json);
+                        }
+                    }
+                    (m, page)
                 }
-                (Some(m), final_url)
+                Err(why) => return fail(why),
             }
-            Err(e) if e.policy => return fail(e.why),
-            Err(_) => (None, url.to_string()),
-        },
+        }
     };
+
+    // A video page's own preview image beats a screenshot of its player (or its consent
+    // wall); the screenshot stays the fallback.
+    if video.is_some()
+        && let Some(img) = meta.as_ref().and_then(|m| m.image.as_deref())
+    {
+        let mut it = fetch_image(remote, cache, entry_id, img);
+        if it.path.is_some() {
+            it.url = url.into();
+            return FetchResp {
+                items: vec![it],
+                page: meta.as_ref().map(Meta::wire),
+            };
+        }
+    }
 
     let (w, h) = thumb_size(remote.screenshot_width, viewport);
     let key = Cache::key(&format!("{page}#{w}x{h}"));
@@ -143,6 +178,27 @@ pub(super) fn fetch_page(
         items: vec![item],
         page: meta.as_ref().map(Meta::wire),
     }
+}
+
+/// The page's HTML metadata, and the URL its redirects ended at. `Err` only when a rule
+/// refused a hop (the browser would follow it too); any other failure — a bot wall, not HTML —
+/// only costs the metadata.
+fn page_meta(remote: &Remote, url: &str) -> Result<(Option<Meta>, String), String> {
+    match download_from(remote, url, "text/html,application/xhtml+xml", META_BYTES) {
+        Ok((body, final_url)) => Ok((
+            Some(parse_meta(&String::from_utf8_lossy(&body), &final_url)),
+            final_url,
+        )),
+        Err(e) if e.policy => Err(e.why),
+        Err(_) => Ok((None, url.to_string())),
+    }
+}
+
+/// A video host's oEmbed answer, under the same rules as everything else.
+fn oembed(remote: &Remote, host: &super::video::Host, url: &str) -> Option<Meta> {
+    let endpoint = super::video::oembed_url(host, url)?;
+    let (body, _) = download_from(remote, &endpoint, "application/json", 256 * 1024).ok()?;
+    super::video::parse_oembed(&body)
 }
 
 fn meta_key(url: &str) -> String {
@@ -444,12 +500,22 @@ pub(super) fn sweep_stale_profiles() {
 
 // ---- metadata -------------------------------------------------------------------------
 
-/// Title, site, description and preview image from a page's HTML. Regex over the markup,
-/// no DOM: only `<meta>` tags and `<title>` are read, and nothing in the page is run.
+/// Title, site, description and preview image from a page's HTML, from (in that order of
+/// trust) OpenGraph, Twitter cards, JSON-LD (`<script type="application/ld+json">`, schema.org
+/// `VideoObject` / `Article` / …), schema.org microdata (`itemprop`), then `<title>` and
+/// `description`. Regex over the markup and a JSON parse of the JSON-LD blocks: no DOM, and
+/// nothing in the page is run.
 pub(super) fn parse_meta(html: &str, page_url: &str) -> Meta {
     use regex::Regex;
     use std::sync::LazyLock;
-    static META: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<meta\b[^>]*>").unwrap());
+    static META: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<(?:meta|link)\b[^>]*>").unwrap());
+    static LD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)<script\b[^>]*type\s*=\s*["']?application/ld\+json["']?[^>]*>(.*?)</script>"#,
+        )
+        .unwrap()
+    });
     static ATTR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?is)([a-z:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#).unwrap()
     });
@@ -472,7 +538,9 @@ pub(super) fn parse_meta(html: &str, page_url: &str) -> Meta {
                 .map_or("", |v| v.as_str());
             match a[1].to_ascii_lowercase().as_str() {
                 "property" | "name" => key = Some(v.to_ascii_lowercase()),
-                "content" => content = Some(v.to_string()),
+                // microdata, kept apart from `name=`: `itemprop="name"` is a title
+                "itemprop" => key = Some(format!("itemprop:{}", v.to_ascii_lowercase())),
+                "content" | "href" => content = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -480,6 +548,13 @@ pub(super) fn parse_meta(html: &str, page_url: &str) -> Meta {
             tags.push((k, c));
         }
     }
+    let ld = LD
+        .captures_iter(head)
+        .filter_map(|c| serde_json::from_str::<serde_json::Value>(c[1].trim()).ok())
+        .fold(LdMeta::default(), |mut acc, v| {
+            acc.absorb(&v, 0);
+            acc
+        });
     let get = |keys: &[&str], max: usize| -> Option<String> {
         keys.iter().find_map(|k| {
             tags.iter()
@@ -488,39 +563,109 @@ pub(super) fn parse_meta(html: &str, page_url: &str) -> Meta {
                 .filter(|v| !v.is_empty())
         })
     };
-    let title = get(&["og:title", "twitter:title"], 300).or_else(|| {
-        TITLE
-            .captures(head)
-            .map(|c| clean(&c[1], 300))
-            .filter(|t| !t.is_empty())
-    });
+    let ld_clean = |v: &Option<String>, max| {
+        v.as_deref()
+            .map(|s| clean(s, max))
+            .filter(|s| !s.is_empty())
+    };
+    let title = get(&["og:title", "twitter:title"], 300)
+        .or_else(|| ld_clean(&ld.title, 300))
+        .or_else(|| get(&["itemprop:name", "itemprop:headline"], 300))
+        .or_else(|| {
+            TITLE
+                .captures(head)
+                .map(|c| clean(&c[1], 300))
+                .filter(|t| !t.is_empty())
+        });
     let image = get(
         &[
             "og:image",
             "og:image:url",
+            "og:image:secure_url",
             "twitter:image",
             "twitter:image:src",
         ],
         2048,
     )
+    .or_else(|| ld_clean(&ld.image, 2048))
+    .or_else(|| get(&["itemprop:thumbnailurl", "itemprop:image"], 2048))
     .and_then(|i| {
         let base: ureq::http::Uri = page_url.parse().ok()?;
         super::join_location(&base, &i).ok()
     });
     Meta {
         title,
-        site: get(&["og:site_name", "application-name"], 120),
-        description: get(
-            &["og:description", "twitter:description", "description"],
-            600,
-        ),
+        site: get(&["og:site_name", "application-name"], 120).or_else(|| ld_clean(&ld.site, 120)),
+        description: get(&["og:description", "twitter:description"], 600)
+            .or_else(|| ld_clean(&ld.description, 600))
+            .or_else(|| get(&["description", "itemprop:description"], 600)),
         image,
         final_url: None,
     }
 }
 
+/// The first title / description / image / publisher found in a page's JSON-LD, which may be
+/// one object, an array, or an `@graph`.
+#[derive(Default)]
+struct LdMeta {
+    title: Option<String>,
+    description: Option<String>,
+    image: Option<String>,
+    site: Option<String>,
+}
+
+impl LdMeta {
+    fn absorb(&mut self, v: &serde_json::Value, depth: usize) {
+        use serde_json::Value;
+        if depth > 4 {
+            return;
+        }
+        match v {
+            Value::Array(items) => items.iter().for_each(|i| self.absorb(i, depth + 1)),
+            Value::Object(o) => {
+                if let Some(g) = o.get("@graph") {
+                    self.absorb(g, depth + 1);
+                }
+                let s = |k: &str| o.get(k).and_then(Value::as_str).map(String::from);
+                self.title = self
+                    .title
+                    .take()
+                    .or_else(|| s("name").or_else(|| s("headline")));
+                self.description = self.description.take().or_else(|| s("description"));
+                self.image = self.image.take().or_else(|| {
+                    ["thumbnailUrl", "image"]
+                        .iter()
+                        .find_map(|k| o.get(*k).and_then(ld_url))
+                });
+                self.site = self.site.take().or_else(|| {
+                    o.get("publisher")
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A JSON-LD image: a URL string, an `ImageObject` (`url` / `contentUrl`), or a list of either.
+fn ld_url(v: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => items.iter().find_map(ld_url),
+        Value::Object(o) => o
+            .get("url")
+            .or_else(|| o.get("contentUrl"))
+            .and_then(Value::as_str)
+            .map(String::from),
+        _ => None,
+    }
+}
+
 /// Entities decoded, whitespace collapsed, at most `max` characters.
-fn clean(s: &str, max: usize) -> String {
+pub(super) fn clean(s: &str, max: usize) -> String {
     let decoded = decode_entities(s);
     let mut out: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
     if out.chars().count() > max {
@@ -627,6 +772,39 @@ mod tests {
                 .count(),
             300
         );
+    }
+
+    #[test]
+    fn metadata_from_json_ld_and_microdata() {
+        // JSON-LD in an @graph, image as an ImageObject list, publisher as the site
+        let html = r#"<head><title>t</title>
+            <script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+              {"@type":"WebSite","publisher":{"@type":"Organization","name":"Vid Site"}},
+              {"@type":"VideoObject","name":"Video &amp; title","description":"About it",
+               "thumbnailUrl":["/thumbs/1.jpg","/thumbs/2.jpg"]}]}</script>
+            <script type="application/ld+json">not json at all</script></head>"#;
+        let m = parse_meta(html, "https://v.example/watch/1");
+        assert_eq!(m.title.as_deref(), Some("Video & title"));
+        assert_eq!(m.description.as_deref(), Some("About it"));
+        assert_eq!(m.site.as_deref(), Some("Vid Site"));
+        assert_eq!(m.image.as_deref(), Some("https://v.example/thumbs/1.jpg"));
+
+        // microdata only
+        let html = r#"<div itemscope itemtype="https://schema.org/VideoObject">
+            <meta itemprop="name" content="Micro title">
+            <meta itemprop="description" content="Micro desc">
+            <link itemprop="thumbnailUrl" href="https://cdn.example/t.jpg"></div>"#;
+        let m = parse_meta(html, "https://v.example/");
+        assert_eq!(m.title.as_deref(), Some("Micro title"));
+        assert_eq!(m.description.as_deref(), Some("Micro desc"));
+        assert_eq!(m.image.as_deref(), Some("https://cdn.example/t.jpg"));
+
+        // OpenGraph still wins over JSON-LD
+        let html = r#"<meta property="og:title" content="OG">
+            <script type="application/ld+json">{"name":"LD","image":{"url":"https://x/i.png"}}</script>"#;
+        let m = parse_meta(html, "https://v.example/");
+        assert_eq!(m.title.as_deref(), Some("OG"));
+        assert_eq!(m.image.as_deref(), Some("https://x/i.png"));
     }
 
     #[test]
