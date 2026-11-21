@@ -312,6 +312,33 @@ already in the workspace for the TUI, and it covers every language with one feat
 the tree-sitter backend would need a grammar crate for each. Images render from the entry's
 `image_path`.
 
+## App icons
+
+Each row carries the icon of the app it was copied from, found the freedesktop way, as the
+QuickShell dialog does (`src/appicon.rs`): app_class (the Wayland app id) → `.desktop` entry →
+its `Icon=` → a file in the icon theme. The `Icon=` matters: `brave-browser`'s icon is
+`brave-desktop`. Matching is lenient, since app ids and desktop-file ids disagree on case and
+reverse-DNS prefixes: exact id, then case-insensitive id, then `StartupWMClass`, then the last
+reverse-DNS component (`org.gnome.Nautilus` for `nautilus`). The themes searched are the
+current one (kdeglobals, GTK's settings.ini, gsettings) and what it inherits, then `hicolor`,
+`Adwaita`, `breeze`, then `pixmaps`; each theme's `index.theme` says where each size lives, and
+scalable or ~32 px icons are preferred. PNG and SVG only (GPUI can't draw XPM). An absolute
+`Icon=` path is used as is.
+
+The first lookup reads every `.desktop` file, so lookups run on the background executor and are
+cached for the life of the process; a row shows only its category glyph until its icon lands.
+Placement follows QML: flat rows show the app icon; in tree mode the app header carries it
+and the rows under it don't repeat it; under a urls-tab site header (which names no app) the
+row keeps it. No match, macOS, or Windows: just the glyph.
+
+## Open and close
+
+The popup fades in over `anim_med` when it opens and fades out over `anim_med` when it closes
+(Esc, Enter, a click, focus loss, a second launch), like the QML dialog's opacity behaviour.
+The fade is the content only: the compositor's blur behind it appears and goes at once. Closing
+is not delayed by it — a copy or action has reached the daemon before the fade starts, and keys
+are ignored while it runs. `anim_med = 0` turns both off.
+
 ## Key map
 
 The handler is `src/keymap.rs`, a pure function with unit tests. Its structure follows the
@@ -343,7 +370,7 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | Ctrl-T | flat ⇄ tree (`group_by` app, or host on the urls tab) | ✅ | |
 | Alt-H / Alt-L | fold, or step out / unfold, or step in (tree) | ✅ | |
 | Alt-R / Alt-M | unfold all / fold all | ✅ | |
-| Ctrl-D | delete entry | ✅ | sends `ids: [id]` (see Known gaps) |
+| Ctrl-D | delete entry | ✅ | sends `ids: [id]` |
 | Ctrl-Shift-D | delete every entry from this app | ✅ | |
 | Ctrl-Shift-X | bulk-delete mode | ✅ | |
 | Space / a / A (bulk) | toggle / all / none | ✅ | |
@@ -354,6 +381,10 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
 | `:` | command line (not in QML): `:set`, `:w`, `:q`, `:tab`, `:pin`, … | new | anywhere, incl. an empty search; see Command line |
 | Ctrl-, / ⚙ | settings panel (not in QML) | new | `--settings` opens on it; vim keys, `:w` saves; see Settings screen |
+| click a row | copy back and close (Enter's path) | ✅ | in bulk mode a click toggles the row's mark instead |
+| click a tree header | fold / unfold it | ✅ | |
+| click an action or pin mode | run it / set it | ✅ | QML's pin picker only selects on click; here it sets, like Enter |
+| click a tab / ⚙ | switch tab / settings | ✅ | |
 | Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
 | t / h (LLM list) | tmux run / backend picker | ❌ | LLM |
 | c/y, i, j/k, Enter (LLM result) | copy / insert / scroll | ❌ | LLM |
@@ -364,16 +395,10 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
   result view.
 - **Preview.** Language detection without a `filetype` is a heuristic: a wrong guess shows
   wrong colours, never wrong text. Syntax colours are gpui-component's stock dark/light
-  palette, not derived from wallust. App icons are category glyphs rather than freedesktop
-  icon lookups.
-- **No shader effects** (EnergyBorder, Shimmer, Reflection) and no open/close animation.
-  `anim_med` is carried but unused.
+  palette, not derived from wallust.
+- **No shader effects** (EnergyBorder, Shimmer, Reflection).
 - **Copy and act block the UI thread** for the one round trip before exit, a few ms. Every
   other request runs on the background executor.
 - **macOS blur corners.** `NSVisualEffectView` fills the window rectangle, so blur may show
   outside the rounded frame. That needs a Mac to fix and verify.
 - **Not run on X11, macOS or Windows yet**, and the macOS build isn't even type-checked. See the table above.
-- **QML dialog bug found while porting.** Its Ctrl-D sends `{"op":"delete","id":N}`, but the
-  `delete` op only reads `ids`. The daemon therefore sees an unconstrained delete and refuses
-  it, and Ctrl-D in the QuickShell dialog does nothing. This crate sends `ids: [N]`. The QML
-  is not changed here.

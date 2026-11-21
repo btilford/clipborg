@@ -2,6 +2,7 @@
 //! daemon, in GPUI. Run it to summon the popup; run it again (or press Esc, or click away)
 //! to dismiss it. Talks to the daemon only over `clipborg.sock`.
 
+mod appicon;
 mod command;
 mod icons;
 mod instance;
@@ -270,7 +271,8 @@ fn main() -> Result<()> {
         })
         .detach();
 
-        // A second `clipborg-gui` = toggle = close this one.
+        // A second `clipborg-gui` = toggle = close this one (fading out, as any close does).
+        let v = view.clone();
         cx.spawn(async move |cx| {
             let inst = instance;
             let toggled = cx
@@ -281,7 +283,7 @@ fn main() -> Result<()> {
                 })
                 .await;
             if toggled.1.is_some() {
-                cx.update(|cx| cx.quit());
+                cx.update(|cx| v.update(cx, |p, cx| p.close(cx)));
             }
             drop(toggled.0);
         })
