@@ -39,3 +39,17 @@ gpui-kit = "=0.10.0"
 # workspace already builds syntect (the TUI uses it) and it covers every language with one
 # feature instead of one grammar crate each.
 gpui-component = { version = "=0.10.0", features = ["syntect"] }
+
+# The preview's media player (`player.rs`): GStreamer's playbin decoding into an appsink, each
+# BGRA frame painted as a gpui RenderImage. gstreamer-rs is MIT/Apache-2.0; GStreamer itself is
+# LGPL, linked dynamically from the system. Optional (on by default) so the popup still builds
+# where GStreamer's development files aren't installed: `--no-default-features` drops the
+# player and nothing else. `image` is named only for `image::Frame`, which RenderImage takes —
+# the same 0.25 the workspace and gpui already build.
+gstreamer = { version = "0.25", optional = true }
+gstreamer-app = { version = "0.25", optional = true }
+image = { version = "0.25.10", default-features = false, optional = true }
+
+[features]
+default = ["media"]
+media = ["dep:gstreamer", "dep:gstreamer-app", "dep:image"]

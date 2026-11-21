@@ -43,8 +43,17 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # clipborg-gui's media player (the default `media` feature) links GStreamer; the vp8
+      # encoder and webm muxer are for its decode test.
+      - name: GStreamer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good
       - run: cargo test
       - run: cargo clippy --all-targets
+      # the popup without the player must keep building too
+      - run: cargo check -p clipborg-gui --no-default-features
 
   macos:
     strategy:
@@ -68,6 +77,8 @@ jobs:
           sw_vers
           uname -m
 
+      # clipborg-gui's media player (the default `media` feature) links GStreamer.
+      - run: brew install gstreamer pkgconf
       # The first time this crate has ever been compiled *and linked* for macOS.
       - run: cargo build
       - run: cargo test

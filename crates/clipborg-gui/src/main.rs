@@ -8,6 +8,8 @@ mod icons;
 mod instance;
 mod keymap;
 mod model;
+#[cfg(feature = "media")]
+mod player;
 mod popup;
 mod preview;
 mod settings;

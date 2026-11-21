@@ -135,7 +135,7 @@ pub fn disarm_images_with(md: &str, fetched: &dyn Fn(&str) -> Option<String>) ->
                 .chars()
                 .filter(|c| !matches!(c, '[' | ']' | '<' | '>' | '\\' | '\n' | '\r'))
                 .collect();
-            kept.push(format!("![{alt}]({})", file_uri(&path)));
+            kept.push(format!("![{alt}]({})", file_uri_of(&path)));
             at = span.range.end;
         }
         swapped.push_str(&s[at..]);
@@ -353,6 +353,58 @@ pub fn site_line(site: Option<&str>, url: &str) -> String {
     }
 }
 
+/// What the player opens: the daemon's `MEDIA_EXTS`.
+const MEDIA_EXTS: &[&str] = &[
+    "mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "ogg", "oga", "opus", "flac", "wav", "aac",
+];
+
+pub fn is_media_path(p: &str) -> bool {
+    p.rsplit_once('.')
+        .is_some_and(|(_, ext)| MEDIA_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// A copied path to a local media file (an absolute path or a `file://` URI). Same rule as
+/// the QML dialog's `localMedia` (`preview.js`).
+pub fn local_media(e: &Entry) -> Option<String> {
+    if e.category != "file-path" && e.category != "text" {
+        return None;
+    }
+    let t = e.content.as_deref()?.trim();
+    let path = if t.len() > 7 && t[..7].eq_ignore_ascii_case("file://") {
+        let rest = &t[7..];
+        percent_decode(rest.strip_prefix("localhost").unwrap_or(rest))?
+    } else {
+        t.to_string()
+    };
+    (path.starts_with('/') && !path.contains('\n') && is_media_path(&path)).then_some(path)
+}
+
+/// The line about a URL clip's remote media (`[remote] media`). Same words as the QML
+/// dialog's `mediaHint`.
+pub fn media_hint(
+    mode: clipborg_ipc::RemoteMode,
+    fetched: Option<&clipborg_ipc::FetchResp>,
+    fetching: bool,
+) -> Option<String> {
+    if mode != clipborg_ipc::RemoteMode::Ask {
+        return None;
+    }
+    if fetching {
+        return Some("\u{25B6} fetching media…".into());
+    }
+    let Some(r) = fetched else {
+        return Some("\u{25B6} media · Space in the preview or :play to fetch and play".into());
+    };
+    match r.items.first() {
+        Some(i) if i.path.is_some() || i.stream.is_some() => None,
+        i => Some(format!(
+            "\u{25B6} no media: {}",
+            i.and_then(|i| i.refused.as_deref())
+                .unwrap_or("nothing came back")
+        )),
+    }
+}
+
 /// The status line after a page card's `fetch`.
 pub fn page_summary(r: &clipborg_ipc::FetchResp) -> String {
     match r.items.first() {
@@ -381,7 +433,7 @@ fn refused_suffix(refused: &[&str]) -> String {
 /// A `file://` URI for a local path, percent-encoding everything but unreserved characters and
 /// `/`, so a path with spaces or parentheses is still one Markdown link destination.
 /// [`local_image_path`] decodes it back.
-fn file_uri(path: &str) -> String {
+pub fn file_uri_of(path: &str) -> String {
     let mut out = String::from("file://");
     for b in path.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
@@ -955,6 +1007,58 @@ mod tests {
         assert_eq!(
             site_line(Some("github.com"), "https://github.com/x"),
             "github.com"
+        );
+    }
+
+    #[test]
+    fn media_clips() {
+        let e = |cat: &str, c: &str| Entry {
+            category: cat.into(),
+            content: Some(c.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            local_media(&e("file-path", " /home/u/Videos/a b.MP4 \n")).as_deref(),
+            Some("/home/u/Videos/a b.MP4")
+        );
+        assert_eq!(
+            local_media(&e("file-path", "file:///home/u/a%20b.mp3")).as_deref(),
+            Some("/home/u/a b.mp3")
+        );
+        assert_eq!(local_media(&e("file-path", "/home/u/a.txt")), None);
+        assert_eq!(local_media(&e("url", "https://h/a.mp4")), None);
+        assert_eq!(local_media(&e("file-path", "relative/a.mp4")), None);
+
+        use clipborg_ipc::{FetchItem, FetchResp, RemoteMode::*};
+        let r = |path: Option<&str>, stream: Option<&str>, refused: Option<&str>| FetchResp {
+            items: vec![FetchItem {
+                url: "u".into(),
+                path: path.map(String::from),
+                stream: stream.map(String::from),
+                refused: refused.map(String::from),
+            }],
+            page: None,
+        };
+        assert_eq!(media_hint(Off, None, false), None);
+        assert_eq!(
+            media_hint(Ask, None, false).unwrap(),
+            "\u{25B6} media · Space in the preview or :play to fetch and play"
+        );
+        assert_eq!(
+            media_hint(Ask, None, true).unwrap(),
+            "\u{25B6} fetching media…"
+        );
+        assert_eq!(
+            media_hint(Ask, Some(&r(Some("/c/a.mp4"), None, None)), false),
+            None
+        );
+        assert_eq!(
+            media_hint(Ask, Some(&r(None, Some("https://s/x"), None)), false),
+            None
+        );
+        assert_eq!(
+            media_hint(Ask, Some(&r(None, None, Some("timed out"))), false).unwrap(),
+            "\u{25B6} no media: timed out"
         );
     }
 
