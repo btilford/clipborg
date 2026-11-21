@@ -486,6 +486,12 @@ PanelWindow {
             root.openCmdline(true);
             return;
         }
+        // Resolve the editor before the credential check: a "no editor" error after the user
+        // has already answered `y` to "this looks like a credential" is a wasted confirm.
+        if ((kind === "edit" || kind === "gedit") && !root.editorFor(kind, cmd).length) {
+            root.setStatus(kind === "gedit" ? "E: no graphical editor — :set gui_editor=code (or :gedit zed)" : "E: no editor — :set editor=nvim, or set $EDITOR", true);
+            return;
+        }
         const p = { kind: kind, cmd: cmd, target: item, reason: "" };
         if (item.kind === "register") {
             root.fetchAndStart(p);
@@ -511,6 +517,14 @@ PanelWindow {
             op: "inspect",
             id: item.id
         });
+    }
+    // The editor `:edit` / `:gedit` would run: the command's own argument, else the setting
+    // (and `$EDITOR` for `:edit`). "" when there is none.
+    function editorFor(kind, arg) {
+        const own = (arg || "").trim();
+        if (own.length)
+            return own;
+        return kind === "gedit" ? root.settings.values.gui_editor : (root.settings.values.editor || Quickshell.env("EDITOR") || "");
     }
     function shellConfirmKey(e) {
         const p = root.shellPending;
@@ -563,11 +577,7 @@ PanelWindow {
                 return;
             }
             const gui = p.kind === "gedit";
-            const editor = (p.cmd || "").trim() || (gui ? root.settings.values.gui_editor : (root.settings.values.editor || Quickshell.env("EDITOR") || ""));
-            if (!editor.length) {
-                root.setStatus(gui ? "E: no graphical editor — :set gui_editor=code (or :gedit zed)" : "E: no editor — :set editor=nvim, or set $EDITOR", true);
-                return;
-            }
+            const editor = root.editorFor(p.kind, p.cmd); // checked non-empty in launch()
             const script = Shell.editScript(editor, file, entry ? entry.filetype : "");
             // :edit runs its editor in a terminal unless it's a known graphical one; :gedit
             // runs it directly unless it's a known terminal one.
@@ -581,6 +591,7 @@ PanelWindow {
         }
         // Write the temp file first; the detached terminal / editor removes it when done.
         clipWriter.after = argv;
+        clipWriter.file = file;
         clipWriter.clip = content;
         clipWriter.environment = { CLIPBORG_FILE: file };
         clipWriter.stdinEnabled = true;
@@ -611,13 +622,15 @@ PanelWindow {
         const v = root.shellView;
         if (!v || v.state !== "running")
             return;
-        const cur = v[stream];
         // Keep draining past the cap (the parser keeps reading), so a chatty command never
-        // blocks on a full pipe; just stop keeping it.
-        const room = Shell.OUTPUT_CAP - cur.length;
+        // blocks on a full pipe; just stop keeping it. The cap is in UTF-8 bytes, as in the
+        // GPUI popup — a JS length counts UTF-16 units.
+        const used = v[stream + "Bytes"] || 0;
+        const take = Shell.utf8Take(data, Shell.OUTPUT_CAP - used);
         const patch = {};
-        patch[stream] = cur + (room > 0 ? data.slice(0, room) : "");
-        patch.truncated = v.truncated || data.length > room;
+        patch[stream] = v[stream] + take.text;
+        patch[stream + "Bytes"] = used + take.bytes;
+        patch.truncated = v.truncated || take.cut;
         root.shellView = Object.assign({}, v, patch);
     }
     function stopShell(why) {
@@ -713,6 +726,7 @@ PanelWindow {
         id: clipWriter
         property var clip: null
         property var after: []
+        property string file: ""
         command: ["sh", "-c", Shell.RUNNER, "clipborg-write"]
         onStarted: {
             if (clip !== null)
@@ -725,7 +739,9 @@ PanelWindow {
                 root.setStatus("E: couldn't write the clip to a temp file", true);
                 return;
             }
-            Quickshell.execDetached(after);
+            // Through Shell.LAUNCH: if the terminal / editor isn't installed, nothing would ever
+            // run the script that removes the temp file — and it holds the clip.
+            Quickshell.execDetached(["sh", "-c", Shell.LAUNCH, "clipborg-launch", file].concat(after));
             root.closeRequested();
         }
     }

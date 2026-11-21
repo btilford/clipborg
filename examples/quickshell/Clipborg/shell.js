@@ -255,5 +255,30 @@ var RUNNER =
     "exec 3< \"$CLIPBORG_FILE\"\n" +
     RUN_TAIL;
 
+// Starts a detached terminal / editor (argv after $1) and removes the temp file $1 when that
+// couldn't even start (126/127: not executable / not found). Any other exit leaves the file to
+// the launched script — a single-instance terminal returns at once while its window still
+// needs the file.
+var LAUNCH =
+    "f=$1; shift\n" +
+    "\"$@\"\n" +
+    "s=$?\n" +
+    "if [ \"$s\" -eq 126 ] || [ \"$s\" -eq 127 ]; then rm -f -- \"$f\"; fi\n";
+
 // Same, for a clip with no text (an image, whose `%` is its own file): no stdin, no temp file.
 var RUNNER_NOFILE = "exec 3< /dev/null\n" + RUN_TAIL;
+
+// The longest prefix of `s` that fits in `maxBytes` of UTF-8: { text, bytes, cut }. Never splits
+// a surrogate pair.
+function utf8Take(s, maxBytes) {
+    var n = 0, i = 0;
+    while (i < s.length) {
+        var c = s.charCodeAt(i);
+        var w = c < 0x80 ? 1 : c < 0x800 ? 2 : (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) ? 4 : 3;
+        if (n + w > maxBytes)
+            break;
+        n += w;
+        i += w === 4 ? 2 : 1;
+    }
+    return { text: s.slice(0, i), bytes: n, cut: i < s.length };
+}
