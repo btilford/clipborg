@@ -405,6 +405,10 @@ pub fn media_hint(
     }
 }
 
+/// Media that is there to play (a local file, or already fetched) but not opened yet: opening
+/// waits for Space. Same words as the QML dialog's `LOCAL_MEDIA_HINT`.
+pub const READY_MEDIA_HINT: &str = "\u{25B6} media · Space in the preview or :play to play";
+
 /// The status line after a page card's `fetch`.
 pub fn page_summary(r: &clipborg_ipc::FetchResp) -> String {
     match r.items.first() {

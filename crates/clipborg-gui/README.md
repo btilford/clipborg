@@ -389,13 +389,19 @@ A clip that is a path to a local media file (`.mp4`, `.webm`, `.mkv`, `.mov`, `.
 `playbin` plays it with its own audio sink, and its video goes through `videoconvert` into an
 `appsink` that asks for BGRA — the byte order gpui uploads — so each frame is painted as a
 `RenderImage` with no conversion in Rust; the texture a new frame replaces is dropped from the
-atlas right away. Opening a clip prerolls its first frame and **never plays**: in preview
-focus, Space plays / pauses, ←/→ seek 5 s and m mutes; `:play` does what Space does.
+atlas right away, and the last one when the player closes. **Nothing is opened until you
+press Space** — opening a stream is already a network request, and a file is opened only if
+its first bytes are a media container (a playlist saved as `.mp4` would make GStreamer fetch
+its segments) — and nothing autoplays: in preview focus the first Space opens and starts it,
+then Space plays / pauses, ←/→ seek 5 s and m mutes; `:play` does what Space does. Moving to
+another clip closes it, and a Space pressed while a preview was loading is forgotten if you
+move on.
 
 A URL clip plays too when `[remote] media = "ask"`: Space asks the daemon (`fetch kind=media`,
 yt-dlp under the fetch rules), which downloads into the clip's cache, and the player opens the
 local file; with `media_delivery = "stream"` it opens the stream URL instead. A stream is only
-ever opened on that key press, because even a paused stream fetches.
+ever opened on that key press, because even a paused stream fetches. The rules cover the page
+URL; yt-dlp follows redirects and embedded media URLs itself.
 
 The player is the `media` feature, on by default. It needs GStreamer 1.x at build time
 (`gstreamer`, `gst-plugins-base` development files) and at run time, plus decoders for what

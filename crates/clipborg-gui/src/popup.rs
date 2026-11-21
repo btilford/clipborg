@@ -1556,8 +1556,14 @@ impl Popup {
 
     /// Debounced `get` for the selected clip. Register rows already carry their content.
     fn load_preview(&mut self, cx: &mut Context<Self>) {
-        // a player belongs to the clip it was opened for
-        self.sync_player();
+        // a player belongs to the clip it was opened for, and a pending Space to the clip it
+        // was pressed on: moving away forgets it, so coming back later never plays by itself
+        self.sync_player(cx);
+        if self.play_pending.is_some()
+            && self.play_pending != self.model.current_clip().map(|c| c.id)
+        {
+            self.play_pending = None;
+        }
         let Some(row) = self.model.current().cloned() else {
             self.preview = None;
             self.preview_task = None;
@@ -1588,7 +1594,7 @@ impl Popup {
                 if this.model.current_clip().map(|e| e.id) == Some(id) {
                     if let Ok(r) = res {
                         this.preview = Some(r.entry);
-                        this.sync_player();
+                        this.sync_player(cx);
                         if this.play_pending.take() == Some(id) {
                             this.play_media(cx);
                         }
@@ -1725,6 +1731,16 @@ impl Popup {
         })
     }
 
+    fn player_open_for(&self, id: i64) -> bool {
+        #[cfg(feature = "media")]
+        return self.player.as_ref().is_some_and(|s| s.id == id);
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
     fn media_fetch_for(&self, id: i64) -> Option<&FetchResp> {
         self.media_fetch
             .as_ref()
@@ -1746,29 +1762,24 @@ impl Popup {
         item.stream.clone().map(|s| (s, true))
     }
 
-    /// After the preview changes: drop a player that belongs to another clip, and open (paused)
-    /// a local or downloaded file so its first frame shows. Opening never plays.
+    /// After the preview changes: close a player that belongs to another clip. Nothing is
+    /// opened here — not even paused for a first frame: opening a stream is a network
+    /// request, and a file's container is checked first. Space opens it.
     #[cfg(feature = "media")]
-    fn sync_player(&mut self) {
-        let want = self
-            .media_entry()
-            .and_then(|e| self.media_uri(e).map(|u| (e.id, u)));
-        match want {
-            Some((id, (uri, false)))
-                if self
-                    .player
-                    .as_ref()
-                    .is_none_or(|s| s.id != id || s.uri != uri) =>
-            {
-                self.player = MediaSlot::open(id, uri).map_err(|e| self.say(e)).ok();
+    fn sync_player(&mut self, cx: &mut Context<Self>) {
+        let keep = self.media_entry().map(|e| e.id);
+        if self.player.as_ref().is_some_and(|s| Some(s.id) != keep)
+            && let Some(slot) = self.player.take()
+        {
+            // its last frame's texture: out of the atlas once this update has finished
+            if let Some((_, img)) = slot.image.borrow_mut().take() {
+                cx.defer(move |cx| cx.drop_image(img, None));
             }
-            Some((id, _)) if self.player.as_ref().is_some_and(|s| s.id == id) => {}
-            Some(_) | None => self.player = None,
         }
     }
 
     #[cfg(not(feature = "media"))]
-    fn sync_player(&mut self) {}
+    fn sync_player(&mut self, _cx: &mut Context<Self>) {}
 
     /// Space / `:play`: play or pause; for a URL clip with nothing fetched yet, fetch it from
     /// the daemon first (yt-dlp) and start it when it lands. Never runs on its own.
@@ -2822,6 +2833,13 @@ impl Popup {
                             self.media_fetching == Some(e.id),
                         )
                     })
+                    .or_else(|| {
+                        // there to play (a local file, or fetched) but not opened yet
+                        let ready = self.media_entry().is_some_and(|m| m.id == e.id)
+                            && self.media_uri(e).is_some()
+                            && !self.player_open_for(e.id);
+                        ready.then(|| preview::READY_MEDIA_HINT.to_string())
+                    })
                     .map(|h| div().text_size(small).text_color(sub).mb(px(6.)).child(h));
                 #[cfg(feature = "media")]
                 let media_view = self.player.as_ref().filter(|s| s.id == e.id).map(|s| {
@@ -3474,6 +3492,20 @@ struct MediaSlot {
 #[cfg(feature = "media")]
 impl MediaSlot {
     fn open(id: i64, uri: String) -> Result<Self, String> {
+        // A file is opened only if it is a media container by its bytes: GStreamer picks its
+        // demuxer from the content, so a playlist saved as `.mp4` would fetch its segments.
+        if let Some(path) = preview::local_image_path(&uri) {
+            let mut head = [0u8; 16];
+            let n = std::fs::File::open(&path)
+                .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+                .map_err(|e| format!("player: {}: {e}", path.display()))?;
+            if !clipborg_ipc::remote::is_media_container(&head[..n]) {
+                return Err(format!(
+                    "player: {} is not a media file (by its contents)",
+                    path.display()
+                ));
+            }
+        }
         let player = crate::player::Player::open(&uri).map_err(|e| format!("player: {e:#}"))?;
         Ok(Self {
             id,
