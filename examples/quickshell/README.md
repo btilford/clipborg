@@ -3,7 +3,8 @@
 A [quickshell](https://quickshell.org) GUI for clipborg: fullscreen wlr-layershell
 overlay, search + flat/tree list + preview pane + actions + LLM prompts + pin +
 delete + bulk delete. Feature parity with `clipborg tui`, over the same IPC
-socket — no shared state beyond `$XDG_RUNTIME_DIR/clipborg.sock`.
+socket — no shared state beyond `$XDG_RUNTIME_DIR/clipborg.sock`. It is at parity
+with the GPUI popup (`crates/clipborg-gui`); see [Parity](#parity-quickshell-dialog--gpui-popup).
 
 Tested against **quickshell 0.3.0**.
 
@@ -170,6 +171,44 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 In the list, a letter that isn't a key above is swallowed rather than typed into a
 search the list has focus over.
 
+## Preview
+
+Text clips render as one of three things, chosen by `Clipborg/preview.js` — a port of
+the GPUI popup's classifier (`src/preview.rs` there), so a clip previews the same way
+in both:
+
+| Shown as | When |
+|---|---|
+| **Markdown** | `filetype` is `markdown`, or the text has a standalone heading, a fence, a checkbox or a link plus enough other Markdown structure |
+| **Highlighted code** | `filetype` is set, or the content sniffs as code: a shebang, valid JSON, XML/HTML, a diff, TOML/INI/YAML, keyword shapes (Rust, Python, Lua, Go, SQL, JS), or a shell command line |
+| **Plain text** | everything else, and anything over 128 KiB |
+
+Markdown is Qt's own reader (`TextEdit.MarkdownText`). Code is highlighted by KDE's
+**KSyntaxHighlighting** when its QML module is installed (`syntax-highlighting` on
+Arch, `qml6-module-org-kde-syntaxhighlighting` on Debian), in its dark or light theme
+picked from `bg`'s luminance. It is an **optional** dependency: the highlighter lives
+in `CodeHighlighter.qml`, loaded through a `Loader`, so without the module code shows
+as plain monospace and nothing else changes. The preview header says what it chose
+(`code (rust)`, `markdown`). Links are drawn in the theme's `accent`: Qt's Markdown reader
+would paint them in the application palette's link blue, which no item property
+reaches, so `[text](url)` and `<https://…>` links are rewritten to inline HTML with
+an explicit colour first (code fences, code spans and indented code are left alone).
+
+**Nothing in the preview loads from the network.** Qt's Markdown reader fetches over the
+network just to render — verified with a local listener for `![](http://…)` images and for raw
+HTML carrying `background="…"` attributes or CSS `url(…)` — so previewing a copied tracking
+pixel would tell its host what you copied. Outside fenced code blocks:
+- every Markdown image (inline, reference, or a `[![badge](img)](url)`) is shown as a `🖼 alt`
+  link instead, and raw `<img>` tags become `🖼`;
+- raw HTML tags with attributes, `<style>`/`<link>`, and tags at the start of a line (which
+  would open an HTML block) show as text; inline tags like `<b>` still render.
+
+The rewrite runs over whole runs of text, not line by line, so it also catches images and tags
+split across lines or sitting in a list continuation, and fences are recognised by CommonMark's
+own rules. A test battery of 16 such inputs makes no request at all. The cost is fidelity in a
+rare case: the same constructs inside inline code or an indented code block show rewritten.
+Loading remote content will be an explicit opt-in (`[remote]`).
+
 ## Command line
 
 `:` opens a vim-style command line in the status line — from the list, the preview,
@@ -253,8 +292,8 @@ clip by `clipborg insert --source dialog-edit` (so the daemon's credential gate
 applies, and `clipborg` must be on `PATH`); an unchanged one is not. Graphical editors
 must block until closed: `--wait` / `-f` / `--block` is added for code, codium, zed,
 subl, gvim, mvim, kate, gnome-text-editor and the JetBrains launchers, exactly as in
-the GPUI popup. The GPUI popup's built-in editor (`:edit builtin`) is **not** ported:
-the dialog has no text editor of its own.
+the GPUI popup. The GPUI popup's built-in editor (`:edit builtin`) is deliberately
+not part of the dialog: an external editor covers it.
 
 ## Settings
 
@@ -313,3 +352,24 @@ dlg.handleKey({ key: Qt.Key_Colon, text: ":", modifiers: 0, accepted: false });
 
 To look at it, show it from the probe with the grab turned off:
 `WlrLayershell.keyboardFocus: WlrKeyboardFocus.None` on the instance.
+
+## Parity: QuickShell dialog ↔ GPUI popup
+
+The two front-ends speak the same socket protocol and aim for the same features. Where
+they differ, it is on purpose and listed here; keep this table identical in
+`examples/quickshell/README.md` and `crates/clipborg-gui/README.md`.
+
+| Feature | QuickShell dialog | GPUI popup |
+|---|---|---|
+| LLM panel: `Ctrl+L` prompts, streamed run, `t` tmux, `h` backend picker, result view | ✅ | ✅ (plus a `:llm` command) |
+| Per-row app icons (app id → `.desktop` → `Icon=` → icon theme) | ✅ | ✅ Linux; category glyph elsewhere |
+| Mouse: click row = copy, click header = fold, click an action / pin mode | ✅ | ✅ |
+| Open/close fade (`anim_med`) | ✅ | ✅ |
+| `:` command line (`:set`, `:w`/`:q`, `:tab`, `:tree`, `:pin`, `:delete`, `:help`) | ✅ | ✅ |
+| `:!cmd`, `:term`, `:edit`, `:gedit`, `:yank`/`:save`, interactive guard, secret/pinned confirm | ✅ (no `:edit builtin`: not needed, an external editor covers it) | ✅ |
+| Settings panel (`Ctrl+,`, ⚙, `:settings`) | ✅ icon + basic items in `dialog.json`; **no theming** — the host shell themes the dialog | ✅ full theme in `gui.toml` |
+| List / preview focus with vim keys (`j`/`k`, `gg`/`G`, `/`) | ✅ | ✅ |
+| Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
+| Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
+| `Ctrl+D` delete | ✅ | ✅ |
+| Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |
