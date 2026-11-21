@@ -259,3 +259,22 @@ fn llm_stream_frames() {
         json!({"event": "delta", "text": "x"})
     );
 }
+
+#[test]
+fn llm_stream_unknown_events_decode() {
+    // A newer daemon's event, with or without fields, is `Unknown` — not a decode error that
+    // would end the stream as malformed.
+    let f = |v: Value| serde_json::from_value::<LlmFrame>(v).unwrap();
+    assert_eq!(f(json!({"event": "progress"})), LlmFrame::Unknown);
+    assert_eq!(
+        f(json!({"event": "tool_call", "name": "grep", "args": {"q": "x"}})),
+        LlmFrame::Unknown
+    );
+    // The known events are unchanged by the catch-all.
+    assert_eq!(
+        f(json!({"event": "delta", "text": "x"})),
+        LlmFrame::Delta { text: "x".into() }
+    );
+    // A frame with no `event` tag at all is still an error.
+    assert!(serde_json::from_value::<LlmFrame>(json!({"text": "x"})).is_err());
+}

@@ -88,14 +88,22 @@ impl Client {
             if finished {
                 return None;
             }
-            let frame = match self.read_value() {
-                Ok(v) if v.get("event").is_some() => serde_json::from_value::<LlmFrame>(v)
-                    .map_err(|e| format!("malformed llm_stream frame: {e}")),
-                Ok(v) => Err(match v.get("error").and_then(Value::as_str) {
-                    Some(e) => format!("clipborg: {e}"),
-                    None => "unexpected llm_stream reply".to_string(),
-                }),
-                Err(e) => Err(format!("{e:#}")),
+            let frame = loop {
+                break match self.read_value() {
+                    Ok(v) if v.get("event").is_some() => {
+                        match serde_json::from_value::<LlmFrame>(v) {
+                            // A newer daemon's event: nothing to show, keep reading.
+                            Ok(LlmFrame::Unknown) => continue,
+                            Ok(f) => Ok(f),
+                            Err(e) => Err(format!("malformed llm_stream frame: {e}")),
+                        }
+                    }
+                    Ok(v) => Err(match v.get("error").and_then(Value::as_str) {
+                        Some(e) => format!("clipborg: {e}"),
+                        None => "unexpected llm_stream reply".to_string(),
+                    }),
+                    Err(e) => Err(format!("{e:#}")),
+                };
             };
             match frame {
                 Ok(f) => {

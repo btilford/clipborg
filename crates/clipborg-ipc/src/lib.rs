@@ -432,6 +432,10 @@ pub enum LlmFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         copied: Option<bool>,
     },
+    /// An event this client doesn't know (a newer daemon). [`crate::client::Client::llm_stream`]
+    /// skips it rather than ending the stream as malformed.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `llm_insert`: an already-shown result stored after the fact (the result view's `i`).

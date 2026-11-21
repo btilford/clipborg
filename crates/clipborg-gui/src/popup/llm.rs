@@ -443,6 +443,8 @@ impl Popup {
                 run.entry_id = entry_id;
                 run.copied = copied.unwrap_or(false);
             }
+            // The client skips these; nothing to show if one gets here.
+            LlmFrame::Unknown => {}
         }
         if self.llm.follow {
             self.llm.scroll.scroll_to_bottom();
