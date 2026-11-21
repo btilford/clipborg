@@ -38,8 +38,9 @@ PanelWindow {
     /// radius, pad, fontSize, fontUi, fontMono, animMed) to restyle.
     property var theme: Theme
     /// App icon for the header wordmark, rendered immediately left of the name.
-    /// Left null, the header shows the wordmark alone.
-    property Component brandIcon: null
+    /// Defaults to clipborg's icon from the icon theme (`assets/icons/install.sh`), shown
+    /// only when installed. Set null for the wordmark alone, or pass any component.
+    property Component brandIcon: defaultBrandIcon
     /// Optional decoration hooks — each is instantiated with `anchors.fill`
     /// inside the relevant item. Left null, the dialog renders undecorated.
     property Component boxEffect: null      // inside the dialog frame (`boxItem`)
@@ -71,6 +72,23 @@ PanelWindow {
         bottom: true
         left: true
         right: true
+    }
+
+    // The default `brandIcon`: clipborg's icon from the icon theme, so the dialog and the GPUI
+    // popup show the same head. `iconPath(_, true)` returns "" when the theme has no such
+    // icon, and the Image hides itself.
+    Component {
+        id: defaultBrandIcon
+        Image {
+            source: Quickshell.iconPath("clipborg", true)
+            visible: source.toString() !== ""
+            width: root.theme.fontSize + 9
+            height: width
+            sourceSize.width: width * 2
+            sourceSize.height: height * 2
+            fillMode: Image.PreserveAspectFit
+            smooth: true
+        }
     }
 
     property string query: ""
@@ -1042,9 +1060,10 @@ PanelWindow {
                     color: theme.accent
                 }
 
-                // Wordmark. `brandIcon` is the slot for an app icon once there is one —
-                // pass a component and it renders immediately left of the name; leave it
-                // null and the row simply collapses to the text.
+                // Wordmark. `brandIcon` renders immediately left of the name. By default it is
+                // clipborg's icon from the icon theme (installed by assets/icons/install.sh);
+                // when that isn't installed, or the host sets `brandIcon: null`, the row
+                // simply collapses to the text.
                 Row {
                     id: brand
                     anchors.left: parent.left
@@ -1055,6 +1074,8 @@ PanelWindow {
                     Loader {
                         sourceComponent: root.brandIcon
                         active: root.brandIcon !== null
+                        // An empty default icon (theme icon not installed) takes no space.
+                        visible: item !== null && item.visible
                         anchors.verticalCenter: parent.verticalCenter
                     }
 

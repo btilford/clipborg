@@ -600,8 +600,49 @@ pub fn run() -> Result<()> {
         Command::Prune => {
             unlink_images(&db::prune(&conn, &config.retention)?);
         }
-        Command::Tui => crate::tui::run(&conn, &config)?,
+        Command::Tui => {
+            use std::io::IsTerminal;
+            // Started from a launcher that ignores the .desktop file's `Terminal=true` (the
+            // QuickShell launcher does): there is no terminal to draw in, so open one — the
+            // same terminal chain as the terminal-mode actions — and run in that instead.
+            if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                return relaunch_in_terminal(&config, &["tui"]);
+            }
+            crate::tui::run(&conn, &config)?
+        }
     }
+    Ok(())
+}
+
+/// Re-run this binary with `args` in a terminal window: `[terminal]` config, then `$TERMINAL`,
+/// then ghostty, as `TERMINAL -e …`. Detached in its own session; this process then exits.
+fn relaunch_in_terminal(config: &Config, args: &[&str]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let terminal = config
+        .terminal
+        .clone()
+        .or_else(|| std::env::var("TERMINAL").ok().filter(|t| !t.is_empty()))
+        .unwrap_or_else(|| "ghostty".into());
+    let mut words = terminal.split_whitespace();
+    let program = words.next().unwrap_or("ghostty");
+    let exe = std::env::current_exe().context("locating the clipborg binary")?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(words)
+        .arg("-e")
+        .arg(&exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid is async-signal-safe and touches nothing in the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .with_context(|| format!("opening a terminal ({program}) for clipborg tui"))?;
     Ok(())
 }
 

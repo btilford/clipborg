@@ -8,7 +8,8 @@
 #   assets/icons/install.sh --list
 #
 # Writes $XDG_DATA_HOME/icons/hicolor/{16..512}/apps/clipborg.png (and scalable/ for vector
-# variants) plus the .desktop entry, replacing whichever variant was installed before. The
+# variants) plus the .desktop entries for the GUI popup and the TUI, replacing whichever
+# variant was installed before. The
 # popup's header icon is set separately: `icon = "…"` in gui.toml, or `:set icon=…`.
 #
 # Needs rsvg-convert for SVG variants and ImageMagick (`magick`) for PNG ones.
@@ -64,7 +65,9 @@ else
 fi
 
 mkdir -p "$data/applications"
+# Both front-ends get a launcher entry with the icon: the popup and the TUI.
 cp "$here/../clipborg-gui.desktop" "$data/applications/clipborg-gui.desktop"
+cp "$here/../clipborg.desktop" "$data/applications/clipborg.desktop"
 gtk-update-icon-cache -f -t "$data/icons/hicolor" >/dev/null 2>&1 || true
 update-desktop-database "$data/applications" >/dev/null 2>&1 || true
 echo "installed $variant as the clipborg app icon ($data/icons/hicolor)"

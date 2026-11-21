@@ -76,6 +76,18 @@ impl ImagePreview {
         }
     }
 
+    /// clipborg's icon as an image protocol for the tab row, or `None` on a terminal with no
+    /// graphics protocol: there the fallback is half-block characters, and at one row tall
+    /// that is two smudges, not an icon.
+    pub fn brand_icon(&self) -> Option<StatefulProtocol> {
+        if self.picker.protocol_type() == ratatui_image::picker::ProtocolType::Halfblocks {
+            return None;
+        }
+        let png = include_bytes!("../assets/icons/header/flat-64.png");
+        let img = image::load_from_memory(png).ok()?;
+        Some(self.picker.new_resize_protocol(img))
+    }
+
     /// Returns the cached protocol for `id`, or queues a decode of `path` and reports
     /// `Loading`. Requests are keyed by entry id, so scrolling back onto an entry whose
     /// decode is already in flight does not queue a second one.

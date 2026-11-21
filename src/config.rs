@@ -189,12 +189,25 @@ fn builtin_tabs() -> Vec<ResolvedTab> {
 /// its own QML — that is *its* UX, not a copy of this one. What the two genuinely share is
 /// `[features]`: whether register ingest is on at all is a capability, and both must agree on
 /// it. Whether registers are reached by a tab or by a keypress is each front-end's own call.
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TuiConfig {
     pub icons: Icons,
     /// Overrides and additions to the builtin content-type tabs.
     pub tabs: Vec<Tab>,
+    /// Draw clipborg's icon at the start of the tab row. Only on a terminal with a graphics
+    /// protocol (kitty, sixel, iTerm2) — the half-block fallback is unreadable at one row.
+    pub brand_icon: bool,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            icons: Icons::default(),
+            tabs: Vec::new(),
+            brand_icon: true,
+        }
+    }
 }
 
 /// App glyphs for the TUI list. **Terminal-only, by design.** A glyph is a workaround for
@@ -1409,6 +1422,7 @@ mod tests {
                     by_host: Some(true),
                     enabled: Some(true),
                 }],
+                brand_icon: true,
             },
             llm: crate::llm::LlmConfig {
                 default_harness: Some("h".into()),

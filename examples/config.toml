@@ -121,6 +121,12 @@ pin_accent = true
 # future GUI) ignores every key under [tui] — it has its own presentation, in its own QML.
 # Only [features] and the other global sections are shared between the two.
 
+[tui]
+# clipborg's icon at the start of the tab row. Drawn only on a terminal with a graphics
+# protocol (kitty, ghostty, wezterm, sixel, iTerm2); elsewhere it is skipped, since a
+# half-block rendering one row tall is unreadable.
+brand_icon = true
+
 # The content-type tab bar. Eight tabs are built in (all, text, code, urls, images, files,
 # colors, emails); entries here override them by `id`, and a new `id` appends a tab. Every
 # field but `id` is optional, so changing one thing doesn't mean restating the tab.

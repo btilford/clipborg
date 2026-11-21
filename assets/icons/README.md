@@ -35,8 +35,23 @@ assets/icons/install.sh flat
 assets/icons/install.sh claude-line-s2-bold --color '#ff6600'
 ```
 
-Each run replaces the previous one under `$XDG_DATA_HOME/icons/hicolor/` and installs
-`assets/clipborg-gui.desktop` (named after the GUI's Wayland app id, so docks match the window).
+Each run replaces the previous one under `$XDG_DATA_HOME/icons/hicolor/` and installs two
+launcher entries, both `Icon=clipborg`:
+
+- `clipborg-gui.desktop`, "clipborg": the GPUI popup. Named after the GUI's Wayland app id, so
+  docks and task switchers match the window to it.
+- `clipborg.desktop`, "clipborg TUI": `clipborg tui`, `Terminal=true`. A launcher that ignores
+  `Terminal=true` (QuickShell's `DesktopEntry.execute()` does) still works: `clipborg tui`
+  started without a terminal opens one itself — `[terminal]`, then `$TERMINAL`, then ghostty.
+
+## Where the icon appears
+
+| Front-end | How |
+|---|---|
+| Launchers, docks, task switchers | the installed `clipborg` theme icon, via the two `.desktop` entries |
+| GPUI popup header | embedded; `[theme] icon = "…"` in gui.toml picks the variant |
+| QuickShell dialog header | `brandIcon` defaults to the installed `clipborg` theme icon (none if not installed) |
+| TUI tab row | embedded `flat`, drawn only on a terminal with a graphics protocol (kitty, ghostty, wezterm, sixel, iTerm2); `[tui] brand_icon = false` turns it off |
 
 ## Provenance
 
