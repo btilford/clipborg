@@ -194,11 +194,20 @@ would paint them in the application palette's link blue, which no item property
 reaches, so `[text](url)` and `<https://…>` links are rewritten to inline HTML with
 an explicit colour first (code fences, code spans and indented code are left alone).
 
-**Images are never loaded in the preview.** Qt's Markdown reader fetches
-`![](http://…)` over the network just to render it, so previewing a copied tracking
-pixel would tell its host what you copied. Every Markdown image — inline, reference,
-or a `[![badge](img)](url)` — is shown as a link instead (`🖼 alt`), and raw `<img>`
-tags are dropped.
+**Nothing in the preview loads from the network.** Qt's Markdown reader fetches over the
+network just to render — verified with a local listener for `![](http://…)` images and for raw
+HTML carrying `background="…"` attributes or CSS `url(…)` — so previewing a copied tracking
+pixel would tell its host what you copied. Outside fenced code blocks:
+- every Markdown image (inline, reference, or a `[![badge](img)](url)`) is shown as a `🖼 alt`
+  link instead, and raw `<img>` tags become `🖼`;
+- raw HTML tags with attributes, `<style>`/`<link>`, and tags at the start of a line (which
+  would open an HTML block) show as text; inline tags like `<b>` still render.
+
+The rewrite runs over whole runs of text, not line by line, so it also catches images and tags
+split across lines or sitting in a list continuation, and fences are recognised by CommonMark's
+own rules. A test battery of 16 such inputs makes no request at all. The cost is fidelity in a
+rare case: the same constructs inside inline code or an indented code block show rewritten.
+Loading remote content will be an explicit opt-in (`[remote]`).
 
 ## Command line
 

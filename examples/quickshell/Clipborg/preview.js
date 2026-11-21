@@ -218,34 +218,104 @@ function highlightFile(lang) {
     return LANG_FILES[lang] || ("x." + lang);
 }
 
-// Markdown links in the theme's colour. Qt's Markdown reader paints links in the application
-// palette's link colour (a saturated blue, unreadable on a dark frame), and neither
-// `palette.link` on the item nor `Text.linkColor` reaches it. Inline HTML does: each
-// `[text](url)` and `<https://…>` autolink becomes `<a href><span style="color:…">`, which the
-// reader passes through. Code fences and code spans are left alone, so a link-shaped string
-// inside code stays literal. Reference-style links (`[text][ref]`) keep Qt's colour.
+// What the Markdown preview is handed: nothing in it can load from the network, and links are
+// drawn in the theme's colour.
+//
+// Loading: Qt's Markdown reader fetches over the network just to render — verified with a local
+// listener for `![](http://…)` images (inline, reference, in list continuations) and for raw HTML
+// carrying `background="…"` attributes or CSS `url(…)`. `<img>` tags themselves were not fetched.
+// So, outside fenced code (which renders literally):
+//  * every Markdown image becomes a link to its target, labelled 🖼 (a badge
+//    `[![alt](img)](url)` becomes one link to `url`), and raw `<img …>` tags become 🖼;
+//  * any raw HTML tag that has attributes (anything with `=`), `<style>` / `<link>`, and any tag
+//    at the start of a line (which would open an HTML block) has its `<` escaped, so it shows
+//    as text and loads nothing. Inline tags without attributes (`<b>`, `<br>`) still render.
+// Both run over whole runs of non-fence text, not line by line, so a tag or image split across
+// lines, or sitting inside an indented block or a code span, is caught too. The cost is fidelity
+// in a rare case: such text inside inline code or an indented code block shows the rewrite.
+// Fences are recognised by CommonMark's own rules, so text Qt treats as a fence and text this
+// treats as one agree.
+//
+// Colour: Qt paints links in the application palette's link blue, which no item property
+// reaches. `[text](url)` and `<https://…>` autolinks are rewritten to `<a href><span style>`
+// HTML in the accent. That is cosmetic only, so it keeps skipping code spans and indented code,
+// where the inserted HTML would show literally.
 function colorLinks(md, hex) {
     var out = [];
-    var fence = null; // the fence marker while inside a fenced block
-    // Indented code (4 spaces / a tab) can't interrupt a paragraph, so it starts after a
-    // blank line; raw HTML there would show literally. A list continuation indented the same
-    // way is left alone too, which costs only its links' colour.
-    var prevBlank = true, indented = false;
+    var chunk = [];
+    var fence = null; // the opening marker while inside a fenced block
+    var flush = function () {
+        if (!chunk.length)
+            return;
+        disarm(chunk.join("\n")).split("\n").forEach(function (l) { out.push(l); });
+        chunk = [];
+    };
     var ls = String(md).split("\n");
     for (var i = 0; i < ls.length; i++) {
         var l = ls[i];
-        var m = l.match(/^ {0,3}(`{3,}|~{3,})/);
         if (fence) {
-            if (m && m[1][0] === fence[0] && m[1].length >= fence.length)
+            out.push(l);
+            if (isFenceClose(l, fence))
+                fence = null;
+            continue;
+        }
+        var open = fenceOpen(l);
+        if (open) {
+            flush();
+            fence = open;
+            out.push(l);
+            continue;
+        }
+        chunk.push(l);
+    }
+    flush(); // an unclosed fence runs to the end, as in CommonMark
+    return recolor(out, hex);
+}
+
+// A fence opener's marker (``` / ~~~ …), or null. CommonMark: up to 3 spaces of indent, three
+// or more of one character, and for backticks no backtick in the info string.
+function fenceOpen(l) {
+    var m = l.match(/^ {0,3}(`{3,})([^`]*)$/) || l.match(/^ {0,3}(~{3,})(.*)$/);
+    return m ? m[1] : null;
+}
+function isFenceClose(l, open) {
+    var m = l.match(/^ {0,3}(`{3,}|~{3,})[ \t\r]*$/);
+    return !!m && m[1][0] === open[0] && m[1].length >= open.length;
+}
+
+function disarm(s) {
+    // a badge first: one link to its target, the image dropped
+    s = s.replace(/\[!\[([^\[\]\n]*)\]\([^()\s]*\)\]\(/g, "[\u{1F5BC} $1](");
+    s = s.replace(/(^|[^\\])!\[/g, "$1[\u{1F5BC} ");
+    s = s.replace(/<img\b[^>]*>/gi, "\u{1F5BC}");
+    // raw HTML that could reference anything: tags with attributes, and stylesheets
+    s = s.replace(/<(?=(?:[A-Za-z][\w:-]*[^>]*=|\/?(?:style|link)\b))/gi, "&lt;");
+    // and every tag that would open an HTML *block* (one at the start of a line): a block is
+    // raw HTML to its end, so a ``` inside it would be a fence to this code but HTML to Qt
+    s = s.replace(/(^|\n)( {0,3})<(?=[A-Za-z\/!?])/g, "$1$2&lt;");
+    return s;
+}
+
+function recolor(lines, hex) {
+    var out = [];
+    var fence = null;
+    // Indented code (4 spaces / a tab) can't interrupt a paragraph, so it starts after a blank
+    // line; HTML inserted there would show literally.
+    var prevBlank = true, indented = false;
+    for (var i = 0; i < lines.length; i++) {
+        var l = lines[i];
+        if (fence) {
+            if (isFenceClose(l, fence))
                 fence = null;
             out.push(l);
             continue;
         }
+        var open = fenceOpen(l);
         var blank = !l.trim().length;
         indented = !blank && /^( {4}|\t)/.test(l) && (prevBlank || indented);
         prevBlank = blank;
-        if (m) {
-            fence = m[1];
+        if (open) {
+            fence = open;
             out.push(l);
             continue;
         }
@@ -266,15 +336,6 @@ function escapeAttr(s) {
 }
 
 function linkSegment(s, hex) {
-    // Images first, and always: Qt's Markdown reader fetches `![](http://…)` over the network
-    // just to render it (verified), so previewing a copied tracking pixel would tell its host
-    // what you copied. Every image — inline, reference or shortcut form — becomes a link to
-    // the same target (`[🖼 alt](url)`), which shows where it points and loads nothing. Raw
-    // `<img>` tags lose their tag the same way.
-    // a badge `[![alt](img)](url)` first: one link to `url`, the image dropped
-    s = s.replace(/\[!\[([^\[\]\n]*)\]\([^()\s]*\)\]\(/g, "[\u{1F5BC} $1](");
-    s = s.replace(/(^|[^\\])!\[/g, "$1[\u{1F5BC} ");
-    s = s.replace(/<img\b[^>]*>/gi, "\u{1F5BC}");
     var a = function (url, text) {
         return "<a href=\"" + escapeAttr(url) + "\"><span style=\"color:" + hex + "\">" + text + "</span></a>";
     };
