@@ -140,8 +140,98 @@ seams here and send it upstream — don't fork the dialog back into your dotfile
 
 ## Keys
 
-`?`-free by design: the footer is context-aware. Search is the default input;
-`Enter` copies and closes; `Ctrl+A` actions; `Ctrl+L` LLM prompts (`h` overrides
-the harness, `t` runs it in a background tmux session, `c`/`i` copy or store a
-result); `Ctrl+T` tree mode; `Alt+P` pin; `Ctrl+D` delete; `Ctrl+Shift+X` bulk
-delete; `Tab` focuses the preview; `Esc` backs out one level, then closes.
+The dialog has one keyboard focus — the search field never loses it, so the
+`Exclusive` keyboard grab always has something to deliver Escape to — but three
+logical **panes** the keys drive. It opens in **filter**: typing searches. `Tab` /
+`Shift+Tab` cycle filter → list → preview; `/` (or `i` in the list) returns to the
+filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
+
+| Keys | Where | Does |
+|---|---|---|
+| `↓`/`↑`, `Ctrl+N`/`Ctrl+P` | filter, list | next / previous row |
+| `j`/`k` | list | next / previous row |
+| `gg` / `G` | list | top / bottom |
+| `PgDn`/`PgUp`, `Ctrl+U` | list | page (10 rows); `Ctrl+U` up only, `Ctrl+D` stays delete |
+| `j`/`k`, `PgDn`/`PgUp`, `Ctrl+D`/`Ctrl+U`, `g`/`G` | preview | scroll |
+| `Enter`, click a row | filter, list | copy it back and close (`close_on_select`) |
+| click a tree header | — | fold / unfold it |
+| `Esc` | anywhere | back out one level, then close |
+| `Alt+[` `Alt+]`, `Alt+1…9`, click | — | content-type tabs |
+| `Ctrl+T` | — | flat ⇄ tree (by app, or by site on the urls tab) |
+| `Alt+H`/`Alt+L`, `Alt+R`/`Alt+M` | tree | fold at cursor / unfold; all / none |
+| `Ctrl+A` | — | actions (open in browser, edit, tmux, curl, …) |
+| `Ctrl+L` | — | LLM prompts: `Enter` run (streams), `t` background tmux, `h` pick the backend; result: `c`/`y` copy, `i` store, `j`/`k` scroll, `Enter` copy + close, `Esc` discard |
+| `Alt+P` | — | pin: none / session / until (then a duration, `24h`) / forever |
+| `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every entry from its app |
+| `Ctrl+Shift+X` | — | bulk delete: `Space` toggle, `a`/`A` all/none, `Enter` → `y` confirm |
+| `:` | list, preview, or an empty search | the command line (below) |
+
+In the list, a letter that isn't a key above is swallowed rather than typed into a
+search the list has focus over.
+
+## Command line
+
+`:` opens a vim-style command line in the status line — from the list, the preview,
+or the search field **while it is empty** (mid-search, `:` is just a character, so
+`foo:bar` still searches). `Enter` runs, `Esc`/`Ctrl+C` cancels, `Backspace` on an
+empty line leaves, `Tab` completes a command, `:set` option or `:tab` name, `↑`/`↓`
+recall this session's history, `Ctrl+U`/`Ctrl+W` clear the line / a word. Errors use
+vim's wording (`E492`, `E518`, `E37`, …). It is the GPUI popup's command line, same
+names and forms (`src/command.rs` there, `Clipborg/command.js` here).
+
+| Command | Does |
+|---|---|
+| `:set opt=v`, `:set opt v`, `:set opt:v` | change a setting (below); it applies at once |
+| `:set opt+=n` / `opt-=n` | step a number (`limit`) |
+| `:set opt?` (or bare `:set limit`) | show the value, and whether it's the default |
+| `:set opt&` | back to the default |
+| `:set tree` / `notree` / `tree!` / `invtree` | switches: on / off / toggle |
+| `:w` | save the settings to `dialog.json` |
+| `:wq`, `:x` | save and close |
+| `:q` | close; refused with E37 while `:set` changes are unsaved |
+| `:q!` | discard and close |
+| `:tab urls`, `:tab 3` | switch tab by name or number |
+| `:tree` | flat ⇄ tree, for this dialog only |
+| `:pin forever\|session\|none`, `:pin 24h` | pin the selected clip |
+| `:delete`, `:d` | delete the selected clip (a pinned one is refused with a hint) |
+| `:help` | one-line summary |
+
+## Settings
+
+The dialog keeps its own settings in `$XDG_CONFIG_HOME/clipborg/dialog.json` — not
+the daemon's `config.toml`, not the GPUI popup's `gui.toml`. There is **no theming**
+in it: colours, fonts and opacity are the host shell's business, through the
+`theme` property. A key that's absent means the default, and the file is watched, so
+an edit applies to an open dialog.
+
+| Option | Default | |
+|---|---|---|
+| `icon` | `theme` | header icon: `theme` (clipborg's icon from the icon theme), a variant from `assets/icons/` (`flat`, `shaded`, `duotone`, `ink`, `orange`, `line-ink`, `claude-line-*`), or `none` |
+| `tab` | `all` | the tab the dialog opens on (`text`, `code`, `urls`, …) |
+| `tree` | off | open in tree mode |
+| `preview` | on | show the preview pane |
+| `close_on_select` | on | `Enter` / a click closes after copying; off = copy and stay |
+| `limit` | 100 | rows fetched per query (10–1000) |
+
+`:set` changes preview live and last for that dialog only; `:w` writes them. The
+status line shows `[+]` while there are unsaved changes.
+
+```json
+{ "tab": "code", "tree": true, "close_on_select": false }
+```
+
+## Testing it without a keyboard grab
+
+The dialog takes the keyboard exclusively, so a broken build can lock the session.
+Don't iterate on it in your live shell. Every key goes through one function,
+`handleKey(e)`, so a throwaway `qs -p probe.qml` can drive it with synthetic events
+while it stays hidden (no grab), against a throwaway daemon:
+
+```qml
+ClipboardDialog { id: dlg; shown: false }
+// …
+dlg.handleKey({ key: Qt.Key_Colon, text: ":", modifiers: 0, accepted: false });
+```
+
+To look at it, show it from the probe with the grab turned off:
+`WlrLayershell.keyboardFocus: WlrKeyboardFocus.None` on the instance.
