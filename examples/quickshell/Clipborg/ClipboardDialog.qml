@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import "command.js" as Cmd
+import "shell.js" as Shell
 
 // Clipboard-history dialog for the clipborg daemon: a fullscreen wlr-layershell
 // overlay talking the clipborg IPC protocol over $XDG_RUNTIME_DIR/clipborg.sock.
@@ -275,27 +276,49 @@ PanelWindow {
         root.statusMsg = msg;
         root.statusError = !!isError;
     }
-    function openCmdline() {
+    function openCmdline(keepMsg) {
         root.cmdOpen = true;
         root.cmdBuf = "";
         root.cmdHistIdx = -1;
-        root.statusMsg = "";
+        if (!keepMsg)
+            root.statusMsg = "";
     }
+    // Closing the line closes a command's output block with it: output is discarded unless
+    // it was `:yank`ed or `:save`d.
     function closeCmdline() {
         root.cmdOpen = false;
         root.cmdBuf = "";
         root.cmdHistIdx = -1;
+        root.closeShell();
     }
     function cmdlineKey(e) {
         const ctrl = e.modifiers & Qt.ControlModifier;
-        if (e.key === Qt.Key_Escape || (ctrl && e.key === Qt.Key_C)) {
+        if (ctrl && e.key === Qt.Key_C && root.shellView && root.shellView.state === "running") {
+            root.stopShell("killed");
+        } else if (e.key === Qt.Key_Escape || (ctrl && e.key === Qt.Key_C)) {
             root.closeCmdline();
+        } else if (ctrl && e.key === Qt.Key_Y) {
+            root.yankOutput();
+        } else if (ctrl && e.key === Qt.Key_S) {
+            root.saveOutput();
+        } else if (root.shellView && (e.key === Qt.Key_PageDown || e.key === Qt.Key_PageUp)) {
+            const fl = shellFlick;
+            const d = (e.key === Qt.Key_PageDown ? 1 : -1) * fl.height * 0.9;
+            fl.contentY = Math.max(0, Math.min(fl.contentY + d, fl.contentHeight - fl.height));
         } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
             const line = root.cmdBuf;
-            root.closeCmdline();
+            // Not closeCmdline(): that discards a command's output, and `:yank`/`:save` are
+            // about to need it. The line reopens under the output afterwards, vim style.
+            root.cmdOpen = false;
+            root.cmdBuf = "";
+            root.cmdHistIdx = -1;
             if (line.trim().length && root.cmdHistory[root.cmdHistory.length - 1] !== line)
                 root.cmdHistory = root.cmdHistory.concat([line]);
             root.runCommand(line);
+            if (root.shellView && !root.cmdOpen && !root.shellPending)
+                root.openCmdline(true);
+            else if (!root.cmdOpen)
+                root.closeShell();
         } else if (e.key === Qt.Key_Backspace) {
             // vim: backspace on an empty line leaves command-line mode
             if (!root.cmdBuf.length)
@@ -351,7 +374,9 @@ PanelWindow {
         const opt = Cmd.OPTIONS[i];
         const cur = root.settings.values[opt.name];
         let v;
-        if (opt.type === "bool") {
+        if (opt.type === "string") {
+            return; // nothing to step through: Enter / i types it
+        } else if (opt.type === "bool") {
             v = !cur;
         } else if (opt.type === "int") {
             v = Math.min(opt.max, Math.max(opt.min, cur + dir * opt.step));
@@ -418,6 +443,290 @@ PanelWindow {
         } else if (e.key === Qt.Key_R) {
             root.settings.reset(opt.name);
             root.settingApplied(opt.name);
+        }
+    }
+
+    // ---- `:!cmd`, `:term`, `:edit`, `:gedit` ----
+    // The pure half (quoting, `%` expansion, the interactive guard, the scripts) is shell.js,
+    // ported from the GPUI popup's shell.rs. Read its header: the clip never becomes part of
+    // a command's text — it is a file (`%`), stdin, and `$CLIPBORG_*`.
+    //
+    // `shellView` is the output block above the command line: {cmd, note, stdout, stderr,
+    // state: "running"|"exited"|"killed"|"timeout"|"failed", code, truncated}. It is shown
+    // and never stored; `:yank` / `:save` keep it.
+    property var shellView: null
+    // A launch waiting on the y-only confirm: {kind, cmd, target, reason}.
+    property var shellPending: null
+    property string daemonTerminal: ""
+    readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+
+    function terminalArgv() {
+        const t = root.settings.values.terminal || root.daemonTerminal || Quickshell.env("TERMINAL") || "ghostty";
+        return t.trim().split(/\s+/).concat(["-e"]);
+    }
+    function tempPath(ext) {
+        return root.runtimeDir + "/clipborg-dialog/clip-" + Date.now() + "-" + Math.floor(Math.random() * 1e9) + "." + ext;
+    }
+
+    // kind: "pipe" (`:!`), "term", "edit", "gedit". Checks the target first: a pinned clip, a
+    // credential-shaped one (the daemon's `inspect`), or one that couldn't be checked gets a
+    // confirm where only `y` runs.
+    function launch(kind, cmd) {
+        const item = root.results[list.currentIndex];
+        if (!item || (item.kind !== "clip" && item.kind !== "register")) {
+            root.setStatus("E35: No clip selected", true);
+            return;
+        }
+        if (!root.socket || !root.socket.connected) {
+            root.setStatus("the clipborg daemon isn't reachable", true);
+            return;
+        }
+        if (root.shellView && root.shellView.state === "running") {
+            root.setStatus("a command is still running — Ctrl+C stops it", true);
+            root.openCmdline(true);
+            return;
+        }
+        const p = { kind: kind, cmd: cmd, target: item, reason: "" };
+        if (item.kind === "register") {
+            root.fetchAndStart(p);
+            return;
+        }
+        root.sendReq({
+            kind: "inspect",
+            cb: msg => {
+                if (msg.error !== undefined)
+                    p.reason = "couldn't be checked for secrets";
+                else if (msg.secret)
+                    p.reason = "looks like a credential (" + msg.secret + ")";
+                else if (item.pin_mode && item.pin_mode !== "none")
+                    p.reason = "is pinned";
+                if (p.reason.length) {
+                    root.closeCmdline();
+                    root.shellPending = p;
+                } else {
+                    root.fetchAndStart(p);
+                }
+            }
+        }, {
+            op: "inspect",
+            id: item.id
+        });
+    }
+    function shellConfirmKey(e) {
+        const p = root.shellPending;
+        root.shellPending = null;
+        if (e.key === Qt.Key_Y && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier)))
+            root.fetchAndStart(p);
+        else
+            root.setStatus("cancelled", false);
+    }
+    // The full entry (list rows carry no content), then start.
+    function fetchAndStart(p) {
+        if (p.target.kind === "register") {
+            root.startLaunch(p, null, p.target.content);
+            return;
+        }
+        root.sendReq({
+            kind: "get",
+            cb: msg => {
+                if (!msg.entry) {
+                    root.setStatus("E: couldn't fetch the clip: " + (msg.error || "no entry"), true);
+                    return;
+                }
+                root.startLaunch(p, msg.entry, msg.entry.content);
+            }
+        }, {
+            op: "get",
+            id: p.target.id
+        });
+    }
+    function startLaunch(p, entry, content) {
+        const isImage = !!(entry && entry.kind === "image" && entry.image_path);
+        const hasText = !isImage && content !== undefined && content !== null;
+        if (!isImage && !hasText) {
+            root.setStatus("E: this clip has no text or file for %", true);
+            return;
+        }
+        const file = isImage ? entry.image_path : root.tempPath(Shell.extension(entry));
+        const env = Shell.envFor(entry, file);
+        if (p.kind === "pipe") {
+            root.startPipe(p.cmd, env, hasText ? content : null, file);
+            return;
+        }
+        let argv;
+        if (p.kind === "term") {
+            const line = Shell.expand(p.cmd, Shell.quote(file));
+            argv = root.terminalArgv().concat(["sh", "-c", Shell.termScript(env, line, hasText ? file : null)]);
+        } else {
+            if (!hasText) {
+                root.setStatus("E: an image clip can't be edited as text", true);
+                return;
+            }
+            const gui = p.kind === "gedit";
+            const editor = (p.cmd || "").trim() || (gui ? root.settings.values.gui_editor : (root.settings.values.editor || Quickshell.env("EDITOR") || ""));
+            if (!editor.length) {
+                root.setStatus(gui ? "E: no graphical editor — :set gui_editor=code (or :gedit zed)" : "E: no editor — :set editor=nvim, or set $EDITOR", true);
+                return;
+            }
+            const script = Shell.editScript(editor, file, entry ? entry.filetype : "");
+            // :edit runs its editor in a terminal unless it's a known graphical one; :gedit
+            // runs it directly unless it's a known terminal one.
+            const inTerminal = gui ? Shell.needsTerminal(editor) : !Shell.isGuiEditor(editor);
+            argv = inTerminal ? root.terminalArgv().concat(["sh", "-c", script]) : ["sh", "-c", script];
+        }
+        if (!hasText) {
+            Quickshell.execDetached(argv);
+            root.closeRequested();
+            return;
+        }
+        // Write the temp file first; the detached terminal / editor removes it when done.
+        clipWriter.after = argv;
+        clipWriter.clip = content;
+        clipWriter.environment = { CLIPBORG_FILE: file };
+        clipWriter.stdinEnabled = true;
+        clipWriter.running = true;
+    }
+    function startPipe(cmd, env, content, file) {
+        const stuck = Shell.stuckPercent(cmd);
+        root.shellView = {
+            cmd: cmd,
+            note: stuck ? stuck + " passed through as-is — % alone is the clip" : "",
+            stdout: "",
+            stderr: "",
+            state: "running",
+            code: 0,
+            truncated: false
+        };
+        root.statusMsg = "";
+        root.openCmdline(true);
+        const line = Shell.expand(cmd, Shell.quote(file));
+        shellProc.clip = content;
+        shellProc.environment = env;
+        shellProc.command = ["sh", "-c", content !== null ? Shell.RUNNER : Shell.RUNNER_NOFILE, "clipborg-run", line];
+        shellProc.stdinEnabled = true;
+        shellProc.running = true;
+        shellTimeout.restart();
+    }
+    function shellAppend(stream, data) {
+        const v = root.shellView;
+        if (!v || v.state !== "running")
+            return;
+        const cur = v[stream];
+        // Keep draining past the cap (the parser keeps reading), so a chatty command never
+        // blocks on a full pipe; just stop keeping it.
+        const room = Shell.OUTPUT_CAP - cur.length;
+        const patch = {};
+        patch[stream] = cur + (room > 0 ? data.slice(0, room) : "");
+        patch.truncated = v.truncated || data.length > room;
+        root.shellView = Object.assign({}, v, patch);
+    }
+    function stopShell(why) {
+        if (!shellProc.running)
+            return;
+        shellProc.stopReason = why;
+        // `running = false` is QProcess::terminate(): SIGTERM to the one pid it started. The
+        // runner traps it and takes the command's own process group down. Deliberately not
+        // Process.signal(), whose target this code shouldn't have to reason about.
+        shellProc.running = false;
+    }
+    function closeShell() {
+        if (shellProc.running)
+            root.stopShell("killed");
+        root.shellView = null;
+    }
+    // `:yank` / Ctrl+Y: stdout onto the clipboard — where the daemon captures it like any copy,
+    // through the same credential filter.
+    function yankOutput() {
+        const text = root.shellView && root.shellView.state !== "running" ? root.shellView.stdout : "";
+        if (!text.length) {
+            root.setStatus("E353: Nothing to yank", true);
+            return;
+        }
+        const lines = text.replace(/\n$/, "").split("\n").length;
+        root.action({
+            op: "copy_text",
+            text: text
+        });
+        root.setStatus(lines + (lines === 1 ? " line" : " lines") + " yanked", false);
+    }
+    // `:save` / Ctrl+S: stdout stored as a clip through the daemon's `insert`, which refuses a
+    // credential-shaped output by name.
+    function saveOutput() {
+        const text = root.shellView && root.shellView.state !== "running" ? root.shellView.stdout : "";
+        if (!text.trim().length) {
+            root.setStatus("E353: Nothing to save", true);
+            return;
+        }
+        root.sendReq({
+            kind: "insert",
+            cb: msg => {
+                if (msg.entry_id)
+                    root.setStatus("saved as clip " + msg.entry_id, false);
+                else
+                    root.setStatus("not saved: " + (msg.skipped || msg.error || "?"), true);
+                debounce.restart();
+            }
+        }, {
+            op: "insert",
+            text: text,
+            source: "dialog-command"
+        });
+    }
+
+    Process {
+        id: shellProc
+        property var clip: null
+        property string stopReason: ""
+        onStarted: {
+            if (clip !== null)
+                write(clip);
+            clip = null;
+            stdinEnabled = false; // EOF: the runner's `cat` finishes the temp file
+        }
+        stdout: SplitParser {
+            splitMarker: ""
+            onRead: data => root.shellAppend("stdout", data)
+        }
+        stderr: SplitParser {
+            splitMarker: ""
+            onRead: data => root.shellAppend("stderr", data)
+        }
+        onExited: (code, status) => {
+            shellTimeout.stop();
+            const v = root.shellView;
+            if (v && v.state === "running")
+                root.shellView = Object.assign({}, v, {
+                    state: stopReason || (code === 125 ? "failed" : "exited"),
+                    code: code
+                });
+            stopReason = "";
+        }
+    }
+    Timer {
+        id: shellTimeout
+        interval: Shell.TIMEOUT_MS
+        onTriggered: root.stopShell("timeout")
+    }
+    // Writes the temp file for :term / :edit / :gedit, then launches them detached; they
+    // remove the file themselves.
+    Process {
+        id: clipWriter
+        property var clip: null
+        property var after: []
+        command: ["sh", "-c", Shell.RUNNER, "clipborg-write"]
+        onStarted: {
+            if (clip !== null)
+                write(clip);
+            clip = null;
+            stdinEnabled = false;
+        }
+        onExited: code => {
+            if (code !== 0) {
+                root.setStatus("E: couldn't write the clip to a temp file", true);
+                return;
+            }
+            Quickshell.execDetached(after);
+            root.closeRequested();
         }
     }
 
@@ -535,6 +844,31 @@ PanelWindow {
         case "help":
             root.setStatus(Cmd.help(), false);
             break;
+        case "shell": {
+            // A program that needs a terminal would sit on our pipes until the timeout.
+            const prog = Shell.interactiveProgram(c.arg);
+            if (prog) {
+                root.setStatus("E: " + prog + " needs a terminal — :term " + c.arg + (Shell.isTerminalEditor(prog) ? "  or :edit " + prog : ""), true);
+                if (root.shellView)
+                    root.openCmdline(true);
+                break;
+            }
+            root.launch("pipe", c.arg);
+            break;
+        }
+        case "term":
+            root.launch("term", c.arg);
+            break;
+        case "edit":
+        case "gedit":
+            root.launch(c.cmd, c.arg);
+            break;
+        case "yank":
+            root.yankOutput();
+            break;
+        case "save":
+            root.saveOutput();
+            break;
         default:
             root.setStatus("E492: Not an editor command: " + line.trim().replace(/^:+/, ""), true);
         }
@@ -615,6 +949,7 @@ PanelWindow {
         focusPane = "filter";
         pendingG = false;
         closeSettings();
+        shellPending = null;
         closeCmdline();
         statusMsg = "";
         // `:set` changes are for the dialog they were made in; reopening starts from the
@@ -706,9 +1041,13 @@ PanelWindow {
                 } catch (e) {
                     return;
                 }
-                if (desc.kind === "config") {
+                if (desc.cb) {
+                    // a one-off request that brought its own handler (inspect, get-for-a-command, …)
+                    desc.cb(msg);
+                } else if (desc.kind === "config") {
                     if (msg.features)
                         root.features = msg.features;
+                    root.daemonTerminal = msg.terminal || "";
                 } else if (desc.kind === "list") {
                     root.clipData = msg.entries || [];
                     root.rebuild();
@@ -1400,6 +1739,11 @@ PanelWindow {
         }
         // vim: a message stays up until the next key
         root.statusMsg = "";
+        if (root.shellPending) {
+            root.shellConfirmKey(e);
+            e.accepted = true;
+            return;
+        }
         if (root.settingsOpen) {
             root.settingsKey(e);
             e.accepted = true;
@@ -2384,6 +2728,135 @@ PanelWindow {
                     font.family: theme.fontMono
                     font.pixelSize: theme.fontSize - (root.cmdOpen ? 1 : 3)
                 }
+            }
+        }
+    }
+
+    // ---- `:!` output block: directly above the command line, which stays open ----
+    Rectangle {
+        id: shellBlock
+        visible: root.cmdOpen && root.shellView !== null
+        z: 6
+        x: box.x + theme.pad
+        width: box.width - theme.pad * 2
+        // grows with the output to ~260 px, then scrolls (PgUp/PgDn)
+        height: Math.min(260, shellHead.height + shellCol.implicitHeight + 14)
+        y: box.y + box.height - theme.pad - statusBar.height - 4 - height
+        radius: theme.radius
+        color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
+        border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.6)
+        border.width: 1
+
+        Text {
+            id: shellHead
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 6
+            anchors.leftMargin: 10
+            elide: Text.ElideRight
+            text: {
+                const v = root.shellView;
+                if (!v)
+                    return "";
+                const st = v.state === "running" ? "running…  ·  Ctrl+C stops"
+                    : v.state === "killed" ? "stopped"
+                    : v.state === "timeout" ? "timed out after " + Shell.TIMEOUT_MS / 1000 + " s"
+                    : v.state === "failed" ? "couldn't start (exit " + v.code + ")"
+                    : "exit " + v.code;
+                const msg = root.statusMsg.length ? "  ·  " + root.statusMsg : "";
+                return ":!" + v.cmd + "  ·  " + st + (v.truncated ? "  ·  truncated" : "") + msg
+                    + (v.state !== "running" ? "  ·  ^Y yank  ^S save  Esc discard" : "");
+            }
+            color: root.statusError && root.statusMsg.length ? root.urgentColor : theme.subtext
+            font.family: theme.fontMono
+            font.pixelSize: theme.fontSize - 3
+        }
+
+        Flickable {
+            id: shellFlick
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: shellHead.bottom
+            anchors.bottom: parent.bottom
+            anchors.margins: 6
+            anchors.leftMargin: 10
+            clip: true
+            contentWidth: width
+            contentHeight: shellCol.implicitHeight
+            Column {
+                id: shellCol
+                width: shellFlick.width
+                TextEdit {
+                    width: parent.width
+                    visible: text.length > 0
+                    readOnly: true
+                    selectByMouse: true
+                    activeFocusOnPress: false // never steal focus from `input`
+                    wrapMode: TextEdit.WrapAnywhere
+                    text: root.shellView ? root.shellView.stdout.replace(/\n$/, "") : ""
+                    color: theme.fg
+                    font.family: theme.fontMono
+                    font.pixelSize: theme.fontSize - 2
+                }
+                TextEdit {
+                    width: parent.width
+                    visible: text.length > 0
+                    readOnly: true
+                    selectByMouse: true
+                    activeFocusOnPress: false
+                    wrapMode: TextEdit.WrapAnywhere
+                    // stderr, tinted
+                    text: root.shellView ? root.shellView.stderr.replace(/\n$/, "") : ""
+                    color: root.urgentColor
+                    font.family: theme.fontMono
+                    font.pixelSize: theme.fontSize - 2
+                }
+                Text {
+                    width: parent.width
+                    visible: !!(root.shellView && root.shellView.note)
+                    text: root.shellView ? "note: " + root.shellView.note : ""
+                    color: theme.subtext
+                    font.family: theme.fontMono
+                    font.pixelSize: theme.fontSize - 3
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+    }
+
+    // ---- y-only confirm before running a command on a sensitive clip ----
+    Rectangle {
+        id: shellConfirmPopup
+        visible: root.shellPending !== null
+        z: 13
+        anchors.centerIn: parent
+        width: 440
+        height: shellConfirmCol.implicitHeight + theme.pad * 2
+        radius: theme.radius
+        color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
+        border.color: root.urgentColor
+        border.width: 1.5
+
+        Column {
+            id: shellConfirmCol
+            anchors.fill: parent
+            anchors.margins: theme.pad
+            spacing: 8
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: root.shellPending ? "This clip " + root.shellPending.reason + ". Run " + (root.shellPending.kind === "pipe" ? ":!" + root.shellPending.cmd : ":" + root.shellPending.kind + (root.shellPending.cmd ? " " + root.shellPending.cmd : "")) + " on it?" : ""
+                color: theme.fg
+                font.family: theme.fontUi
+                font.pixelSize: theme.fontSize
+            }
+            Text {
+                width: parent.width
+                text: "y runs  ·  any other key cancels"
+                color: theme.subtext
+                font.family: theme.fontMono
+                font.pixelSize: theme.fontSize - 3
             }
         }
     }

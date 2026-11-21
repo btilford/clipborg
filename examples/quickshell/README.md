@@ -196,7 +196,65 @@ names and forms (`src/command.rs` there, `Clipborg/command.js` here).
 | `:pin forever\|session\|none`, `:pin 24h` | pin the selected clip |
 | `:delete`, `:d` | delete the selected clip (a pinned one is refused with a hint) |
 | `:settings` | open the settings panel |
+| `:!cmd` | run a shell command on the selected clip (below) |
+| `:yank`, `:save` | keep the last command's output: copy it, or store it as a clip |
+| `:term cmd` | run a command in a terminal window (for interactive ones) |
+| `:edit [editor]`, `:e` / `:gedit [editor]`, `:ge` | edit the clip in your terminal / graphical editor; saved as a new clip |
 | `:help` | one-line summary |
+
+### `:!cmd` — run a shell command on the selected clip
+
+The same feature as the GPUI popup's, ported from its `shell.rs` into
+`Clipborg/shell.js`:
+
+```
+:!jq . %          pretty-print a JSON clip
+:!wc -l           the clip arrives on stdin too
+:!bat %           % is a file with the right extension
+```
+
+**The clip never becomes part of the command text.** It reaches the command as `%`
+(the single-quoted path of a private temp file — `$XDG_RUNTIME_DIR/clipborg-dialog/`,
+directory 0700, file 0600, deleted when the command exits — or the image file of an
+image clip), as stdin, and as `$CLIPBORG_ID`, `_KIND`, `_CATEGORY`, `_APP`, `_TITLE`,
+`_SOURCE`, `_FILETYPE`, `_FILE_PATH`, `_LINE_RANGE`, `_IMAGE`, `_FILE`. Only a `%`
+standing as its own word expands (`printf %s`, `date +%Y`, `50%` reach the shell
+untouched); `\%` is a literal `%`. The temp file is written by a fixed runner script
+that takes the clip on stdin, so no clip byte is ever inside a string a shell parses.
+
+- **Confirm first.** The dialog asks the daemon (`inspect`) whether the clip looks
+  like a credential. A credential-shaped or pinned clip, or one that couldn't be
+  checked, gets a prompt where only `y` runs. This applies to `:term`/`:edit`/`:gedit`
+  too.
+- **Output** appears in a block above the command line, which stays open: it grows to
+  ~260 px then scrolls (`PgUp`/`PgDn`), its header has the exit status, stderr is
+  tinted. It is **discarded by default** — `Esc` (or `Backspace` on an empty line)
+  drops it. `Ctrl+Y` / `:yank` copies stdout (the clipboard captures it like any copy);
+  `Ctrl+S` / `:save` stores it as a clip (source `dialog-command`) through the daemon's
+  `insert` op, which refuses a credential by name.
+- `Ctrl+C` stops a running command — its whole process group. Commands time out after
+  30 s; each stream keeps its first 256 KiB.
+- **Interactive programs need a terminal.** `:!` refuses `nvim`, `less`, `htop`, `fzf`,
+  `ssh`, `tmux`, … up front and suggests `:term` (or `:edit`). A `%` glued to other
+  characters in a command with no standalone `%` gets a note under the output.
+
+### `:term`, `:edit`, `:gedit`
+
+| Command | Does |
+|---|---|
+| `:term cmd` | runs `cmd` in a terminal window, with `%` and `$CLIPBORG_*` as for `:!`; the window stays open on `[exit N — press Enter to close]`. The dialog closes. |
+| `:edit [editor]` | edits the clip in your terminal editor (`editor` setting, then `$EDITOR`), in a terminal. |
+| `:gedit [editor]` | edits it in your graphical editor (`gui_editor` setting; no fallback, `$VISUAL` is a terminal editor as often as not), opened directly. |
+
+The terminal is the `terminal` setting, then the daemon's `terminal` (the `config`
+op), then `$TERMINAL`, then `ghostty`, run as `TERMINAL -e sh -c …`. All three run
+detached and outlive the dialog. An edit that changed the file is stored as a **new**
+clip by `clipborg insert --source dialog-edit` (so the daemon's credential gate
+applies, and `clipborg` must be on `PATH`); an unchanged one is not. Graphical editors
+must block until closed: `--wait` / `-f` / `--block` is added for code, codium, zed,
+subl, gvim, mvim, kate, gnome-text-editor and the JetBrains launchers, exactly as in
+the GPUI popup. The GPUI popup's built-in editor (`:edit builtin`) is **not** ported:
+the dialog has no text editor of its own.
 
 ## Settings
 
@@ -214,6 +272,9 @@ an edit applies to an open dialog.
 | `preview` | on | show the preview pane |
 | `close_on_select` | on | `Enter` / a click closes after copying; off = copy and stay |
 | `limit` | 100 | rows fetched per query (10–1000) |
+| `editor` | (unset) | `:edit`'s terminal editor; unset = `$EDITOR` |
+| `gui_editor` | (unset) | `:gedit`'s graphical editor (`code`, `zed`, `idea`, …) |
+| `terminal` | (unset) | for `:term` / `:edit`; unset = the daemon's, `$TERMINAL`, `ghostty` |
 
 `:set` changes preview live and last for that dialog only; `:w` writes them. The
 status line shows `[+]` while there are unsaved changes.
