@@ -10,9 +10,11 @@
 //!
 //! The page URL passes every rule in [`super::check_url`], its name is resolved and checked
 //! here, and the browser is pinned to that checked address (`--host-resolver-rules`), so a
-//! rebinding DNS answer can't swap in a private one. What the rules can't reach is the page's
-//! own subresources: the browser loads those as any browser would. Without a browser, the
-//! card falls back to the page's `og:image`, fetched under the rules like any image.
+//! rebinding DNS answer can't swap in a private one. What the rules can't reach is what the
+//! page itself then does in the browser: its subresources, and any further navigation it makes
+//! (a script or meta redirect, or a different answer to the browser than to the daemon's
+//! metadata request) go wherever it points, as in any browser. Without a browser, the card
+//! falls back to the page's `og:image`, fetched under the rules like any image.
 
 use std::ffi::OsString;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -65,6 +67,7 @@ pub(super) fn fetch_page(
     url: &str,
     viewport: Option<Viewport>,
 ) -> FetchResp {
+    sweep_stale_profiles();
     let fail = |why: String| FetchResp {
         items: vec![refused(url.into(), why)],
         page: None,
@@ -329,23 +332,64 @@ fn run_bounded(bin: &Path, argv: &[OsString], limit: Duration) -> Result<(), Str
     // `process_group(0)` made the child its own group leader, so its pid is the group id.
     let group = child.id() as libc::pid_t;
     let deadline = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => break None,
+    // Wait for the leader to exit WITHOUT reaping it: while it is an unreaped zombie its pid,
+    // and so the group id, can't be handed to another process, which makes the `killpg`
+    // below safe to aim at helpers it left behind. Reaped only after the kill.
+    let mut timed_out = false;
+    while !exited(group) {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
         }
-    };
+        std::thread::sleep(Duration::from_millis(50));
+    }
     if group > 0 {
-        // SAFETY: plain syscall on a group this function created; ESRCH (already gone) is fine.
+        // SAFETY: plain syscall on the group this function created, whose leader is not yet
+        // reaped; ESRCH (everyone already gone) is fine.
         unsafe { libc::killpg(group, libc::SIGKILL) };
     }
+    let status = child.wait().map_err(|e| e.to_string())?;
     match status {
-        Some(s) if s.success() => Ok(()),
-        Some(s) => Err(format!("the browser failed ({s})")),
-        None => {
-            let _ = child.wait();
-            Err("the browser timed out".into())
+        _ if timed_out => Err("the browser timed out".into()),
+        s if s.success() => Ok(()),
+        s => Err(format!("the browser failed ({s})")),
+    }
+}
+
+/// Whether child `pid` has exited, leaving it unreaped (`WNOWAIT`).
+fn exited(pid: libc::pid_t) -> bool {
+    // SAFETY: `info` is plain data zeroed before the call; waitid only writes into it.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_pid() != 0
+    }
+}
+
+/// Remove browser profiles a crashed or killed daemon left in the temp dir: ours by name,
+/// owned by us, untouched for an hour (a running screenshot is at most minutes old).
+pub(super) fn sweep_stale_profiles() {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let uid = unsafe { libc::getuid() };
+    let hour = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for d in dir.flatten() {
+        let stale = d
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("clipborg-shot-"))
+            && d.metadata().is_ok_and(|m| {
+                m.is_dir() && m.uid() == uid && m.modified().is_ok_and(|t| t < hour)
+            });
+        if stale {
+            let _ = std::fs::remove_dir_all(d.path());
         }
     }
 }

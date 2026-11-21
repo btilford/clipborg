@@ -141,8 +141,8 @@ cache_max_bytes = 134217728  # bound on <image_dir>/remote/ (128 MiB); oldest go
 # description. The screenshot is taken by a headless browser the daemon runs: argv built as a
 # list (never a shell), a fresh throwaway profile each time (no cookies or logins), sandbox
 # on, pinned to the address the rules above checked, killed at screenshot_timeout_secs. The
-# rules cover the page URL and its redirects; the page's own images, scripts and styles are
-# loaded by the browser as any browser would. No browser = the page's og:image instead.
+# rules cover the page URL and its redirects; the page's own images, scripts and styles, and
+# any further navigation it makes, are up to the browser. No browser = the page's og:image.
 page_thumbnails = "off"      # off | ask | on
 # screenshot_browser = "chromium"   # a name on PATH or an absolute path; unset = the first of
                                     # chromium, google-chrome, brave on PATH

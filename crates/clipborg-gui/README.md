@@ -368,8 +368,9 @@ page's `og:` / `twitter:` / `<title>` metadata under the fetch rules, then runs 
 Chromium-family browser (`[remote] screenshot_browser`, or the first of chromium /
 google-chrome / brave on `PATH`) with a throwaway profile and the sandbox on, pinned to the
 address the rules checked, at `screenshot_width` CSS pixels by the pane's shape. Without a
-browser the card uses the page's `og:image`. The page's own subresources are loaded by that
-browser as any browser would; the rules cover the page URL and its redirects. Open the page
+browser the card uses the page's `og:image`. The page's own subresources, and any further
+navigation it makes (a script or meta redirect), are the browser's, as in any browser; the
+rules cover the page URL and its redirects. Open the page
 with Ctrl-A. The metadata is fetched on demand and cached with the clip; storing it on the
 entry (search by title, background fetch) is a separate, later change.
 

@@ -248,8 +248,8 @@ then runs a headless Chromium-family browser (`[remote] screenshot_browser`, or 
 chromium / google-chrome / brave on `PATH`) with a throwaway profile and the sandbox on,
 pinned to the address the rules checked, at `screenshot_width` CSS pixels by the pane's
 shape. Without a browser the card uses the page's `og:image`. The page's own subresources
-are loaded by that browser as any browser would; the rules cover the page URL and its
-redirects. The card's text is shown as plain text, never rich text, so a page title can't
+and any further navigation it makes (a script or meta redirect) are the browser's, as in any
+browser; the rules cover the page URL and its redirects. The card's text is shown as plain text, never rich text, so a page title can't
 smuggle in markup. Open the page with `Ctrl+A`.
 
 ## Command line
