@@ -328,6 +328,99 @@ PanelWindow {
         }
     }
 
+    // ---- settings panel (Ctrl+, / the ⚙ / `:settings`) ----
+    // vim-ish, like the GPUI popup's: j/k move, h/l step a value, Enter or i types one,
+    // r resets to the default, `:` is the command line (`:w` saves). Enter never saves —
+    // everywhere else in the dialog it means "copy and close". Every change previews live.
+    property bool settingsOpen: false
+    property int settingsIndex: 0
+    property bool settingsEditing: false
+    property string settingsEditBuf: ""
+    function openSettings() {
+        root.closeActions();
+        root.closeLlm();
+        root.settingsOpen = true;
+        root.settingsEditing = false;
+    }
+    function closeSettings() {
+        root.settingsOpen = false;
+        root.settingsEditing = false;
+    }
+    // h/l: a switch flips, a choice steps through its list, a number steps by its `step`.
+    function stepSetting(i, dir) {
+        const opt = Cmd.OPTIONS[i];
+        const cur = root.settings.values[opt.name];
+        let v;
+        if (opt.type === "bool") {
+            v = !cur;
+        } else if (opt.type === "int") {
+            v = Math.min(opt.max, Math.max(opt.min, cur + dir * opt.step));
+        } else {
+            const at = opt.choices.indexOf(cur);
+            v = opt.choices[(at + dir + opt.choices.length) % opt.choices.length];
+        }
+        root.settings.set(opt.name, v);
+        root.settingApplied(opt.name);
+    }
+    function settingsKey(e) {
+        const opt = Cmd.OPTIONS[root.settingsIndex];
+        if (root.settingsEditing) {
+            if (e.key === Qt.Key_Escape) {
+                root.settingsEditing = false;
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                // empty = back to the default, as `:set opt&`
+                if (!root.settingsEditBuf.trim().length) {
+                    root.settings.reset(opt.name);
+                    root.settingApplied(opt.name);
+                    root.settingsEditing = false;
+                } else {
+                    const r = Cmd.coerce(opt, root.settingsEditBuf);
+                    if (r.error) {
+                        root.setStatus(r.error, true);
+                    } else {
+                        root.settings.set(opt.name, r.value);
+                        root.settingApplied(opt.name);
+                        root.settingsEditing = false;
+                    }
+                }
+            } else if (e.key === Qt.Key_Backspace) {
+                root.settingsEditBuf = root.settingsEditBuf.slice(0, -1);
+            } else if ((e.modifiers & Qt.ControlModifier) && e.key === Qt.Key_U) {
+                root.settingsEditBuf = "";
+            } else if (!(e.modifiers & (Qt.ControlModifier | Qt.AltModifier)) && e.text && e.text >= " ") {
+                root.settingsEditBuf += e.text;
+            }
+            return;
+        }
+        const n = Cmd.OPTIONS.length;
+        if (e.key === Qt.Key_Escape || ((e.modifiers & Qt.ControlModifier) && e.key === Qt.Key_Comma)) {
+            if (root.settings.dirty)
+                root.setStatus("E37: No write since last change — :w saves, :q! discards", true);
+            else
+                root.closeSettings();
+        } else if (e.text === ":") {
+            root.openCmdline();
+        } else if (e.key === Qt.Key_J || e.key === Qt.Key_Down || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
+            root.settingsIndex = Math.min(root.settingsIndex + 1, n - 1);
+        } else if (e.key === Qt.Key_K || e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
+            root.settingsIndex = Math.max(root.settingsIndex - 1, 0);
+        } else if (e.key === Qt.Key_G && (e.modifiers & Qt.ShiftModifier)) {
+            root.settingsIndex = n - 1;
+        } else if (e.key === Qt.Key_G) {
+            root.settingsIndex = 0;
+        } else if (e.key === Qt.Key_H || e.key === Qt.Key_Left) {
+            root.stepSetting(root.settingsIndex, -1);
+        } else if (e.key === Qt.Key_L || e.key === Qt.Key_Right || e.key === Qt.Key_Space) {
+            root.stepSetting(root.settingsIndex, 1);
+        } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter || e.key === Qt.Key_I) {
+            root.settingsEditBuf = String(root.settings.values[opt.name]);
+            root.settingsEditing = true;
+        } else if (e.key === Qt.Key_R) {
+            root.settings.reset(opt.name);
+            root.settingApplied(opt.name);
+        }
+    }
+
     function selectedClip() {
         const item = root.results[list.currentIndex];
         return item && item.kind === "clip" ? item : null;
@@ -379,19 +472,28 @@ PanelWindow {
         case "write":
             root.writeSettings();
             break;
+        // Inside the settings panel the quit family closes the panel, not the dialog —
+        // as in the GPUI popup.
         case "writequit":
             if (root.writeSettings())
-                root.closeRequested();
+                root.settingsOpen ? root.closeSettings() : root.closeRequested();
             break;
         case "quit":
             if (root.settings.dirty)
                 root.setStatus("E37: No write since last change (add ! to override)", true);
             else
-                root.closeRequested();
+                root.settingsOpen ? root.closeSettings() : root.closeRequested();
             break;
         case "forcequit":
             root.settings.discard();
-            root.closeRequested();
+            if (root.settingsOpen) {
+                root.closeSettings();
+            } else {
+                root.closeRequested();
+            }
+            break;
+        case "settings":
+            root.openSettings();
             break;
         case "set":
             root.applySet(c);
@@ -512,6 +614,7 @@ PanelWindow {
         closeLlmResult();
         focusPane = "filter";
         pendingG = false;
+        closeSettings();
         closeCmdline();
         statusMsg = "";
         // `:set` changes are for the dialog they were made in; reopening starts from the
@@ -1297,6 +1400,11 @@ PanelWindow {
         }
         // vim: a message stays up until the next key
         root.statusMsg = "";
+        if (root.settingsOpen) {
+            root.settingsKey(e);
+            e.accepted = true;
+            return;
+        }
         if (root.actionsOpen) {
             // action sub-list steals all input until closed
             if (e.key === Qt.Key_Escape) {
@@ -1623,6 +1731,9 @@ PanelWindow {
                 root.pinPickerOpen = true;
             }
             e.accepted = true;
+        } else if (e.key === Qt.Key_Comma && (e.modifiers & Qt.ControlModifier)) {
+            root.openSettings();
+            e.accepted = true;
         } else if (e.key === Qt.Key_A && (e.modifiers & Qt.ControlModifier)) {
             const item = root.results[list.currentIndex];
             if (root.features.actions && item && item.kind === "clip")
@@ -1748,9 +1859,26 @@ PanelWindow {
                     color: Qt.rgba(theme.subtext.r, theme.subtext.g, theme.subtext.b, 0.5)
                 }
 
+                // ⚙ — the settings panel, for whoever reaches for the mouse first
+                Text {
+                    id: gear
+                    anchors.right: parent.right
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "⚙"
+                    color: root.settingsOpen || gearHover.hovered ? theme.accent : theme.subtext
+                    font.pixelSize: theme.fontSize + 2
+                    HoverHandler {
+                        id: gearHover
+                    }
+                    TapHandler {
+                        onTapped: root.settingsOpen ? root.closeSettings() : root.openSettings()
+                    }
+                }
+
                 Text {
                     id: countText
-                    anchors.right: parent.right
+                    anchors.right: gear.left
                     anchors.rightMargin: 12
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.results.length + (root.results.length === 1 ? " result" : " results")
@@ -2029,8 +2157,8 @@ PanelWindow {
                                     width: parent.width
                                 }
                                 Text {
-                                    text: modelData.sub
-                                    visible: modelData.sub.length > 0
+                                    text: modelData.sub || ""
+                                    visible: !!modelData.sub
                                     color: theme.subtext
                                     font.family: theme.fontUi
                                     font.pixelSize: theme.fontSize - 2
@@ -2223,7 +2351,7 @@ PanelWindow {
                     anchors.right: parent.right
                     anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
-                    text: (root.settings.dirty ? "[+]  " : "") + (root.bulkMode ? "-- BULK --" : "-- " + root.focusPane.toUpperCase() + " --")
+                    text: (root.settings.dirty ? "[+]  " : "") + (root.settingsOpen ? "-- SETTINGS --" : root.bulkMode ? "-- BULK --" : "-- " + root.focusPane.toUpperCase() + " --")
                     color: root.focusPane === "filter" ? theme.subtext : theme.accent
                     font.family: theme.fontMono
                     font.pixelSize: theme.fontSize - 3
@@ -2241,6 +2369,8 @@ PanelWindow {
                             return ":" + root.cmdBuf + "\u258f";
                         if (root.statusMsg.length)
                             return root.statusMsg;
+                        if (root.settingsOpen)
+                            return root.settingsEditing ? "type a value  ·  Enter apply (empty = default)  ·  Esc cancel" : "j/k move  ·  h/l change  ·  Enter/i type  ·  r default  ·  :w save  ·  :q close";
                         switch (root.focusPane) {
                         case "list":
                             return "j/k move  ·  gg/G  ·  Enter copy  ·  / search  ·  Tab " + (root.settings.values.preview ? "preview" : "filter") + "  ·  : command";
@@ -2254,6 +2384,143 @@ PanelWindow {
                     font.family: theme.fontMono
                     font.pixelSize: theme.fontSize - (root.cmdOpen ? 1 : 3)
                 }
+            }
+        }
+    }
+
+    // ---- settings panel ----
+    Rectangle {
+        id: settingsPanel
+        visible: root.settingsOpen
+        z: 12
+        anchors.centerIn: parent
+        width: Math.min(560, root.width * 0.6)
+        height: settingsCol.implicitHeight + theme.pad * 2
+        radius: theme.radius
+        color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
+        border.color: theme.accent
+        border.width: 1.5
+
+        // swallow clicks so the click-away backdrop doesn't close the dialog
+        MouseArea {
+            anchors.fill: parent
+        }
+
+        Column {
+            id: settingsCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: theme.pad
+            spacing: 4
+
+            Text {
+                width: parent.width
+                text: "settings" + (root.settings.dirty ? " [+]" : "") + "  ·  no theming here: the shell themes the dialog"
+                color: theme.subtext
+                font.family: theme.fontMono
+                font.pixelSize: theme.fontSize - 3
+                elide: Text.ElideRight
+            }
+
+            Repeater {
+                model: Cmd.OPTIONS
+                delegate: Rectangle {
+                    id: srow
+                    required property int index
+                    required property var modelData
+                    readonly property bool current: index === root.settingsIndex
+                    readonly property bool isSet: root.settings.isSet(modelData.name)
+                    width: settingsCol.width
+                    height: 30
+                    radius: 4
+                    color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.22) : "transparent"
+
+                    Text {
+                        id: sname
+                        anchors.left: parent.left
+                        anchors.leftMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 130
+                        text: srow.modelData.name
+                        color: theme.fg
+                        font.family: theme.fontMono
+                        font.pixelSize: theme.fontSize - 1
+                    }
+                    // ◂ value ▸ — clickable, the mouse equivalent of h/l
+                    Text {
+                        id: sprev
+                        anchors.left: sname.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "◂"
+                        color: theme.subtext
+                        font.pixelSize: theme.fontSize
+                        TapHandler {
+                            onTapped: {
+                                root.settingsIndex = srow.index;
+                                root.stepSetting(srow.index, -1);
+                            }
+                        }
+                    }
+                    Text {
+                        id: sval
+                        anchors.left: sprev.right
+                        anchors.leftMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 170
+                        elide: Text.ElideRight
+                        text: {
+                            if (srow.current && root.settingsEditing)
+                                return root.settingsEditBuf + "\u258f";
+                            const v = root.settings.values[srow.modelData.name];
+                            return srow.modelData.type === "bool" ? (v ? "on" : "off") : String(v);
+                        }
+                        // set in dialog.json (or pending) = accent; inherited default = muted
+                        color: (srow.current && root.settingsEditing) ? theme.fg : (srow.isSet ? theme.accent : theme.subtext)
+                        font.family: theme.fontMono
+                        font.pixelSize: theme.fontSize - 1
+                    }
+                    Text {
+                        id: snext
+                        anchors.left: sval.right
+                        anchors.leftMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "▸"
+                        color: theme.subtext
+                        font.pixelSize: theme.fontSize
+                        TapHandler {
+                            onTapped: {
+                                root.settingsIndex = srow.index;
+                                root.stepSetting(srow.index, 1);
+                            }
+                        }
+                    }
+                    Text {
+                        anchors.left: snext.right
+                        anchors.leftMargin: 12
+                        anchors.right: parent.right
+                        anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: srow.modelData.help + (srow.isSet ? "" : "  (default)")
+                        color: theme.subtext
+                        font.family: theme.fontUi
+                        font.pixelSize: theme.fontSize - 3
+                        elide: Text.ElideRight
+                    }
+                    TapHandler {
+                        onTapped: root.settingsIndex = srow.index
+                    }
+                }
+            }
+
+            Text {
+                width: parent.width
+                topPadding: 4
+                text: root.settings.loadError ? ("can't read " + root.settings.path + ": " + root.settings.loadError) : root.settings.path
+                color: root.settings.loadError ? root.urgentColor : theme.subtext
+                font.family: theme.fontMono
+                font.pixelSize: theme.fontSize - 4
+                elide: Text.ElideMiddle
             }
         }
     }

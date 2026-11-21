@@ -165,6 +165,7 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 | `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every entry from its app |
 | `Ctrl+Shift+X` | — | bulk delete: `Space` toggle, `a`/`A` all/none, `Enter` → `y` confirm |
 | `:` | list, preview, or an empty search | the command line (below) |
+| `Ctrl+,`, click ⚙ | — | the settings panel (below) |
 
 In the list, a letter that isn't a key above is swallowed rather than typed into a
 search the list has focus over.
@@ -194,6 +195,7 @@ names and forms (`src/command.rs` there, `Clipborg/command.js` here).
 | `:tree` | flat ⇄ tree, for this dialog only |
 | `:pin forever\|session\|none`, `:pin 24h` | pin the selected clip |
 | `:delete`, `:d` | delete the selected clip (a pinned one is refused with a hint) |
+| `:settings` | open the settings panel |
 | `:help` | one-line summary |
 
 ## Settings
@@ -215,6 +217,21 @@ an edit applies to an open dialog.
 
 `:set` changes preview live and last for that dialog only; `:w` writes them. The
 status line shows `[+]` while there are unsaved changes.
+
+**The settings panel** — `Ctrl+,`, the ⚙ in the header, or `:settings` — edits the
+same options, the way the GPUI popup's panel does. `Enter` everywhere else means
+"copy and close", so it never saves here:
+
+| Keys | Does |
+|---|---|
+| `j`/`k`, `g`/`G` | move |
+| `h`/`l` (`←`/`→`, `Space`), or click `◂`/`▸` | step the value: a switch flips, a choice cycles, `limit` moves by 50 |
+| `Enter` / `i` | type a value; `Enter` applies (checked, not clamped), empty = default, `Esc` cancels |
+| `r` | back to the default |
+| `:` | the command line; `:w` saves, and `:q` / `:wq` / `:q!` close the **panel**, not the dialog |
+| `Esc` | close the panel — refused while there are unsaved changes |
+
+Values set in `dialog.json` show in the accent colour; defaults are muted and say so.
 
 ```json
 { "tab": "code", "tree": true, "close_on_select": false }
