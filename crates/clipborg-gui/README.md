@@ -313,6 +313,25 @@ already in the workspace for the TUI, and it covers every language with one feat
 the tree-sitter backend would need a grammar crate for each. Images render from the entry's
 `image_path`.
 
+**Images never load from the network in the preview.** GPUI's `img()` would otherwise fetch a
+URI through the app's HTTP client, so previewing a copied tracking pixel would tell its host what
+you copied. Two guards, the structural one first: the preview's Markdown `TextView` resolves an
+image only when it names a local file (an absolute path or a `file://` URI) and refuses every
+other scheme — `http`, `https`, `data`, `ftp`, … (`preview::local_image_path`). Before that, the
+Markdown is rewritten with the same rules as the QuickShell dialog (`preview::disarm_images`).
+Only true fenced code blocks stay literal, by CommonMark's strict rules (opener: up to 3 spaces,
+then 3+ backticks with no backtick later on the line, or 3+ tildes; closer: the same character,
+at least as long, only whitespace after; an unclosed fence runs to the end). Everywhere else,
+indented lines and inline code spans included, a `[![badge](img)](url)` becomes `[🖼 badge](url)`,
+any other `![` not preceded by `\` becomes `[🖼 `, and raw `<img>` tags, in any case and even
+spanning lines, become `🖼`. Then raw HTML is escaped: the `<` of any tag with attributes (Qt's
+reader fetches `background="…"` and CSS `url(…)`), of `<style>` / `<link>`, and of any tag at
+the start of a line (it would open an HTML block, turning a following fence into raw HTML)
+becomes `&lt;`; inline tags without attributes, like `<b>` or `<br>`, stay. Seeing `[🖼 x](y)`
+inside a code span is the accepted cost. Loading remote content will be an explicit opt-in,
+never a side effect of selecting a clip. Image clips that are GIF or WebP animate (GPUI's
+`img()` plays their frames, unless the system asks for reduced motion).
+
 ## App icons
 
 Each row carries the icon of the app it was copied from, found the freedesktop way, as the
@@ -454,4 +473,6 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
 | Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
 | `Ctrl+D` delete | ✅ | ✅ |
+| Preview never loads remote images (Markdown images shown as `🖼` links; opt-in `[remote]` planned) | ✅ | ✅ |
+| Animated GIF / WebP image previews | ✅ `AnimatedImage` | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

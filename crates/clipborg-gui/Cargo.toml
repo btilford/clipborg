@@ -17,6 +17,8 @@ anyhow = "1.0.103"
 dirs = "6.0.0"
 libc = "0.2"
 serde = { version = "1.0.228", features = ["derive"] }
+# The preview's Markdown image disarming (preview.rs); already in the workspace via the daemon.
+regex = "1.13.0"
 serde_json = "1.0.150"
 toml = "1.1.2"
 # Settings screen: rewrite only the keys it manages, keeping the user's comments and layout.

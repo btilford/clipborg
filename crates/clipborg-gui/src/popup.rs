@@ -2496,6 +2496,16 @@ impl Popup {
                             ("preview-md", e.id as u64),
                             preview::markdown_source(&kind, text),
                         )
+                        // The second guard: only local files ever load, whatever the
+                        // Markdown says (`preview::disarm_images` is the first).
+                        .image_source(|uri| match preview::local_image_path(uri) {
+                            Some(path) => ImageSource::from(path),
+                            None => ImageSource::Custom(Arc::new(|_, _| {
+                                Some(Err(ImageCacheError::Asset(
+                                    "remote images are not loaded in the preview".into(),
+                                )))
+                            })),
+                        })
                         .selectable(true)
                         .w_full()
                         .into_any_element(),
