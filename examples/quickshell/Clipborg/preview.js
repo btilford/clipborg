@@ -483,6 +483,47 @@ function linkSegment(s, hex) {
     return s;
 }
 
+// The cached files `colorLinks(md, …, fetched)` swaps in, in document order — so the n-th
+// image (U+FFFC) in the rendered text is the n-th path here. The dialog lays an AnimatedImage
+// over each GIF/WebP among them: Qt's rich text only ever draws an animation's first frame.
+function swappedPaths(md, fetched) {
+    var out = [];
+    if (!fetched)
+        return out;
+    var chunk = [];
+    var fence = null;
+    var take = function () {
+        var s = chunk.join("\n").replace(/[]/g, "");
+        imageSpans(s).forEach(function (sp) {
+            if (Object.prototype.hasOwnProperty.call(fetched, sp.url) && typeof fetched[sp.url] === "string" && fetched[sp.url])
+                out.push(fetched[sp.url]);
+        });
+        chunk = [];
+    };
+    var ls = String(md || "").split("\n");
+    for (var i = 0; i < ls.length; i++) {
+        var l = ls[i];
+        if (fence) {
+            if (isFenceClose(l, fence))
+                fence = null;
+            continue;
+        }
+        var open = fenceOpen(l);
+        if (open) {
+            take();
+            fence = open;
+            continue;
+        }
+        chunk.push(l);
+    }
+    take();
+    return out;
+}
+
+function isAnimatable(path) {
+    return /\.(gif|webp)$/i.test(String(path || ""));
+}
+
 // ---- page cards ([remote] page_thumbnails) -------------------------------------------------
 // Ports of `clipborg-ipc`'s `remote::page_url` / `mode_key` and the GPUI popup's
 // `preview::page_hint` / `site_line` / `page_summary`: same rules, same words.
