@@ -163,6 +163,9 @@ impl Popup {
                         }
                     }
                     Some("?") => this.llm_backend_picker(cx),
+                    Some(_) if !this.config.feature("llm.backend_picker") => {
+                        this.say("the backend picker is disabled in clipborg's config")
+                    }
                     Some(key) => {
                         let key = key.to_string();
                         let req = Request::LlmBackends(LlmReq {
