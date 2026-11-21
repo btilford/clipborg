@@ -440,3 +440,21 @@ fn entry_meta_and_tags_are_optional() {
     assert_eq!(v["meta"], json!({"title": "  Page  "}));
     assert_eq!(v["tags"], json!(["t"]));
 }
+
+#[test]
+fn list_filters_by_tag_and_subcategory() {
+    let req = Request::List(ListReq {
+        tag: Some("work".into()),
+        subcategory: Some("video".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        wire(&req),
+        json!({"op": "list", "tag": "work", "subcategory": "video"})
+    );
+    let r: ListReq =
+        serde_json::from_value(json!({"op": "list", "subcategory": "video/youtube"})).unwrap();
+    assert_eq!(r.subcategory.as_deref(), Some("video/youtube"));
+    let c: ConfigResp = serde_json::from_value(json!({"remote": {"metadata": "on"}})).unwrap();
+    assert_eq!(c.remote_mode("metadata"), RemoteMode::On);
+}

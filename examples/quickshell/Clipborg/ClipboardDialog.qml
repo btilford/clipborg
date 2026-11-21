@@ -1170,8 +1170,8 @@ PanelWindow {
             });
             return;
         }
-        // a `tag:` word filters by tag; the rest is the text search
-        const st = Cmd.splitTag(root.query);
+        // `tag:` / `sub:` words filter by tag / subcategory; the rest is the text search
+        const st = Cmd.splitSearch(root.query);
         const q = st.query;
         sendReq({
             kind: "list"
@@ -1179,6 +1179,7 @@ PanelWindow {
             op: "list",
             query: q.length ? q : undefined,
             tag: st.tag !== null ? st.tag : undefined,
+            subcategory: st.sub.length ? st.sub : undefined,
             category: root.tab.categories.length ? root.tab.categories : undefined,
             limit: root.settings.values.limit,
             group_by: root.treeMode ? (root.tab.byHost ? "host" : "app") : undefined
@@ -1816,7 +1817,7 @@ PanelWindow {
             id: c.id,
             label: Preview.entryTitle(c) || c.preview,
             preview: c.preview, // the URL head, for grouping by site (label may be a title)
-            sub: (badge.length ? badge + "  " : "") + c.category + (c.use_count > 1 ? "  ·  x" + c.use_count : "")
+            sub: (badge.length ? badge + "  " : "") + (Preview.metaValue(c, "subcategory") || c.category) + (c.use_count > 1 ? "  ·  x" + c.use_count : "")
                 + (c.tags && c.tags.length ? "  ·  " + Preview.tagLine(c.tags) : ""),
             category: c.category,
             pin_mode: pinMode,
@@ -2896,7 +2897,8 @@ PanelWindow {
                         // note and tags (:title :note :tag), or a fetched page title. Plain
                         // text: a fetched title is the page's to choose, not markup.
                         Column {
-                            readonly property string metaTitle: Preview.entryTitle(previewPane.entry)
+                            // a URL clip's card shows the title itself
+                            readonly property string metaTitle: previewPane.entry && Preview.pageUrl(previewPane.entry) ? "" : Preview.entryTitle(previewPane.entry)
                             readonly property string metaNote: Preview.metaValue(previewPane.entry, "note")
                             readonly property var metaTags: previewPane.entry && previewPane.entry.tags ? previewPane.entry.tags : []
                             visible: metaTitle.length > 0 || metaNote.length > 0 || metaTags.length > 0
@@ -3056,9 +3058,12 @@ PanelWindow {
                         Column {
                             id: pageCard
                             readonly property var fetched: previewPane.entry && Preview.pageUrl(previewPane.entry) ? root.remoteFetchFor(previewPane.entry.id) : null
-                            readonly property var meta: pageCard.fetched && pageCard.fetched.page ? pageCard.fetched.page : ({})
+                            // before a fetch, what the entry has saved ([remote] metadata); the
+                            // thumbnail only ever comes from a fetch
+                            readonly property var saved: previewPane.entry && Preview.pageUrl(previewPane.entry) ? Preview.cardMeta(previewPane.entry, pageCard.fetched ? pageCard.fetched.page : null) : null
+                            readonly property var meta: pageCard.saved || ({})
                             readonly property string thumb: pageCard.fetched && pageCard.fetched.items.length && pageCard.fetched.items[0].path ? pageCard.fetched.items[0].path : ""
-                            visible: !!pageCard.fetched
+                            visible: !!pageCard.fetched || !!pageCard.saved
                             width: parent.width
                             spacing: 4
                             // AnimatedImage: an `og:image` fallback may be an animated GIF/WebP

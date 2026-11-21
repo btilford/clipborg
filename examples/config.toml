@@ -171,6 +171,26 @@ media_max_bytes = 104857600  # 100 MiB; at most cache_max_bytes
 media_height = 720           # tallest format allowed; none that short = audio only (one file with both audio and video)
 media_timeout_secs = 120
 
+# URL clips' page metadata: title, site name and description, saved on the entry as
+# *fetched* metadata (your own `clipborg meta set` / `m` / `:title` values always win and are
+# never overwritten). Searchable, shown as the list row's title and on the card.
+#   off  (default) never
+#   ask  when you load the card (Ctrl+I / :fetch) or run `clipborg meta refetch <id>|--all`
+#   on   also in the background when a URL is copied: one page at a time, off the capture
+#        path. Every copied URL then tells its site that you copied it — that is the cost.
+# Same rules as above (hosts, private addresses, credentials, timeout); HTML or a video
+# host's oEmbed only: no browser, no images, no cookies.
+metadata = "off"
+
+# Subcategories for URL clips, decided from the URL alone (no network, always on):
+# video/youtube, video/rumble, video/vimeo, video/odysee, video/twitch, video/dailymotion,
+# video/bitchute, video/kick are built in. Rules here are checked first. Filter with
+# `clipborg list --sub video`, `sub:video` in the TUI filter / GUI search.
+[[remote.sites]]
+host = "tube.example.org"   # and its subdomains
+path = "/w/"                # optional path prefix
+subcategory = "video/peertube"
+
 [theme]
 # Mirror the quickshell Theme.qml switches: keep the warm ghostty base and the brand
 # orange accent regardless of the wallust palette.

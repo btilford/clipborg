@@ -358,6 +358,9 @@ pub struct ListFilter {
     pub sort: Option<String>,
     /// Comma-list of tags; matches entries carrying any of them.
     pub tag: Option<String>,
+    /// Comma-list of subcategories (`video`, `video/youtube`); `video` also matches every
+    /// `video/…`.
+    pub subcategory: Option<String>,
 }
 
 fn build_where(
@@ -377,6 +380,29 @@ fn build_where(
             );
             args.push(Box::new(fts_query(word)));
             args.push(Box::new(fts_query(word)));
+        }
+    }
+    if let Some(subs) = &f.subcategory {
+        let subs: Vec<String> = subs
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| crate::sites::valid_subcategory(s))
+            .collect();
+        if !subs.is_empty() {
+            // the effective value: the user's override, else the classified one
+            let value = "COALESCE((SELECT m.value FROM entry_meta m WHERE m.entry_id = entries.id \
+                 AND m.key = 'subcategory' AND m.source = 'user'), (SELECT m.value FROM entry_meta m \
+                 WHERE m.entry_id = entries.id AND m.key = 'subcategory' AND m.source = 'fetched'))";
+            let any: Vec<String> = subs
+                .iter()
+                .map(|_| format!("({value} = ? OR {value} LIKE ?)"))
+                .collect();
+            clauses.push(format!("({})", any.join(" OR ")));
+            for s in subs {
+                // valid_subcategory admits no `%` or `_`, so the pattern needs no escaping
+                args.push(Box::new(s.clone()));
+                args.push(Box::new(format!("{s}/%")));
+            }
         }
     }
     if let Some(tags) = &f.tag {
@@ -709,8 +735,6 @@ fn check_limits(conn: &Connection, id: i64) -> Result<()> {
 /// Replace an entry's fetched metadata with `values` (a refetch). User rows are untouched.
 /// Invalid keys are skipped, values are trimmed and cut to the length limit, and empty ones
 /// are not stored: what a page says is not trusted to be well-formed.
-// Written by the URL metadata fetch; until that lands only the tests call it.
-#[allow(dead_code)]
 pub fn set_fetched(conn: &Connection, id: i64, values: &[(&str, String)]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     require_entry(&tx, id)?;
@@ -863,6 +887,7 @@ impl DeleteFilter {
             && self.list.expiring_before.is_none()
             && self.list.older_than_secs.is_none()
             && self.list.tag.is_none()
+            && self.list.subcategory.is_none()
     }
 }
 

@@ -277,6 +277,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     "preview_images": config.remote.preview_images,
                     "page_thumbnails": config.remote.page_thumbnails,
                     "media": config.remote.media,
+                    "metadata": config.remote.metadata,
                 },
             }),
             false,
@@ -298,6 +299,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 group_by: r.group_by,
                 sort: r.sort,
                 tag: r.tag,
+                subcategory: r.subcategory,
             };
             match db::list(&conn, &filter) {
                 Ok(mut entries) => {
@@ -662,8 +664,17 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(r) => r,
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
+            let (id, kind) = (r.id, r.kind);
             match crate::remote::handle_fetch(&conn, config, r) {
-                Ok(resp) => (json!(resp), false),
+                Ok(resp) => {
+                    // the card's metadata is saved on the entry (`[remote] metadata`), and the
+                    // front-ends requery when that changed it
+                    let saved = kind == clipborg_ipc::FetchKind::PageThumb
+                        && id.is_some_and(|id| {
+                            crate::remote::metadata::save_card(&conn, config, id, &resp)
+                        });
+                    (json!(resp), saved)
+                }
                 Err(e) => (json!({"error": e}), false),
             }
         }

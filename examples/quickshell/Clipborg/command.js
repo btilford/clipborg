@@ -252,30 +252,35 @@ function normalizeTag(tag) {
     return t;
 }
 
-// "tag:#Work rust docs" -> { query: "rust docs", tag: "work" }. Mirrors `split_tag` in
-// crates/clipborg-gui/src/model.rs and the TUI's `tag:` filter: tags are normalised, several
-// `tag:` words accumulate, `tag:a,b` matches either, and when none is valid (a bare `tag:`)
-// `tag` is the invalid text so the daemon matches nothing. `tag` is null for no filter.
-function splitTag(text) {
+// "tag:#Work sub:video rust docs" -> { query: "rust docs", tag: "work", sub: "video" }.
+// Mirrors `split_search` in crates/clipborg-gui/src/model.rs and the TUI's `tag:` filter:
+// tags are normalised, several `tag:` words accumulate, `tag:a,b` matches either, and when
+// none is valid (a bare `tag:`) `tag` is the invalid text so the daemon matches nothing;
+// `tag` is null for no filter. `sub:` is last-wins ("" when absent).
+function splitSearch(text) {
     var tags = [];
     var bad = null;
+    var sub = "";
     var words = [];
     String(text || "").split(WS_SPLIT).forEach(function (w) {
         if (!w.length)
             return;
-        if (w.indexOf("tag:") !== 0) {
+        if (w.indexOf("tag:") === 0) {
+            w.slice(4).split(",").forEach(function (part) {
+                var t = normalizeTag(part);
+                if (t === null)
+                    bad = part;
+                else if (tags.indexOf(t) < 0)
+                    tags.push(t);
+            });
+        } else if (w.indexOf("sub:") === 0) {
+            if (w.length > 4)
+                sub = w.slice(4);
+        } else {
             words.push(w);
-            return;
         }
-        w.slice(4).split(",").forEach(function (part) {
-            var t = normalizeTag(part);
-            if (t === null)
-                bad = part;
-            else if (tags.indexOf(t) < 0)
-                tags.push(t);
-        });
     });
-    return { query: words.join(" "), tag: tags.length ? tags.join(",") : bad };
+    return { query: words.join(" "), tag: tags.length ? tags.join(",") : bad, sub: sub };
 }
 
 // `:title Some text` sets the clip's own title; `:title` alone unsets it.

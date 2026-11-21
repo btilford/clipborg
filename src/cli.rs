@@ -51,6 +51,9 @@ enum Command {
         /// Only entries with this tag (comma-list: any of them)
         #[arg(long)]
         tag: Option<String>,
+        /// Only entries of this subcategory: video, video/youtube (comma-list: any of them)
+        #[arg(long)]
+        sub: Option<String>,
     },
     /// Print one entry
     Get {
@@ -271,6 +274,16 @@ enum MetaCmd {
         #[arg(required = true)]
         keys: Vec<String>,
     },
+    /// Read URL clips' page metadata now ([remote] metadata = "ask" or "on")
+    Refetch {
+        ids: Vec<i64>,
+        /// Every URL clip
+        #[arg(long, conflicts_with = "ids")]
+        all: bool,
+        /// With --all: only clips that have no fetched title yet
+        #[arg(long, requires = "all")]
+        missing: bool,
+    },
     /// Edit the metadata and tags in $EDITOR
     Edit { id: i64 },
 }
@@ -347,6 +360,7 @@ pub fn run() -> Result<()> {
             group_by,
             sort,
             tag,
+            sub,
         } => {
             let f = ListFilter {
                 query: none_if_empty(query),
@@ -364,6 +378,7 @@ pub fn run() -> Result<()> {
                 group_by,
                 sort,
                 tag,
+                subcategory: sub,
             };
             let mut entries = db::list(&conn, &f)?;
             if json {
@@ -713,6 +728,46 @@ pub fn run() -> Result<()> {
                     ..Default::default()
                 };
                 db::edit_meta(&conn, id, &edit)?;
+            }
+            MetaCmd::Refetch { ids, all, missing } => {
+                let ids = if all {
+                    let f = ListFilter {
+                        category: Some("url".into()),
+                        ..Default::default()
+                    };
+                    db::list(&conn, &f)?
+                        .into_iter()
+                        .filter(|e| {
+                            !missing
+                                || !db::meta_rows(&conn, e.id).is_ok_and(|m| {
+                                    m.rows.iter().any(|r| {
+                                        r.key == "title"
+                                            && r.source == clipborg_ipc::MetaSource::Fetched
+                                    })
+                                })
+                        })
+                        .map(|e| e.id)
+                        .collect()
+                } else {
+                    ids
+                };
+                if ids.is_empty() {
+                    bail!("nothing to refetch: give entry ids, or --all");
+                }
+                let mut failed = 0;
+                for id in ids {
+                    match crate::remote::metadata::refetch(&conn, &config, id, true) {
+                        Ok(true) => println!("{id}: updated"),
+                        Ok(false) => println!("{id}: unchanged"),
+                        Err(why) => {
+                            failed += 1;
+                            eprintln!("{id}: {why}");
+                        }
+                    }
+                }
+                if failed > 0 {
+                    bail!("{failed} not fetched");
+                }
             }
             MetaCmd::Edit { id } => {
                 let before = db::meta_rows(&conn, id)?;

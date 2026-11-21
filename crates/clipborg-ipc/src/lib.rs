@@ -126,6 +126,9 @@ pub struct ListReq {
     /// Only entries carrying this tag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Only entries of this subcategory (`video`, `video/youtube`; comma-list = any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcategory: Option<String>,
 }
 
 /// The request shape shared by every single-entry op (`get`, `copy`, `actions`, `act`,

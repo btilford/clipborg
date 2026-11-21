@@ -87,65 +87,23 @@ pub(super) fn fetch_page(
         return fail(why);
     }
 
-    // Metadata, and where the page really is: a redirect the rules refuse stops everything
-    // (the browser would follow it too); any other failure (a bot wall, not HTML) only costs
-    // the metadata.
     let video = super::video::video_host(url);
-    let (meta, page) = match cached_meta(cache, entry_id, url) {
-        // `screenshot` re-runs the URL rules and the resolve check on this address.
-        Some(m) => {
-            let page = m.final_url.clone().unwrap_or_else(|| url.to_string());
-            let page = page_for(&video, url, page);
-            (Some(m), page)
-        }
-        None => {
-            let found = match &video {
-                // oEmbed first for the hosts that have it; their HTML is a consent wall in
-                // some places and a megabyte of script in all of them
-                Some(host) => match oembed(remote, host, url) {
-                    Some(m) => Ok((Some(m), url.to_string())),
-                    None => page_meta(remote, url),
-                },
-                None => page_meta(remote, url),
-            };
-            let (mut m, page) = match found {
-                Ok(x) => x,
-                Err(why) => {
-                    // The page itself is off limits, but a known thumbnail is a plain
-                    // image under the usual rules: show it, and no screenshot.
-                    if let Some(thumb) = video.as_ref().and_then(super::video::known_thumbnail) {
-                        let mut it = fetch_image(remote, cache, entry_id, &thumb);
-                        if it.path.is_some() {
-                            it.url = url.into();
-                            return FetchResp {
-                                items: vec![it],
-                                page: None,
-                            };
-                        }
-                    }
-                    return fail(why);
-                }
-            };
-            let page = page_for(&video, url, page);
-            // Only a result carrying something the site itself said is worth remembering; a
-            // bare known thumbnail is not, or one transient failure becomes a permanent
-            // title-less card.
-            let derived = worth_caching(&m);
-            // YouTube's thumbnail is known from the id alone
-            if let Some(host) = &video {
-                let m = m.get_or_insert_with(Meta::default);
-                m.image = m
-                    .image
-                    .take()
-                    .or_else(|| super::video::known_thumbnail(host));
-            }
-            if let Some(m) = &mut m {
-                m.final_url = Some(page.clone());
-                if derived && let Ok(json) = serde_json::to_vec(m) {
-                    let _ = cache.store(entry_id, &meta_key(url), "json", &json);
+    let (meta, page) = match load_meta(remote, cache, entry_id, url, video.as_ref(), false) {
+        Ok(found) => found,
+        Err(why) => {
+            // The page itself is off limits, but a known thumbnail is a plain image under
+            // the usual rules: show it, and no screenshot.
+            if let Some(thumb) = video.as_ref().and_then(super::video::known_thumbnail) {
+                let mut it = fetch_image(remote, cache, entry_id, &thumb);
+                if it.path.is_some() {
+                    it.url = url.into();
+                    return FetchResp {
+                        items: vec![it],
+                        page: None,
+                    };
                 }
             }
-            (m, page)
+            return fail(why);
         }
     };
 
@@ -200,6 +158,70 @@ pub(super) fn fetch_page(
     }
 }
 
+/// Metadata, and where the page really is: a redirect the rules refuse stops everything (the
+/// browser would follow it too); any other failure (a bot wall, not HTML) only costs the
+/// metadata. Cached per entry unless `fresh` (a `clipborg meta refetch`).
+fn load_meta(
+    remote: &Remote,
+    cache: &Cache,
+    entry_id: i64,
+    url: &str,
+    video: Option<&super::video::Host>,
+    fresh: bool,
+) -> Result<(Option<Meta>, String), String> {
+    if !fresh && let Some(m) = cached_meta(cache, entry_id, url) {
+        // `screenshot` re-runs the URL rules and the resolve check on this address.
+        let page = m.final_url.clone().unwrap_or_else(|| url.to_string());
+        let page = page_for(video, url, page);
+        return Ok((Some(m), page));
+    }
+    let (mut m, page) = match video {
+        // oEmbed first for the hosts that have it; their HTML is a consent wall in some
+        // places and a megabyte of script in all of them
+        Some(host) => match oembed(remote, host, url) {
+            Some(m) => (Some(m), url.to_string()),
+            None => page_meta(remote, url)?,
+        },
+        None => page_meta(remote, url)?,
+    };
+    let page = page_for(video, url, page);
+    // Only a result carrying something the site itself said is worth remembering; a bare
+    // known thumbnail is not, or one transient failure becomes a permanent title-less card.
+    let derived = worth_caching(&m);
+    // YouTube's thumbnail is known from the id alone
+    if let Some(host) = video {
+        let m = m.get_or_insert_with(Meta::default);
+        m.image = m
+            .image
+            .take()
+            .or_else(|| super::video::known_thumbnail(host));
+    }
+    if let Some(m) = &mut m {
+        m.final_url = Some(page.clone());
+        if derived && let Ok(json) = serde_json::to_vec(m) {
+            let _ = cache.store(entry_id, &meta_key(url), "json", &json);
+        }
+    }
+    Ok((m, page))
+}
+
+/// What a URL clip's page says about itself, under every rule [`fetch_page`] applies, without
+/// a browser or any image: what `[remote] metadata` saves on the entry. `Ok(None)` = the page
+/// was reachable but said nothing readable.
+pub(super) fn page_info(
+    remote: &Remote,
+    cache: &Cache,
+    entry_id: i64,
+    url: &str,
+    fresh: bool,
+) -> Result<Option<PageMeta>, String> {
+    let target = check_url(remote, url)?;
+    resolve_checked(&target)?;
+    let video = super::video::video_host(url);
+    let (meta, _) = load_meta(remote, cache, entry_id, url, video.as_ref(), fresh)?;
+    Ok(meta.as_ref().map(Meta::wire))
+}
+
 /// The page's HTML metadata, and the URL its redirects ended at. `Err` only when a rule
 /// refused a hop (the browser would follow it too); any other failure — a bot wall, not HTML —
 /// only costs the metadata.
@@ -225,7 +247,7 @@ fn worth_caching(m: &Option<Meta>) -> bool {
 /// Where the screenshot goes: the canonical URL for the video hosts that have one (so the
 /// same clip is one cache entry whichever path found it, and share trackers never reach the
 /// browser), otherwise where the fetch ended.
-fn page_for(video: &Option<super::video::Host>, url: &str, found: String) -> String {
+fn page_for(video: Option<&super::video::Host>, url: &str, found: String) -> String {
     match video {
         Some(super::video::Host::Other) | None => found,
         Some(host) => super::video::canonical(host, url),
@@ -931,19 +953,19 @@ mod tests {
         };
         let raw = "https://youtu.be/dQw4w9WgXcQ?si=TRACKER";
         assert_eq!(
-            page_for(&Some(id()), raw, raw.into()),
+            page_for(Some(&id()), raw, raw.into()),
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         );
         assert_eq!(
             page_for(
-                &Some(Host::Other),
+                Some(&Host::Other),
                 "https://twitch.tv/x?a=1",
                 "https://twitch.tv/x?a=1".into()
             ),
             "https://twitch.tv/x?a=1"
         );
         assert_eq!(
-            page_for(&None, "https://e.com/", "https://e.com/p".into()),
+            page_for(None, "https://e.com/", "https://e.com/p".into()),
             "https://e.com/p"
         );
     }

@@ -636,4 +636,19 @@ function tagLine(tags) {
     return (tags || []).map(function (t) { return "#" + t; }).join("  ");
 }
 
-// (`splitTag`, the search box's `tag:` word, lives in command.js beside `normalizeTag`.)
+// A URL clip's card text: the clip's title (its own over the page's), and the page's site and
+// description from this fetch or, before one, from what the entry has saved ([remote]
+// metadata). null when there is nothing to say. Port of the GPUI popup's `preview::card_meta`.
+function cardMeta(e, fetchedPage) {
+    var f = fetchedPage || {};
+    function pick(key) {
+        var v = typeof f[key] === "string" ? f[key].trim() : "";
+        return v.length ? f[key] : metaValue(e, key);
+    }
+    var m = {
+        title: entryTitle(e) || pick("title"),
+        site: pick("site"),
+        description: pick("description")
+    };
+    return m.title || m.site || m.description ? m : null;
+}

@@ -168,6 +168,9 @@ clipborg meta edit <id>                   # everything, tags too, in $EDITOR
 clipborg tag add <id> work to-read
 clipborg tag rm <id> to-read
 clipborg list --tag work
+clipborg list --sub video                 # video/youtube, video/rumble, … (from the URL alone)
+clipborg meta refetch <id>                # read the page's title now ([remote] metadata)
+clipborg meta refetch --all --missing     # backfill URL clips that have none yet
 ```
 
 Delete with filters:
@@ -444,7 +447,10 @@ Worth knowing before you run a clipboard manager at all:
   with a custom `screenshot_args` template, so that must be a Chromium-family browser.
   `media = "ask"` lets the daemon fetch a URL's video with yt-dlp — only when you press Space
   or `:play`, never on its own; the rules cover the page URL, after which yt-dlp follows
-  redirects and embedded media URLs itself.
+  redirects and embedded media URLs itself. `metadata` saves a URL clip's page title, site
+  and description on the entry: `"ask"` when you load its card or run `clipborg meta
+  refetch`, `"on"` also in the background on copy (each copied URL then reaches its site).
+  Classifying URLs into `video/youtube` and the like needs no network and is always on.
 
 ## Integrations
 

@@ -18,6 +18,7 @@ mod registers;
 mod remote;
 mod secrets;
 mod secure_fs;
+mod sites;
 mod theme;
 mod tui;
 
