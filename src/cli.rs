@@ -693,7 +693,7 @@ pub fn run() -> Result<()> {
                             clipborg_ipc::MetaSource::User => "user",
                             clipborg_ipc::MetaSource::Fetched => "fetched",
                         };
-                        println!("{:<12} {:<8} {}", r.key, src, r.value.replace('\n', " "));
+                        println!("{:<12} {:<8} {}", r.key, src, printable(&r.value));
                     }
                     if !m.tags.is_empty() {
                         println!("{:<12} {:<8} {}", "tags", "user", m.tags.join(", "));
@@ -811,7 +811,10 @@ fn none_if_empty(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.trim().is_empty())
 }
 
+/// A list column: control characters become spaces (a stored value must never reach the
+/// terminal as an escape sequence), then cut to `max`.
 fn truncate(s: &str, max: usize) -> String {
+    let s = &printable(s);
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -820,6 +823,13 @@ fn truncate(s: &str, max: usize) -> String {
             s.chars().take(max.saturating_sub(1)).collect::<String>()
         )
     }
+}
+
+/// `s` with every control character (newlines and ESC included) shown as a space.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 pub(crate) fn age(ts: i64) -> String {

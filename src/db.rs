@@ -58,7 +58,23 @@ fn wal_sidecars(path: &Path) -> [std::path::PathBuf; 2] {
     [wal.into(), shm.into()]
 }
 
+/// One write transaction, with the version read inside it: the daemon and a CLI started at
+/// the same moment can both open an old database, and the second must see the first's
+/// finished migration rather than run it again. A crash part-way rolls the whole step back.
 fn migrate(conn: &Connection) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .context("starting the schema migration")?;
+    let result = migrate_locked(conn);
+    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .context("finishing the schema migration")?;
+    result
+}
+
+fn migrate_locked(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(SCHEMA)?;
@@ -350,15 +366,18 @@ fn build_where(
     args: &mut Vec<Box<dyn rusqlite::ToSql>>,
 ) {
     if let Some(q) = &f.query {
-        // Content and metadata (title, note, description, tags) are separate indexes: a hit in
-        // either is a hit.
-        clauses.push(
-            "(id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?) \
-             OR id IN (SELECT rowid FROM meta_fts WHERE meta_fts MATCH ?))"
-                .into(),
-        );
-        args.push(Box::new(fts_query(q)));
-        args.push(Box::new(fts_query(q)));
+        // Content and metadata (title, note, description, tags) are separate indexes, so each
+        // word is matched against both: `brave tonight` finds a clip copied from brave whose
+        // note says tonight.
+        for word in q.split_whitespace() {
+            clauses.push(
+                "(id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?) \
+                 OR id IN (SELECT rowid FROM meta_fts WHERE meta_fts MATCH ?))"
+                    .into(),
+            );
+            args.push(Box::new(fts_query(word)));
+            args.push(Box::new(fts_query(word)));
+        }
     }
     if let Some(tags) = &f.tag {
         let tags: Vec<String> = tags
@@ -373,6 +392,10 @@ fn build_where(
             for t in tags {
                 args.push(Box::new(t));
             }
+        } else {
+            // a tag filter with no valid tag in it matches nothing, never everything (bulk
+            // delete runs on what this selects)
+            clauses.push("0".into());
         }
     }
     if let Some(app) = &f.app {
@@ -653,12 +676,17 @@ pub fn edit_meta(conn: &Connection, id: i64, edit: &MetaEditReq) -> Result<()> {
 
 fn check_limits(conn: &Connection, id: i64) -> Result<()> {
     let keys: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM entry_meta WHERE entry_id = ?1",
+        // the user's own only: fetched rows are capped by `set_fetched`, and must never be what
+        // blocks an edit
+        "SELECT COUNT(*) FROM entry_meta WHERE entry_id = ?1 AND source = 'user'",
         [id],
         |r| r.get(0),
     )?;
     if keys as usize > rules::MAX_KEYS {
-        bail!("an entry holds at most {} metadata values", rules::MAX_KEYS);
+        bail!(
+            "an entry holds at most {} values of your own",
+            rules::MAX_KEYS
+        );
     }
     let tags: i64 = conn.query_row(
         "SELECT COUNT(*) FROM entry_tags WHERE entry_id = ?1",
@@ -686,8 +714,18 @@ pub fn set_fetched(conn: &Connection, id: i64, values: &[(&str, String)]) -> Res
     let ts = now();
     let mut stored = 0;
     for (k, v) in values {
-        let v: String = v.trim().chars().take(rules::MAX_VALUE_LEN).collect();
-        let v = v.replace('\0', "");
+        // No control characters at all: a page title is printed by `clipborg list` straight
+        // to a terminal, and an ESC in it (`&#27;]52;…`) would be a terminal command.
+        let v: String = v
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(rules::MAX_VALUE_LEN)
+            .collect();
         if v.is_empty() || !rules::valid_key(k) || rules::check_value(k, &v).is_err() {
             continue;
         }
@@ -779,11 +817,20 @@ pub fn edit_content(conn: &Connection, id: i64, content: &str) -> Result<()> {
         crate::categorize::categorize_text(content, entry.filetype.as_deref()).to_string()
     };
     let preview = crate::categorize::preview_of(content, 120);
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "UPDATE entries SET content=?2, preview=?3, hash=?4, category=?5, modified_at=?6
          WHERE id=?1",
         params![id, content, preview, hash, category, now()],
     )?;
+    // What was fetched described the old content (a page title for the old URL); the user's
+    // own values are about the entry and stay.
+    tx.execute(
+        "DELETE FROM entry_meta WHERE entry_id = ?1 AND source = 'fetched'",
+        [id],
+    )?;
+    refresh_meta_fts(&tx, id)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1457,5 +1504,102 @@ mod tests {
         assert_eq!(search(&conn, "old"), vec![rows[0].id]);
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_words_can_split_between_content_and_metadata() {
+        let conn = mem();
+        let id = id_of(insert_or_merge(&conn, &text_entry("copied from brave"), 5).unwrap());
+        edit_meta(&conn, id, &set(&[("note", "watch tonight")])).unwrap();
+        assert_eq!(search(&conn, "brave tonight"), vec![id]);
+        assert!(search(&conn, "brave tomorrow").is_empty());
+    }
+
+    #[test]
+    fn a_content_edit_drops_what_was_fetched_for_the_old_content() {
+        let conn = mem();
+        let id = id_of(insert_or_merge(&conn, &text_entry("https://example.com/a"), 5).unwrap());
+        set_fetched(&conn, id, &[("title", "Old page".into())]).unwrap();
+        edit_meta(&conn, id, &set(&[("note", "mine")])).unwrap();
+        edit_content(&conn, id, "now plain text").unwrap();
+        let e = get(&conn, id).unwrap();
+        assert_eq!(e.title(), None);
+        assert_eq!(e.meta("note"), Some("mine"));
+        assert!(search(&conn, "old").is_empty());
+        assert_eq!(search(&conn, "mine"), vec![id]);
+    }
+
+    #[test]
+    fn fetched_rows_never_block_the_users_edits() {
+        let conn = mem();
+        let id = id_of(insert_or_merge(&conn, &text_entry("x"), 5).unwrap());
+        let mine: Vec<(String, String)> = (0..rules::MAX_KEYS - 1)
+            .map(|i| (format!("k{i}"), "v".to_string()))
+            .collect();
+        let edit = MetaEditReq {
+            set: mine.into_iter().collect(),
+            ..Default::default()
+        };
+        edit_meta(&conn, id, &edit).unwrap();
+        let fetched: Vec<(&str, String)> = ["title", "site", "description", "subcategory"]
+            .iter()
+            .map(|k| (*k, "f".to_string()))
+            .collect();
+        set_fetched(&conn, id, &fetched).unwrap();
+        // one more of the user's own still fits; the tag too
+        let mut edit = set(&[("note", "last")]);
+        edit.tag_add = vec!["t".into()];
+        edit_meta(&conn, id, &edit).unwrap();
+        assert!(edit_meta(&conn, id, &set(&[("extra", "over")])).is_err());
+    }
+
+    #[test]
+    fn an_invalid_tag_filter_matches_nothing() {
+        let conn = mem();
+        insert_or_merge(&conn, &text_entry("a"), 5).unwrap();
+        for t in ["#", ",", "a b"] {
+            let f = ListFilter {
+                tag: Some(t.into()),
+                ..Default::default()
+            };
+            assert!(list(&conn, &f).unwrap().is_empty(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn fetched_values_carry_no_control_characters() {
+        let conn = mem();
+        let id = id_of(insert_or_merge(&conn, &text_entry("u"), 5).unwrap());
+        set_fetched(
+            &conn,
+            id,
+            &[("title", "\u{1b}]52;c;aGk=\u{7}Inno\ncent\t page".into())],
+        )
+        .unwrap();
+        let t = get(&conn, id).unwrap().title().unwrap().to_string();
+        assert!(!t.chars().any(char::is_control), "{t:?}");
+        assert_eq!(t, "]52;c;aGk= Inno cent page");
+    }
+
+    #[test]
+    fn migration_is_safe_to_meet_twice() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        // a crash left one v3 table behind with the version still 2
+        conn.execute_batch(
+            "CREATE TABLE entry_tags (entry_id INTEGER NOT NULL, tag TEXT NOT NULL, \
+             PRIMARY KEY (entry_id, tag)); PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entry_meta", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

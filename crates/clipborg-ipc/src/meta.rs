@@ -26,10 +26,11 @@ pub const MAX_KEYS: usize = 32;
 pub const MAX_TAGS: usize = 32;
 
 /// `title`, `og_type`, `canonical`: lowercase ASCII, starting with a letter, then letters,
-/// digits and `_`.
+/// digits and `_`. `tags` is reserved: tags are their own list, not a value.
 pub fn valid_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some('a'..='z'))
+        && key != "tags"
         && key.len() <= MAX_KEY_LEN
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
 }
@@ -74,7 +75,16 @@ mod tests {
     fn keys() {
         assert!(valid_key("title"));
         assert!(valid_key("og_type2"));
-        for bad in ["", "Title", "1x", "a-b", "a b", "_x", &"k".repeat(33)] {
+        for bad in [
+            "",
+            "tags",
+            "Title",
+            "1x",
+            "a-b",
+            "a b",
+            "_x",
+            &"k".repeat(33),
+        ] {
             assert!(!valid_key(bad), "{bad:?}");
         }
     }
