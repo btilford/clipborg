@@ -5,7 +5,7 @@ built in [GPUI](https://www.gpui.rs/). It is modelled on the QuickShell dialog
 (`examples/quickshell/Clipborg/ClipboardDialog.qml`) and does not replace it.
 
 **Status: prototype.** It runs on Linux under Wayland (verified on Hyprland). X11 and macOS
-are written for but have not run. The LLM panel and the shader effects are out of scope.
+are written for but have not run. The shader effects are out of scope.
 
 ```sh
 cargo run -p clipborg-gui            # summon; run again to dismiss
@@ -182,6 +182,7 @@ name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`
 | `:yank`, `:save` | keep the last command's output: copy it, or store it as a clip |
 | `:term cmd` | run a command in a terminal window (for interactive ones) |
 | `:edit [editor\|builtin]` / `:gedit [editor]` | edit the clip in your terminal editor (or the popup's own) / your graphical editor; saved as a new clip |
+| `:llm [PROMPT [?\|BACKEND]]` | LLM prompt list, or run a prompt (on a backend, or pick one with `?`); see LLM panel |
 | `:help` | one-line summary |
 
 Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
@@ -385,14 +386,44 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | click a tree header | fold / unfold it | ✅ | |
 | click an action or pin mode | run it / set it | ✅ | QML's pin picker only selects on click; here it sets, like Enter |
 | click a tab / ⚙ | switch tab / settings | ✅ | |
-| Ctrl-L | LLM prompt list | ❌ | out of scope. The status line says so. |
-| t / h (LLM list) | tmux run / backend picker | ❌ | LLM |
-| c/y, i, j/k, Enter (LLM result) | copy / insert / scroll | ❌ | LLM |
+| Ctrl-L | LLM prompt list (`llm_prompts`) | ✅ | gated on `features.llm.enabled`; greyed rows show their reason; also `:llm` |
+| Enter / click (LLM list) | run, streamed into the result view (`llm_stream`) | ✅ | a greyed prompt shows its reason instead of running |
+| t (LLM list) | run in a background tmux session (`llm` op, `mode: tmux`) | ✅ | gated on `features.llm.tmux`; notify-send, then the popup closes |
+| h (LLM list) | backend picker (`llm_backends`), Enter / click runs on it | ✅ | gated on `features.llm.backend_picker`; also `:llm PROMPT ?` |
+| c/y, i, Enter, Esc (LLM result) | copy / store (`llm_insert`) / copy + close / discard | ✅ | `i` refuses a second store, and waits for the stream to end |
+| j/k, PgUp/PgDn, ^d/^u (LLM result) | scroll / page | ✅ | the view follows a running stream's tail until you scroll |
+
+## LLM panel
+
+A port of the QML dialog's (`src/popup/llm.rs`), on the same ops:
+
+- **Ctrl-L** asks `llm_prompts` for the selected clip. A prompt the daemon marks
+  `available: false` is greyed with its `reason`; choosing it shows the reason in the result
+  view rather than starting a run that can only fail.
+- **Enter** (or a click) runs it with `llm_stream` on a **connection of its own**, so the list,
+  preview and other requests never queue behind a run. Delta frames append as they arrive,
+  errors append as `error: …`, and the one `done` frame sets the saved/copied state. The
+  client (`Client::llm_stream`) turns anything that could leave it waiting — a daemon too old
+  for the op, a malformed line, a dropped connection — into an `error` + `done`, so the view
+  can't hang on "running". Esc mid-run drops the stream and closes its connection.
+- **t** runs it with the blocking `llm` op and `mode: "tmux"`. There's nothing to show: the
+  popup sends a `notify-send` naming the session and closes. Where nothing could be sent (macOS,
+  no notify-send) it stays open and says `tmux attach -t …` in the result view instead. A
+  prompt pinned to capture mode answers in place, as in QML.
+- **h** asks `llm_backends` for this prompt and preselects `default_key`; the chosen row's key
+  goes back as `harness` or `api` according to its `kind`.
+- **Result view:** the header says running / `saved as #N` / copied. `c`/`y` copy through the
+  daemon's `copy_text` (so the copy outlives the popup), `i` stores it with `llm_insert`,
+  Enter copies and closes, Esc discards. The answer is plain text, as in QML.
+- **`:llm`** opens the list; `:llm PROMPT` runs a prompt (by id or label) on the selected
+  clip, `:llm PROMPT ?` opens its backend picker, `:llm PROMPT BACKEND` runs it on that
+  backend. With `-c` this drives the panel without a keyboard.
+
+Harness runs stream as one delta: the daemon captures a harness's output whole and sends it
+when the process exits. API providers stream token by token.
 
 ## Known gaps
 
-- **LLM panel.** None of it is ported: `llm_prompts`, `llm`/`llm_stream`, `llm_backends`, the
-  result view.
 - **Preview.** Language detection without a `filetype` is a heuristic: a wrong guess shows
   wrong colours, never wrong text. Syntax colours are gpui-component's stock dark/light
   palette, not derived from wallust.

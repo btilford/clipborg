@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{Event, Request};
+use crate::{Event, LlmFrame, LlmReq, Request};
 
 pub struct Client {
     writer: UnixStream,
@@ -67,6 +67,51 @@ impl Client {
             bail!("daemon closed the connection");
         }
         serde_json::from_str(&buf).context("daemon sent malformed JSON")
+    }
+
+    /// Turn this connection into an `llm_stream` run. The iterator yields each frame as the
+    /// daemon writes it and ends after `done`. Anything that would leave a reader waiting
+    /// forever ends it with a synthetic `error` + `done` instead: a daemon too old for the op
+    /// (`{"error": …}`), a malformed line, or the connection dropping. No read timeout — the
+    /// daemon enforces `[llm] timeout_secs` and always sends `done`.
+    pub fn llm_stream(mut self, req: LlmReq) -> Result<impl Iterator<Item = LlmFrame>> {
+        self.set_timeout(None)?;
+        let mut line = serde_json::to_string(&Request::LlmStream(req))?;
+        line.push('\n');
+        self.writer.write_all(line.as_bytes())?;
+        let mut pending: Vec<LlmFrame> = Vec::new();
+        let mut finished = false;
+        Ok(std::iter::from_fn(move || {
+            if let Some(f) = pending.pop() {
+                return Some(f);
+            }
+            if finished {
+                return None;
+            }
+            let frame = match self.read_value() {
+                Ok(v) if v.get("event").is_some() => serde_json::from_value::<LlmFrame>(v)
+                    .map_err(|e| format!("malformed llm_stream frame: {e}")),
+                Ok(v) => Err(match v.get("error").and_then(Value::as_str) {
+                    Some(e) => format!("clipborg: {e}"),
+                    None => "unexpected llm_stream reply".to_string(),
+                }),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            match frame {
+                Ok(f) => {
+                    finished = matches!(f, LlmFrame::Done { .. });
+                    Some(f)
+                }
+                Err(message) => {
+                    finished = true;
+                    pending.push(LlmFrame::Done {
+                        entry_id: None,
+                        copied: None,
+                    });
+                    Some(LlmFrame::Error { message })
+                }
+            }
+        }))
     }
 
     /// Turn this connection into the `subscribe` push feed. The returned iterator yields one

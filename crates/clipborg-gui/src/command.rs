@@ -43,6 +43,12 @@ pub enum Command {
     Edit(Option<String>),
     /// `:gedit [editor]`, `:ge` — edit it in the graphical editor (`[commands] gui_editor`).
     GEdit(Option<String>),
+    /// `:llm` — the prompt list (Ctrl-L); `:llm PROMPT` runs it; `:llm PROMPT ?` picks its
+    /// backend first; `:llm PROMPT BACKEND` runs it on that harness or provider/model.
+    Llm {
+        prompt: Option<String>,
+        backend: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,7 +116,7 @@ const OPTION_NAMES: &[(&str, Field)] = &[
 /// Commands, for completion and `:help`.
 pub const COMMANDS: &[&str] = &[
     "set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete", "help", "yank",
-    "save", "term", "edit", "gedit",
+    "save", "term", "edit", "gedit", "llm",
 ];
 
 pub fn field_by_name(name: &str) -> Option<Field> {
@@ -172,6 +178,14 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "e" | "edit" => Ok(Command::Edit((!rest.is_empty()).then(|| rest.to_string()))),
         "ge" | "gedit" => Ok(Command::GEdit((!rest.is_empty()).then(|| rest.to_string()))),
         "sav" | "save" => Ok(Command::SaveOutput),
+        "llm" => {
+            let mut words = rest.split_whitespace().map(String::from);
+            let (prompt, backend) = (words.next(), words.next());
+            match words.next() {
+                Some(extra) => Err(format!("E488: Trailing characters: {extra}")),
+                None => Ok(Command::Llm { prompt, backend }),
+            }
+        }
         other => Err(format!("E492: Not an editor command: {other}")),
     }
 }
@@ -315,7 +329,7 @@ pub fn complete(line: &str) -> Option<String> {
 pub fn help() -> String {
     let opts: Vec<&str> = FIELDS.iter().map(|f| option_name(*f)).collect();
     format!(
-        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit [editor|builtin]  ·  :gedit [editor]  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
+        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit [editor|builtin]  ·  :gedit [editor]  ·  :llm [PROMPT [?|BACKEND]]  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
         opts.join(",")
     )
 }
@@ -417,6 +431,21 @@ mod tests {
             Ok(Command::Edit(Some("builtin".into())))
         );
         assert_eq!(parse("gedit"), Ok(Command::GEdit(None)));
+        assert_eq!(
+            parse("llm"),
+            Ok(Command::Llm {
+                prompt: None,
+                backend: None
+            })
+        );
+        assert_eq!(
+            parse("llm summarize ?"),
+            Ok(Command::Llm {
+                prompt: Some("summarize".into()),
+                backend: Some("?".into())
+            })
+        );
+        assert!(parse("llm a b c").unwrap_err().starts_with("E488"));
         assert_eq!(
             parse("ge zed --wait"),
             Ok(Command::GEdit(Some("zed --wait".into())))

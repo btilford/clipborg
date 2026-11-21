@@ -94,6 +94,13 @@ pub enum Overlay {
     ShellConfirm,
     /// The built-in `:edit` editor: it gets every key but Ctrl-S and Esc.
     Editor,
+    /// Ctrl-L: the prompts for the selected clip. Enter runs, `t` runs in tmux, `h` picks a
+    /// backend first.
+    LlmPrompts,
+    /// `h` on a prompt: which harness or provider/model this run goes to.
+    LlmBackends,
+    /// A run's answer, streaming in or done: copy, store, scroll, or discard.
+    LlmResult,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -181,8 +188,21 @@ pub enum Cmd {
     OutputSave,
     /// PgUp/PgDn in the command line: scroll the output block.
     OutputScroll(f32),
-    /// A QML binding this prototype deliberately doesn't port yet.
-    Unported(&'static str),
+    /// Ctrl-L: the LLM prompt list for the selected clip.
+    OpenLlm,
+    /// `t` on a prompt: run it in a background tmux session.
+    LlmTmux,
+    /// `h` on a prompt: pick the backend for this run.
+    LlmBackendPicker,
+    /// Result view: `c` / `y` — copy the answer.
+    LlmCopy,
+    /// Result view: `i` — store the answer as a clip.
+    LlmInsert,
+    /// Result view: Enter — copy and close.
+    LlmCopyClose,
+    /// Result view: j/k (lines) and PgDn/PgUp, ^d/^u (pages).
+    LlmScroll(f32),
+    LlmPage(f32),
     OverlayMove(isize),
     OverlayAccept,
     OverlayClose,
@@ -233,6 +253,58 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
 
     // ---- sub-modes, in the QML handler's order ----
     match s.overlay {
+        Overlay::LlmPrompts => {
+            return Some(if k.plain("escape") {
+                OverlayClose
+            } else if k.plain("down") || k.ctrl("n") || k.bare("j") {
+                OverlayMove(1)
+            } else if k.plain("up") || k.ctrl("p") || k.bare("k") {
+                OverlayMove(-1)
+            } else if k.is_enter() {
+                OverlayAccept
+            } else if k.bare("t") {
+                LlmTmux
+            } else if k.bare("h") {
+                LlmBackendPicker
+            } else {
+                Swallow
+            });
+        }
+        Overlay::LlmBackends => {
+            return Some(if k.plain("escape") {
+                OverlayClose
+            } else if k.plain("down") || k.ctrl("n") || k.bare("j") {
+                OverlayMove(1)
+            } else if k.plain("up") || k.ctrl("p") || k.bare("k") {
+                OverlayMove(-1)
+            } else if k.is_enter() {
+                OverlayAccept
+            } else {
+                Swallow
+            });
+        }
+        // QML's result view: c/y copy, i store, Enter copy + close, Esc discards.
+        Overlay::LlmResult => {
+            return Some(if k.plain("escape") {
+                OverlayClose
+            } else if k.bare("c") || k.bare("y") {
+                LlmCopy
+            } else if k.bare("i") {
+                LlmInsert
+            } else if k.is_enter() {
+                LlmCopyClose
+            } else if k.bare("j") || k.plain("down") {
+                LlmScroll(1.0)
+            } else if k.bare("k") || k.plain("up") {
+                LlmScroll(-1.0)
+            } else if k.plain("pagedown") || k.ctrl("d") {
+                LlmPage(0.9)
+            } else if k.plain("pageup") || k.ctrl("u") {
+                LlmPage(-0.9)
+            } else {
+                Swallow
+            });
+        }
         Overlay::Actions => {
             return Some(if k.plain("escape") {
                 OverlayClose
@@ -488,7 +560,7 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
         return Some(OpenSettings);
     }
     if k.ctrl("l") {
-        return Some(Unported("LLM panel is not in the GPUI prototype yet"));
+        return Some(OpenLlm);
     }
 
     match s.focus {
@@ -575,7 +647,13 @@ mod tests {
         assert_eq!(m("ctrl-shift-d", s), Some(DeleteApp));
         assert_eq!(m("alt-p", s), Some(OpenPinPicker));
         assert_eq!(m("ctrl-a", s), Some(OpenActions));
-        assert!(matches!(m("ctrl-l", s), Some(Unported(_))));
+        assert_eq!(m("ctrl-l", s), Some(OpenLlm));
+        assert_eq!(m("ctrl-l", st(Focus::List)), Some(OpenLlm));
+        assert_eq!(
+            m("ctrl-l", st(Focus::Preview)),
+            Some(Swallow),
+            "list keys only"
+        );
         // tree folding only in tree mode, like QML
         assert_eq!(m("alt-h", s), None);
         assert_eq!(m("alt-h", State { tree: true, ..s }), Some(Collapse));
@@ -710,6 +788,55 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m("l", sc), Some(CommandPush("l".into())));
+    }
+
+    #[test]
+    fn llm_panels() {
+        let p = State {
+            overlay: Overlay::LlmPrompts,
+            ..st(Focus::Filter)
+        };
+        assert_eq!(m("enter", p), Some(OverlayAccept));
+        assert_eq!(m("t", p), Some(LlmTmux));
+        assert_eq!(m("h", p), Some(LlmBackendPicker));
+        assert_eq!(m("j", p), Some(OverlayMove(1)));
+        assert_eq!(m("ctrl-p", p), Some(OverlayMove(-1)));
+        assert_eq!(m("escape", p), Some(OverlayClose));
+        assert_eq!(m("x", p), Some(Swallow), "nothing types into the search");
+        assert_eq!(m("shift-t", p), Some(Swallow));
+
+        let b = State {
+            overlay: Overlay::LlmBackends,
+            ..p
+        };
+        assert_eq!(m("down", b), Some(OverlayMove(1)));
+        assert_eq!(m("k", b), Some(OverlayMove(-1)));
+        assert_eq!(m("enter", b), Some(OverlayAccept));
+        assert_eq!(m("t", b), Some(Swallow), "t only on the prompt list");
+        assert_eq!(m("escape", b), Some(OverlayClose));
+
+        let r = State {
+            overlay: Overlay::LlmResult,
+            ..p
+        };
+        assert_eq!(m("c", r), Some(LlmCopy));
+        assert_eq!(m("y", r), Some(LlmCopy));
+        assert_eq!(m("i", r), Some(LlmInsert));
+        assert_eq!(m("enter", r), Some(LlmCopyClose));
+        assert_eq!(m("escape", r), Some(OverlayClose));
+        assert_eq!(m("j", r), Some(LlmScroll(1.0)));
+        assert_eq!(m("up", r), Some(LlmScroll(-1.0)));
+        assert_eq!(m("pagedown", r), Some(LlmPage(0.9)));
+        assert_eq!(m("ctrl-d", r), Some(LlmPage(0.9)), "a page, not delete");
+        assert_eq!(m("ctrl-u", r), Some(LlmPage(-0.9)));
+        assert_eq!(m("ctrl-l", r), Some(Swallow));
+        let colon = Key {
+            key: ";".into(),
+            shift: true,
+            text: Some(":".into()),
+            ..Default::default()
+        };
+        assert_eq!(map(&colon, &r), Some(Swallow));
     }
 
     #[test]

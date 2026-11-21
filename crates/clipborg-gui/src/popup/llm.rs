@@ -1,0 +1,754 @@
+//! The LLM panel, ported from the QuickShell dialog (`openLlm`, `runLlm`, `openLlmBackend`,
+//! `guardUnavailable`, `insertLlmResult` and the llm socket handler in
+//! `ClipboardDialog.qml`).
+//!
+//! Three overlays, one after another:
+//!
+//! 1. **Prompts** (Ctrl-L): `llm_prompts` for the selected clip. A prompt the daemon reports
+//!    `available: false` is greyed with its reason, and choosing it shows the reason in the
+//!    result view instead of starting a run that can only fail.
+//! 2. **Backends** (`h` on a prompt): `llm_backends`, so this one run can go to another
+//!    harness or a provider/model. The row's `kind` says whether its key is sent as
+//!    `harness` or `api`.
+//! 3. **Result**: the answer. Enter on a prompt streams it (`llm_stream`) on a connection of
+//!    its own, so the main requests never wait behind a run. `t` runs it in a background
+//!    tmux session instead (the blocking `llm` op), which has nothing to show: the user is
+//!    told where it went and the popup closes.
+
+use clipborg_ipc::client::Client;
+use clipborg_ipc::{
+    EntryReq, LlmBackend, LlmBackendKind, LlmBackendsResp, LlmFrame, LlmInsertResp, LlmPrompt,
+    LlmPromptsResp, LlmReq, LlmResp, OkResp, Request,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{PREVIEW_LINE, Popup, hsla};
+use crate::keymap::Overlay;
+use crate::theme::Tokens;
+
+/// The result view's state: one run, streaming or finished.
+pub(super) struct LlmRun {
+    /// Prompt label, plus the backend and `tmux` when those were chosen.
+    label: String,
+    body: String,
+    running: bool,
+    /// Set when the answer is stored: by the prompt's `insert_result`, or by `i`.
+    entry_id: Option<i64>,
+    copied: bool,
+}
+
+#[derive(Default)]
+pub(super) struct LlmState {
+    /// The clip the prompts are for.
+    for_id: i64,
+    prompts: Vec<LlmPrompt>,
+    index: usize,
+    backends: Vec<LlmBackend>,
+    backend_index: usize,
+    backend_default: String,
+    /// The prompt `h` was pressed on, waiting for its backend.
+    pending: Option<LlmPrompt>,
+    run: Option<LlmRun>,
+    /// Bumped by every run and every discard. A stream's frames are dropped once it no
+    /// longer matches, and dropping the stream closes its connection.
+    seq: u64,
+    scroll: ScrollHandle,
+    /// Keep the tail of a running stream in view. Off once the user scrolls, so reading
+    /// back up isn't yanked down by the next line.
+    follow: bool,
+}
+
+type Frames = Box<dyn Iterator<Item = LlmFrame> + Send>;
+
+/// One request with no read timeout: the blocking `llm` op holds the connection for as long
+/// as the harness takes (the daemon enforces `[llm] timeout_secs`).
+fn call_untimed<T: serde::de::DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
+    let mut c = Client::connect()?;
+    c.set_timeout(None)?;
+    c.call(req)
+}
+
+/// The desktop notification QML sends for a tmux run. `false` when nothing could be sent, so
+/// the caller keeps the popup open and says it there instead.
+fn notify_tmux(session: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    std::process::Command::new("notify-send")
+        .args([
+            "-a",
+            "clipborg",
+            "LLM running in tmux",
+            &format!("tmux attach -t {session}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+impl Popup {
+    pub(super) fn llm_is_open(&self) -> bool {
+        matches!(
+            self.overlay,
+            Overlay::LlmPrompts | Overlay::LlmBackends | Overlay::LlmResult
+        )
+    }
+
+    /// Ctrl-L: the prompts for the selected clip.
+    pub(super) fn open_llm(&mut self, cx: &mut Context<Self>) {
+        if !self.config.feature("llm.enabled") {
+            return self.say("LLM prompts are disabled in clipborg's config");
+        }
+        let Some(id) = self.model.current_clip().map(|e| e.id) else {
+            return self.say("E35: no clip selected");
+        };
+        self.llm.for_id = id;
+        self.request(
+            Request::LlmPrompts(EntryReq::id(id)),
+            cx,
+            |this, r: LlmPromptsResp, _| {
+                if r.prompts.is_empty() {
+                    return this.say("no LLM prompts apply to this clip");
+                }
+                this.llm.prompts = r.prompts;
+                this.llm.index = 0;
+                this.overlay = Overlay::LlmPrompts;
+            },
+        );
+    }
+
+    /// `:llm [PROMPT [?|BACKEND]]`: the list, or straight to one prompt — run, run on a
+    /// backend (looked up in `llm_backends` for its kind), or the backend picker for it.
+    /// A prompt is named by id or, case-insensitively, by label.
+    pub(super) fn llm_command(
+        &mut self,
+        prompt: Option<String>,
+        backend: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(want) = prompt else {
+            return self.open_llm(cx);
+        };
+        if !self.config.feature("llm.enabled") {
+            return self.say("LLM prompts are disabled in clipborg's config");
+        }
+        let Some(id) = self.model.current_clip().map(|e| e.id) else {
+            return self.say("E35: no clip selected");
+        };
+        self.llm.for_id = id;
+        self.request(
+            Request::LlmPrompts(EntryReq::id(id)),
+            cx,
+            move |this, r: LlmPromptsResp, cx| {
+                let Some(i) = r
+                    .prompts
+                    .iter()
+                    .position(|p| p.id == want || p.label.eq_ignore_ascii_case(&want))
+                else {
+                    let ids: Vec<&str> = r.prompts.iter().map(|p| p.id.as_str()).collect();
+                    return this.say(format!(
+                        "E: no prompt {want} for this clip ({})",
+                        ids.join(", ")
+                    ));
+                };
+                let p = r.prompts[i].clone();
+                this.llm.prompts = r.prompts;
+                this.llm.index = i;
+                match backend.as_deref() {
+                    None => {
+                        if !this.guard_unavailable(&p) {
+                            this.run_llm(p, None, None, cx);
+                        }
+                    }
+                    Some("?") => this.llm_backend_picker(cx),
+                    Some(key) => {
+                        let key = key.to_string();
+                        let req = Request::LlmBackends(LlmReq {
+                            prompt: Some(p.id.clone()),
+                            ..Default::default()
+                        });
+                        this.request(req, cx, move |this, r: LlmBackendsResp, cx| {
+                            match r.backends.into_iter().find(|b| b.key == key) {
+                                Some(b) => this.run_llm(p, None, Some(b), cx),
+                                None => this.say(format!("E: no LLM backend {key}")),
+                            }
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    fn selected_prompt(&self) -> Option<LlmPrompt> {
+        self.llm.prompts.get(self.llm.index).cloned()
+    }
+
+    /// A greyed prompt can't run: show why in the result view (where a run's error would
+    /// land) rather than dispatching a run that would only fail. True when it was blocked.
+    fn guard_unavailable(&mut self, p: &LlmPrompt) -> bool {
+        if p.is_available() {
+            return false;
+        }
+        self.llm.run = Some(LlmRun {
+            label: p.label.clone(),
+            body: p
+                .reason
+                .clone()
+                .unwrap_or_else(|| "this prompt can't run with the current config".into()),
+            running: false,
+            entry_id: None,
+            copied: false,
+        });
+        self.overlay = Overlay::LlmResult;
+        true
+    }
+
+    /// Enter (or a click) on the prompt list or the backend picker.
+    pub(super) fn llm_accept(&mut self, cx: &mut Context<Self>) {
+        match self.overlay {
+            Overlay::LlmPrompts => {
+                if let Some(p) = self.selected_prompt()
+                    && !self.guard_unavailable(&p)
+                {
+                    self.run_llm(p, None, None, cx);
+                }
+            }
+            Overlay::LlmBackends => {
+                if let (Some(p), Some(b)) = (
+                    self.llm.pending.clone(),
+                    self.llm.backends.get(self.llm.backend_index).cloned(),
+                ) {
+                    self.run_llm(p, None, Some(b), cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `t`: run the prompt in a background tmux session.
+    pub(super) fn llm_tmux(&mut self, cx: &mut Context<Self>) {
+        if !self.config.feature("llm.tmux") {
+            return self.say("tmux runs are disabled in clipborg's config");
+        }
+        if let Some(p) = self.selected_prompt()
+            && !self.guard_unavailable(&p)
+        {
+            self.run_llm(p, Some("tmux"), None, cx);
+        }
+    }
+
+    /// `h`: pick the backend for this run. Allowed on a greyed prompt too — choosing a
+    /// configured backend is how such a prompt can still run.
+    pub(super) fn llm_backend_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.config.feature("llm.backend_picker") {
+            return self.say("the backend picker is disabled in clipborg's config");
+        }
+        let Some(p) = self.selected_prompt() else {
+            return;
+        };
+        let req = Request::LlmBackends(LlmReq {
+            prompt: Some(p.id.clone()),
+            ..Default::default()
+        });
+        self.llm.pending = Some(p);
+        self.request(req, cx, |this, r: LlmBackendsResp, _| {
+            if r.backends.is_empty() {
+                return this.say("no LLM backends are configured");
+            }
+            this.llm.backend_index = r
+                .backends
+                .iter()
+                .position(|b| b.key == r.default_key)
+                .unwrap_or(0);
+            this.llm.backends = r.backends;
+            this.llm.backend_default = r.default_key;
+            this.overlay = Overlay::LlmBackends;
+        });
+    }
+
+    fn run_llm(
+        &mut self,
+        prompt: LlmPrompt,
+        mode: Option<&str>,
+        backend: Option<LlmBackend>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut req = LlmReq {
+            id: Some(self.llm.for_id),
+            prompt: Some(prompt.id.clone()),
+            mode: mode.map(String::from),
+            ..Default::default()
+        };
+        if let Some(b) = &backend {
+            match b.kind {
+                LlmBackendKind::Harness => req.harness = Some(b.key.clone()),
+                LlmBackendKind::Api => req.api = Some(b.key.clone()),
+                LlmBackendKind::Unknown => {
+                    return self.say(format!("{}: a backend kind this popup can't send", b.key));
+                }
+            }
+        }
+        let mut label = prompt.label.clone();
+        if let Some(b) = &backend {
+            label.push_str(&format!("  ·  {}", b.key));
+        }
+        if mode == Some("tmux") {
+            label.push_str("  ·  tmux");
+        }
+        self.llm.seq += 1;
+        let seq = self.llm.seq;
+        self.llm.pending = None;
+        self.llm.run = Some(LlmRun {
+            label,
+            body: String::new(),
+            running: true,
+            entry_id: None,
+            copied: false,
+        });
+        self.llm.follow = true;
+        self.llm.scroll.set_offset(point(px(0.), px(0.)));
+        self.overlay = Overlay::LlmResult;
+
+        if mode == Some("tmux") {
+            self.run_blocking(req, seq, cx);
+        } else {
+            self.run_stream(req, seq, cx);
+        }
+    }
+
+    /// The blocking `llm` op, for tmux: the conversation lives in the session, so there is
+    /// nothing to stream. A prompt pinned to capture mode ignores the tmux request and
+    /// answers here instead, so that case shows its output like a stream would.
+    fn run_blocking(&mut self, req: LlmReq, seq: u64, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { call_untimed::<LlmResp>(&Request::Llm(req)) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.llm.seq != seq {
+                    return;
+                }
+                let Some(run) = this.llm.run.as_mut() else {
+                    return;
+                };
+                run.running = false;
+                match res {
+                    Err(e) => run.body = format!("error: {e:#}"),
+                    Ok(LlmResp {
+                        tmux_session: Some(session),
+                        ..
+                    }) => {
+                        if notify_tmux(&session) {
+                            this.llm.run = None;
+                            this.overlay = Overlay::None;
+                            return this.close(cx);
+                        }
+                        run.body = format!("running in tmux:  tmux attach -t {session}");
+                    }
+                    Ok(r) => {
+                        run.body = r
+                            .output
+                            .filter(|o| !o.is_empty())
+                            .unwrap_or_else(|| "(empty result)".into());
+                        run.entry_id = r.entry_id;
+                        run.copied = r.copied;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `llm_stream` on a connection of its own: each frame is read on the background
+    /// executor and applied here, until `done` (which the client guarantees, even when the
+    /// connection fails) or until this run is discarded.
+    fn run_stream(&mut self, req: LlmReq, seq: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut req = Some(req);
+            let mut frames: Option<Frames> = None;
+            loop {
+                let pending = req.take();
+                let (next, frame) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut it: Frames = match (frames, pending) {
+                            (Some(it), _) => it,
+                            (None, Some(req)) => {
+                                match Client::connect().and_then(|c| c.llm_stream(req)) {
+                                    Ok(it) => Box::new(it),
+                                    Err(e) => Box::new(
+                                        [
+                                            LlmFrame::Error {
+                                                message: format!("{e:#}"),
+                                            },
+                                            LlmFrame::Done {
+                                                entry_id: None,
+                                                copied: None,
+                                            },
+                                        ]
+                                        .into_iter(),
+                                    ),
+                                }
+                            }
+                            (None, None) => return (None, None),
+                        };
+                        let f = it.next();
+                        (Some(it), f)
+                    })
+                    .await;
+                frames = next;
+                let keep_going = this.update(cx, |this, cx| {
+                    if this.llm.seq != seq {
+                        return false;
+                    }
+                    let Some(frame) = frame else {
+                        return false;
+                    };
+                    let done = matches!(frame, LlmFrame::Done { .. });
+                    this.apply_frame(frame);
+                    cx.notify();
+                    !done
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    // Dropping `frames` closes the connection, which tells the daemon too.
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_frame(&mut self, frame: LlmFrame) {
+        let Some(run) = self.llm.run.as_mut() else {
+            return;
+        };
+        match frame {
+            LlmFrame::Delta { text } => run.body.push_str(&text),
+            LlmFrame::Error { message } => {
+                if !run.body.is_empty() {
+                    run.body.push_str("\n\n");
+                }
+                run.body.push_str("error: ");
+                run.body.push_str(&message);
+            }
+            LlmFrame::Done { entry_id, copied } => {
+                run.running = false;
+                if run.body.is_empty() {
+                    run.body = "(empty result)".into();
+                }
+                run.entry_id = entry_id;
+                run.copied = copied.unwrap_or(false);
+            }
+        }
+        if self.llm.follow {
+            self.llm.scroll.scroll_to_bottom();
+        }
+    }
+
+    /// The answer, when there is one worth copying or storing.
+    fn llm_answer(&self) -> Option<String> {
+        self.llm
+            .run
+            .as_ref()
+            .map(|r| r.body.clone())
+            .filter(|b| !b.trim().is_empty())
+    }
+
+    /// `c` / `y`: put the answer on the clipboard. Through the daemon's `copy_text`, which
+    /// owns the clipboard source, so the copy outlives this process.
+    pub(super) fn llm_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.llm_answer() else {
+            return;
+        };
+        let seq = self.llm.seq;
+        self.request(Request::CopyText { text }, cx, move |this, _: OkResp, _| {
+            if this.llm.seq == seq
+                && let Some(run) = this.llm.run.as_mut()
+            {
+                run.copied = true;
+            }
+        });
+    }
+
+    /// Enter: copy and close.
+    pub(super) fn llm_copy_close(&mut self, cx: &mut Context<Self>) {
+        match self.llm_answer() {
+            Some(text) => self.fire_and_quit(Request::CopyText { text }, cx),
+            None => self.close(cx),
+        }
+    }
+
+    /// `i`: store the answer as a clip (`llm_insert`). Once only, and not mid-stream, where
+    /// it would store half an answer.
+    pub(super) fn llm_insert(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.llm.run.as_ref() else {
+            return;
+        };
+        if let Some(id) = run.entry_id {
+            return self.say(format!("already saved as #{id}"));
+        }
+        if run.running {
+            return self.say("still running — save it once the answer is complete");
+        }
+        let Some(text) = self.llm_answer() else {
+            return;
+        };
+        let seq = self.llm.seq;
+        self.request(
+            Request::LlmInsert { text },
+            cx,
+            move |this, r: LlmInsertResp, cx| {
+                if this.llm.seq == seq
+                    && let Some(run) = this.llm.run.as_mut()
+                {
+                    run.entry_id = r.entry_id;
+                    if r.entry_id.is_none() {
+                        this.say("not saved");
+                    }
+                }
+                this.requery(cx);
+            },
+        );
+    }
+
+    /// Esc in the result view: the answer is discarded unless it was copied or stored, and a
+    /// running stream is dropped (its connection closes).
+    pub(super) fn llm_discard(&mut self) {
+        self.llm.seq += 1;
+        self.llm.run = None;
+        self.overlay = Overlay::None;
+    }
+
+    pub(super) fn llm_scroll_by(&mut self, dy: Pixels) {
+        self.llm.follow = false;
+        let s = &self.llm.scroll;
+        let off = s.offset();
+        let max = s.max_offset();
+        let y = (off.y - dy).clamp(-max.y, px(0.));
+        s.set_offset(point(off.x, y));
+    }
+
+    pub(super) fn llm_scroll(&mut self, lines: f32) {
+        self.llm_scroll_by(px(PREVIEW_LINE * lines));
+    }
+
+    pub(super) fn llm_page(&mut self, f: f32) {
+        let h = self.llm.scroll.bounds().size.height;
+        self.llm_scroll_by(h * f);
+    }
+
+    pub(super) fn llm_move(&mut self, d: isize) {
+        let (idx, len) = match self.overlay {
+            Overlay::LlmPrompts => (&mut self.llm.index, self.llm.prompts.len()),
+            Overlay::LlmBackends => (&mut self.llm.backend_index, self.llm.backends.len()),
+            _ => return,
+        };
+        *idx = (*idx as isize + d).clamp(0, len.saturating_sub(1) as isize) as usize;
+    }
+
+    /// A click on item `i` of the prompt list or backend picker: select and accept.
+    pub(super) fn llm_click(&mut self, i: usize, cx: &mut Context<Self>) {
+        match self.overlay {
+            Overlay::LlmPrompts if i < self.llm.prompts.len() => self.llm.index = i,
+            Overlay::LlmBackends if i < self.llm.backends.len() => self.llm.backend_index = i,
+            _ => return,
+        }
+        self.llm_accept(cx);
+    }
+
+    // ---- rendering --------------------------------------------------------------------
+
+    /// The box inside the scrim for whichever LLM overlay is open.
+    pub(super) fn render_llm(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (fg, sub, accent, urgent) =
+            (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.urgent));
+        let small = px(t.font_size - 2.);
+        let row = |id: &'static str, i: usize, sel: bool, cx: &mut Context<Self>| {
+            div()
+                .id((id, i))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(sel, |d| d.bg(accent.opacity(0.2)))
+                .hover(|d| d.bg(accent.opacity(0.1)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.llm_click(i, cx);
+                    cx.notify();
+                }))
+        };
+        // QML's key-hint header: small and muted, so the rows carry the weight.
+        let title = |text: String| {
+            div()
+                .text_size(small)
+                .text_color(sub)
+                .pb(px(6.))
+                .child(text)
+        };
+        match self.overlay {
+            Overlay::LlmPrompts => {
+                let mut hint = String::from("llm  ·  Enter run");
+                if self.config.feature("llm.tmux") {
+                    hint.push_str("  ·  t tmux (background)");
+                }
+                if self.config.feature("llm.backend_picker") {
+                    hint.push_str("  ·  h backend");
+                }
+                hint.push_str("  ·  Esc");
+                let rows: Vec<_> = self
+                    .llm
+                    .prompts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let sel = i == self.llm.index;
+                        let ok = p.is_available();
+                        row("llm-prompt", i, sel, cx)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(if ok && sel { fg } else { sub })
+                                    .child(p.label.clone()),
+                            )
+                            .children(p.reason.clone().filter(|_| !ok).map(|r| {
+                                div()
+                                    .truncate()
+                                    .text_size(small)
+                                    .text_color(urgent)
+                                    .child(r)
+                            }))
+                    })
+                    .collect();
+                Some(
+                    div()
+                        .w(px(480.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(title(hint))
+                        .children(rows)
+                        .into_any_element(),
+                )
+            }
+            Overlay::LlmBackends => {
+                let label = self
+                    .llm
+                    .pending
+                    .as_ref()
+                    .map(|p| p.label.clone())
+                    .unwrap_or_default();
+                let rows: Vec<_> = self
+                    .llm
+                    .backends
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        let sel = i == self.llm.backend_index;
+                        let kind = match b.kind {
+                            LlmBackendKind::Harness => "Harness",
+                            LlmBackendKind::Api => "API",
+                            LlmBackendKind::Unknown => "?",
+                        };
+                        let default = if b.key == self.llm.backend_default {
+                            "  (default)"
+                        } else {
+                            ""
+                        };
+                        row("llm-backend", i, sel, cx)
+                            .flex()
+                            .gap(px(8.))
+                            .text_color(if sel { fg } else { sub })
+                            .child(div().w(px(70.)).flex_none().text_color(sub).child(kind))
+                            .child(div().truncate().child(format!("{}{default}", b.label)))
+                    })
+                    .collect();
+                Some(
+                    div()
+                        .w(px(420.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(title(format!("Backend for {label}  ·  j/k  Enter  Esc")))
+                        .children(rows)
+                        .into_any_element(),
+                )
+            }
+            Overlay::LlmResult => {
+                let run = self.llm.run.as_ref()?;
+                let state = if run.running {
+                    "running …".to_string()
+                } else {
+                    let saved = match (run.entry_id, run.copied) {
+                        (Some(id), true) => format!("saved as #{id}, copied"),
+                        (Some(id), false) => format!("saved as #{id}"),
+                        (None, true) => "copied, not saved".into(),
+                        (None, false) => "not saved".into(),
+                    };
+                    format!("{saved}  ·  c copy  ·  i save  ·  Enter copy + close")
+                };
+                let body: AnyElement = if run.body.is_empty() && run.running {
+                    div().text_color(sub).child("…").into_any_element()
+                } else {
+                    div()
+                        .whitespace_normal()
+                        .text_color(fg)
+                        .child(run.body.clone())
+                        .into_any_element()
+                };
+                Some(
+                    div()
+                        .w(px(760.))
+                        .h(px(460.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap(px(12.))
+                                .text_size(small)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(accent)
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(run.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(if run.running { accent } else { sub })
+                                        .child(state),
+                                ),
+                        )
+                        .child(div().h(px(1.)).bg(accent.opacity(0.35)))
+                        .child(
+                            div()
+                                .id("llm-result")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.llm.scroll)
+                                .child(body),
+                        )
+                        .child(
+                            div()
+                                .text_size(small)
+                                .text_color(sub)
+                                .child("j/k ^d/^u scroll  ·  Esc discards"),
+                        )
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        }
+    }
+}
