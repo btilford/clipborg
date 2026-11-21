@@ -4,13 +4,21 @@
 //! selection, and the GUI never autoplays it. The page URL passes the same rules as every
 //! other fetch first, and `yt-dlp` runs with `--ignore-config` (no user config, so no
 //! cookies-from-browser, proxy or output template sneaks in), `--no-cookies`, no playlist,
-//! a size cap, as an argv list (never a shell) with the URL after `--`, in its own process
-//! group killed at `media_timeout_secs`.
+//! as an argv list (never a shell) with the URL after `--`, in its own process group killed
+//! at `media_timeout_secs` — or as soon as what it has written passes `media_max_bytes`
+//! (its own `--max-filesize` only works when the size is known up front).
+//!
+//! **The address rules stop at the page URL.** After that `yt-dlp` resolves, redirects and
+//! follows embedded media URLs on its own, in either delivery mode; it is a separate program
+//! with its own network stack. `media = "ask"` means trusting it with the URLs you choose to
+//! play.
 //!
 //! - `media_delivery = "download"` (default): the file lands in the clip's cache directory
-//!   and the GUI plays it locally — no GUI touches the network.
+//!   and the GUI plays it locally. It is cached only if its first bytes are a media container
+//!   ([`clipborg_ipc::remote::is_media_container`]): a playlist saved under a media name would
+//!   make the player fetch on its own.
 //! - `"stream"`: only the stream URL is resolved (`-g`) and handed back; the player fetches
-//!   it, outside the address rules. Its host is still checked by [`check_url`].
+//!   it, so the GUI does touch the network. Its host is still checked by [`check_url`].
 //!
 //! One format with both audio and video in a single file (or audio alone), up to
 //! `media_height`: no merging, so no ffmpeg is needed and the player gets one plain URL.
@@ -21,7 +29,7 @@ use std::time::Duration;
 
 use clipborg_ipc::{FetchItem, FetchResp};
 
-use super::page::{is_executable, on_path, resolve_checked, run_bounded};
+use super::page::{is_executable, on_path, resolve_checked, run_bounded_in};
 use super::{Cache, check_url, refused};
 use crate::config::{MediaDelivery, Remote};
 
@@ -140,7 +148,8 @@ fn download(
         .map_err(|e| format!("cache: {e:#}"))?;
     let result = (|| {
         let argv = download_argv(remote, url, &work.join("media.%(ext)s"));
-        run_bounded(ytdlp, &argv, limit).map_err(|e| e.replace("the browser", "yt-dlp"))?;
+        run_bounded_in(ytdlp, &argv, limit, &work, remote.media_max_bytes)
+            .map_err(|e| e.replace("the browser", "yt-dlp"))?;
         let file = std::fs::read_dir(&work)
             .map_err(|e| e.to_string())?
             .flatten()
@@ -150,6 +159,17 @@ fn download(
         let len = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
         if len > remote.media_max_bytes {
             return Err(format!("larger than media_max_bytes ({len} bytes)"));
+        }
+        // by its bytes, not its name: a playlist or manifest saved as `media.mp4` would make
+        // the player go out to the network on its own
+        let mut head = [0u8; 16];
+        let n = std::io::Read::read(
+            &mut std::fs::File::open(&file).map_err(|e| e.to_string())?,
+            &mut head,
+        )
+        .map_err(|e| e.to_string())?;
+        if !clipborg_ipc::remote::is_media_container(&head[..n]) {
+            return Err("yt-dlp's file is not a media container (a playlist or page?)".into());
         }
         let ext = file
             .extension()
@@ -262,7 +282,7 @@ mod tests {
     }
 
     // The fake finds `-o`'s value and writes `media.mp4` beside it.
-    const WRITE_MP4: &str = r#"while [ "$1" != "-o" ]; do shift; done; d=$(dirname "$2"); printf 'fakevideo' > "$d/media.mp4""#;
+    const WRITE_MP4: &str = r#"while [ "$1" != "-o" ]; do shift; done; d=$(dirname "$2"); printf '\000\000\000\040ftypisom' > "$d/media.mp4""#;
 
     #[test]
     fn downloads_into_the_cache_once() {
@@ -274,7 +294,7 @@ mod tests {
         let path = first.items[0].path.clone().expect("a path");
         assert!(path.ends_with(".mp4"), "{path}");
         assert!(path.contains("/remote/7/"), "{path}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"fakevideo");
+        assert_eq!(std::fs::read(&path).unwrap(), b"\0\0\0\x20ftypisom");
         // no scratch dirs left behind
         let left: Vec<_> = std::fs::read_dir(dir.join("remote/7"))
             .unwrap()
@@ -297,6 +317,33 @@ mod tests {
         let dir = scratch();
         let cache = Cache::new(&dir);
         let url = "http://127.0.0.1:9/v";
+        // a playlist under a media name is not cached (a player would fetch its segments)
+        let playlist = fake(
+            &dir,
+            r#"while [ "$1" != "-o" ]; do shift; done; printf '#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:9/a.ts\n' > "$(dirname "$2")/media.mp4""#,
+        );
+        assert!(
+            fetch_media(&playlist, &cache, 5, url).items[0]
+                .refused
+                .as_deref()
+                .unwrap()
+                .contains("not a media container")
+        );
+        // an unknown-size download is killed as soon as it passes the cap, not at the timeout
+        let start = std::time::Instant::now();
+        let huge = Remote {
+            media_max_bytes: 1000,
+            media_timeout_secs: 30,
+            ..fake(
+                &dir,
+                r#"while [ "$1" != "-o" ]; do shift; done; f="$(dirname "$2")/media.mp4"; while true; do head -c 4096 /dev/zero >> "$f"; sleep 0.05; done"#,
+            )
+        };
+        assert_eq!(
+            fetch_media(&huge, &cache, 6, url).items[0].refused.as_deref(),
+            Some("larger than media_max_bytes")
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
         // rules first: no yt-dlp runs for a private address
         let private = Remote {
             allow_hosts: vec![],

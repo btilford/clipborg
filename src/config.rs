@@ -77,7 +77,8 @@ pub struct Remote {
     /// `download` (default): the daemon downloads the media into the cache and the GUI plays
     /// the local file, so no GUI touches the network. `stream`: the daemon only resolves a
     /// stream URL (`yt-dlp -g`) and the GUI's player fetches it — quicker to start, but the
-    /// player's own requests are outside the address rules.
+    /// player's own requests are outside the address rules. In both, the rules cover the page
+    /// URL only: yt-dlp follows redirects and embedded media URLs on its own.
     pub media_delivery: MediaDelivery,
     /// The `yt-dlp` to run: a name on `PATH` or an absolute path.
     pub ytdlp: String,

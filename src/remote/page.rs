@@ -457,7 +457,7 @@ fn throwaway_dir() -> std::io::Result<PathBuf> {
 /// Run `bin argv…` in its own process group, no stdio, killed (the whole group) at `limit`.
 /// The group goes on success too: a browser can leave helpers behind.
 pub(super) fn run_bounded(bin: &Path, argv: &[OsString], limit: Duration) -> Result<(), String> {
-    run_group(bin, argv, limit, false).map(drop)
+    run_group(bin, argv, limit, false, None).map(drop)
 }
 
 /// [`run_bounded`], keeping what the program printed (a few lines: the pipe is read once it
@@ -467,7 +467,31 @@ pub(super) fn run_capture(
     argv: &[OsString],
     limit: Duration,
 ) -> Result<String, String> {
-    run_group(bin, argv, limit, true)
+    run_group(bin, argv, limit, true, None)
+}
+
+/// [`run_bounded`] for a program that writes into `dir`: killed as soon as what it wrote there
+/// passes `cap` bytes, because a size it can't know in advance (a chunked or segmented
+/// download) is a size its own limit can't enforce.
+pub(super) fn run_bounded_in(
+    bin: &Path,
+    argv: &[OsString],
+    limit: Duration,
+    dir: &Path,
+    cap: u64,
+) -> Result<(), String> {
+    run_group(bin, argv, limit, false, Some((dir, cap))).map(drop)
+}
+
+/// Bytes in the regular files directly inside `dir`.
+fn dir_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir).map_or(0, |it| {
+        it.flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    })
 }
 
 fn run_group(
@@ -475,6 +499,7 @@ fn run_group(
     argv: &[OsString],
     limit: Duration,
     capture: bool,
+    watch: Option<(&Path, u64)>,
 ) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -497,9 +522,16 @@ fn run_group(
     // and so the group id, can't be handed to another process, which makes the `killpg`
     // below safe to aim at helpers it left behind. Reaped only after the kill.
     let mut timed_out = false;
+    let mut too_big = false;
     while !exited(group) {
         if Instant::now() >= deadline {
             timed_out = true;
+            break;
+        }
+        if let Some((dir, cap)) = watch
+            && dir_bytes(dir) > cap
+        {
+            too_big = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -511,6 +543,7 @@ fn run_group(
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     match status {
+        _ if too_big => Err("larger than media_max_bytes".into()),
         _ if timed_out => Err("the browser timed out".into()),
         s if s.success() => {
             let mut out = String::new();

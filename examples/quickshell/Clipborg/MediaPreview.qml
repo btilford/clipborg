@@ -52,14 +52,20 @@ Item {
         }
         videoOutput: video
         onMediaStatusChanged: {
+            // a source that can't play must not leave a start pending for the next one
+            if (mediaStatus === MediaPlayer.InvalidMedia)
+                player.playWhenReady = false;
             if (player.playWhenReady && (mediaStatus === MediaPlayer.LoadedMedia || mediaStatus === MediaPlayer.BufferedMedia)) {
                 player.playWhenReady = false;
                 mp.play();
             }
         }
     }
-    // a new clip: stop the old one, never carry playback over
-    onSourceChanged: mp.stop()
+    // a new source: stop the old one, and never carry a pending start over to it
+    onSourceChanged: {
+        player.playWhenReady = false;
+        mp.stop();
+    }
 
     VideoOutput {
         id: video

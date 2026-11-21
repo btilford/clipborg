@@ -97,6 +97,7 @@ pub fn handle_fetch(
         _ => fetch_images(&config.remote, &cache, id, content, req.urls),
     };
     cache.sweep_orphans(|id| entry_exists(conn, id));
+    cache.sweep_stale_work();
     cache.enforce_cap(config.remote.cache_max_bytes);
     Ok(resp)
 }
@@ -686,6 +687,30 @@ impl Cache {
         crate::secure_fs::tighten_file(file)?;
         std::fs::rename(file, &path)?;
         Ok(path)
+    }
+
+    /// Remove `.work-*` directories older than an hour (a download is killed long before):
+    /// what a crashed or killed daemon left mid-download. `enforce_cap` only counts files, so
+    /// these would otherwise never go.
+    fn sweep_stale_work(&self) {
+        let hour = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let Ok(dirs) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry_dir in dirs.flatten() {
+            let Ok(inner) = std::fs::read_dir(entry_dir.path()) else {
+                continue;
+            };
+            for w in inner.flatten() {
+                let stale = w.file_name().to_str().is_some_and(|n| n.starts_with(".work-"))
+                    && w
+                        .metadata()
+                        .is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|t| t < hour));
+                if stale {
+                    let _ = std::fs::remove_dir_all(w.path());
+                }
+            }
+        }
     }
 
     /// Delete one clip's downloads.

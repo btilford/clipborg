@@ -1172,7 +1172,10 @@ PanelWindow {
     readonly property int selectedId: (list.currentIndex >= 0 && root.results[list.currentIndex] && root.results[list.currentIndex].kind === "clip") ? root.results[list.currentIndex].id : -1
     property var previewEntry: null
     property int previewForId: -1
-    onSelectedIdChanged: previewDebounce.restart()
+    onSelectedIdChanged: {
+        root.mediaArmedId = -1; // a player is for the clip it was opened on
+        previewDebounce.restart();
+    }
     // Register rows all have selectedId === -1, so moving between them never changes it —
     // without this, the preview would stick on whichever register was selected first.
     Connections {
@@ -1391,6 +1394,8 @@ PanelWindow {
     // download can take a while and must not hold up image fetches.
     property var mediaFetch: null     // { id, items } for the clip last fetched
     property int mediaFetchingId: -1
+    // the clip whose player Space has opened; nothing is opened before that
+    property int mediaArmedId: -1
     readonly property string remoteMediaMode: root.remote.media || "off"
     // the preview's player, when one is loaded (also what a `qs -p` probe drives)
     readonly property var mediaPlayer: mediaLoader.item
@@ -1417,12 +1422,19 @@ PanelWindow {
         const e = root.previewEntry;
         if (!root.isMediaClip(e))
             return;
-        const p = mediaLoader.item;
         if (root.mediaSource(e)) {
-            if (p)
-                p.togglePlay();
-            else
-                root.setStatus("E: no media player — the QtMultimedia QML module is not installed", true);
+            if (root.mediaArmedId !== e.id) {
+                // the first press opens it (only now: opening a stream is a network request)
+                // and starts it once it has loaded
+                root.mediaArmedId = e.id;
+                if (mediaLoader.item)
+                    mediaLoader.item.playWhenReady = true;
+                else
+                    root.setStatus("E: no media player — the QtMultimedia QML module is not installed", true);
+                return;
+            }
+            if (mediaLoader.item)
+                mediaLoader.item.togglePlay();
             return;
         }
         if (root.mediaFetchingId >= 0) {
@@ -1472,9 +1484,13 @@ PanelWindow {
                         root.setStatus("no media: " + (it && it.refused || "nothing came back"), true);
                         return;
                     }
-                    // Space asked to play it: start once loaded, if it is still the clip shown
-                    if (mediaLoader.item && root.previewEntry && root.previewEntry.id === id)
-                        mediaLoader.item.playWhenReady = true;
+                    // Space asked to play it: open it and start once loaded, if it is still the
+                    // clip shown
+                    if (root.previewEntry && root.previewEntry.id === id) {
+                        root.mediaArmedId = id;
+                        if (mediaLoader.item)
+                            mediaLoader.item.playWhenReady = true;
+                    }
                 }
             }
         }
@@ -3030,6 +3046,7 @@ PanelWindow {
                             readonly property var entry: previewPane.entry
                             text: entry && Preview.pageUrl(entry) && !root.mediaSource(entry)
                                 ? Preview.mediaHint(root.remoteMediaMode, root.mediaFetchFor(entry.id) ? root.mediaFetchFor(entry.id).items : null, root.mediaFetchingId === entry.id)
+                                : entry && root.mediaArmedId !== entry.id && (Preview.localMedia(entry) || root.mediaSource(entry)) ? Preview.LOCAL_MEDIA_HINT
                                 : ""
                             visible: text.length > 0
                             width: parent.width
@@ -3043,7 +3060,8 @@ PanelWindow {
                         // starts it: Space does.
                         Loader {
                             id: mediaLoader
-                            readonly property string src: root.mediaSource(previewPane.entry)
+                            // opened only once Space armed it for this clip: never on selection
+                            readonly property string src: previewPane.entry && root.mediaArmedId === previewPane.entry.id ? root.mediaSource(previewPane.entry) : ""
                             active: src !== ""
                             visible: active && status === Loader.Ready
                             clip: true

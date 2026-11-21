@@ -608,3 +608,7 @@ function mediaHint(mode, fetched, fetching) {
         return "";
     return "▶ no media: " + (fetched.length && fetched[0].refused || "nothing came back");
 }
+
+// Media that is there to play (a local file, or already fetched) but not opened yet: opening
+// waits for Space.
+var LOCAL_MEDIA_HINT = "\u25B6 media · Space in the preview or :play to play";

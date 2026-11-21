@@ -270,17 +270,21 @@ A clip that is a path to a local media file (`.mp4`, `.webm`, `.mkv`, `.mov`, `.
 `.opus`, `.flac`, `.wav`, `.m4a`, …) gets a player in the preview, `MediaPreview.qml` on
 **QtMultimedia** (`qt6-multimedia` on Arch, `qml6-module-qtmultimedia` on Debian). Like the
 code highlighter it is loaded through a `Loader`, so without the module the dialog works and
-simply has no player. It loads the file and waits: **nothing ever autoplays**. In the preview
-pane, `Space` plays / pauses, `←`/`→` seek 5 s and `m` mutes; `:play` does what `Space` does.
+simply has no player. **Nothing is opened until you press `Space`** (opening a stream is
+already a network request) and nothing autoplays: the first `Space` opens and starts it, then
+`Space` plays / pauses, `←`/`→` seek 5 s and `m` mutes; `:play` does what `Space` does.
+Moving to another clip closes it.
 
 A URL clip (YouTube, Rumble, a direct `.mp4` link, …) can play too when `[remote] media =
-"ask"`: `Space` (or `:play`) asks the daemon, which resolves it with **yt-dlp** under the fetch
-rules (`--ignore-config`, no cookies, one file with audio and video, at most `media_height`
-and `media_max_bytes`) and downloads it into the clip's cache; the player then plays the
-local file. With `media_delivery = "stream"` the daemon only resolves a stream URL, which the
+"ask"`: `Space` (or `:play`) asks the daemon, which checks the page URL against the fetch
+rules and resolves it with **yt-dlp** (`--ignore-config`, no cookies, one file with audio
+and video, at most `media_height` and `media_max_bytes`, killed as soon as it writes more)
+and downloads it into the clip's cache; the player then plays the local file. With `media_delivery = "stream"` the daemon only resolves a stream URL, which the
 player fetches itself — quicker to start, but outside the daemon's address rules. `media` has
 no `on`: nothing is fetched until you press the key. Media fetches use a socket of their own,
-one at a time.
+one at a time. The address rules stop at the page URL: yt-dlp follows redirects and embedded
+media URLs on its own. A download is cached only if its first bytes are a media container, so
+a playlist saved as `.mp4` can't send the player out to the network.
 
 ## Command line
 
