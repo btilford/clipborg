@@ -161,6 +161,7 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 | `Ctrl+T` | — | flat ⇄ tree (by app, or by site on the urls tab) |
 | `Alt+H`/`Alt+L`, `Alt+R`/`Alt+M` | tree | fold at cursor / unfold; all / none |
 | `Ctrl+A` | — | actions (open in browser, edit, tmux, curl, …) |
+| `Ctrl+I` | anywhere | load the previewed clip's remote images (`[remote] preview_images = "ask"`) |
 | `Ctrl+L` | — | LLM prompts: `Enter` run (streams), `t` background tmux, `h` pick the backend; result: `c`/`y` copy, `i` store, `j`/`k` scroll, `Enter` copy + close, `Esc` discard |
 | `Alt+P` | — | pin: none / session / until (then a duration, `24h`) / forever |
 | `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every entry from its app |
@@ -210,7 +211,30 @@ The rewrite runs over whole runs of text, not line by line, so it also catches i
 split across lines or sitting in a list continuation, and fences are recognised by CommonMark's
 own rules. A test battery of 16 such inputs makes no request at all. The cost is fidelity in a
 rare case: the same constructs inside inline code or an indented code block show rewritten.
-Loading remote content will be an explicit opt-in (`[remote]`).
+
+### Remote images (opt-in)
+
+`[remote] preview_images` in clipborg's `config.toml` (served to the dialog by the `config`
+op) turns remote images on, **through the daemon**: the dialog still never fetches. It
+sends the daemon's `fetch` op on a socket of its own (a slow host holds up nothing else);
+the daemon applies its rules — never for a clip that looks like a credential, http(s) only,
+no `user:pass@` or token-bearing URLs, no localhost / private / link-local / `.local`
+addresses (on every resolved address and every redirect) unless allowlisted, a timeout, a
+size cap, no cookies — downloads into a private cache under the image store, and answers
+with local files. The preview then shows those images from the cache; everything else
+stays a `🖼` link.
+
+| Mode | Behaviour |
+|---|---|
+| `off` (default) | nothing is fetched; `Ctrl+I` / `:fetch` say how to turn it on |
+| `ask` | a line over the preview says `🖼 3 remote images · Ctrl+I or :fetch to load`; nothing loads until you ask |
+| `on` | the clip's images are fetched as soon as it is previewed |
+
+Refusals are reported per image (`1 of 3 remote images loaded · 2 refused: private
+address`). The image set is `Clipborg/preview.js`'s `imageUrls` — inline `![](…)` images and
+`<img src>` tags outside fenced code, at most 16 — and matches the daemon's own
+(`clipborg-ipc`'s `remote::image_spans`), so the images fetched and the images swapped in
+are the same ones. Reference-style images stay links. Images show at their natural size.
 
 ## Command line
 
@@ -242,6 +266,7 @@ names and forms (`src/command.rs` there, `Clipborg/command.js` here).
 | `:yank`, `:save` | keep the last command's output: copy it, or store it as a clip |
 | `:term cmd` | run a command in a terminal window (for interactive ones) |
 | `:edit [editor]`, `:e` / `:gedit [editor]`, `:ge` | edit the clip in your terminal / graphical editor; saved as a new clip |
+| `:fetch`, `:fe` | load the clip's remote images now (`Ctrl+I`); see Remote images |
 | `:help` | one-line summary |
 
 ### `:!cmd` — run a shell command on the selected clip
@@ -375,6 +400,7 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
 | Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
 | `Ctrl+D` delete | ✅ | ✅ |
-| Preview never loads remote images (Markdown images shown as `🖼` links; opt-in `[remote]` planned) | ✅ | ✅ |
+| Preview never loads remote images itself (Markdown images shown as `🖼` links) | ✅ | ✅ |
+| Opt-in remote images: `[remote] preview_images = off\|ask\|on`; `Ctrl+I` / `:fetch`; the daemon downloads (`fetch` op), the preview shows its cached files | ✅ | ✅ |
 | Animated GIF / WebP image previews | ✅ `AnimatedImage` | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

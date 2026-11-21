@@ -183,6 +183,7 @@ name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`
 | `:term cmd` | run a command in a terminal window (for interactive ones) |
 | `:edit [editor\|builtin]` / `:gedit [editor]` | edit the clip in your terminal editor (or the popup's own) / your graphical editor; saved as a new clip |
 | `:llm [PROMPT [?\|BACKEND]]` | LLM prompt list, or run a prompt (on a backend, or pick one with `?`); see LLM panel |
+| `:fetch`, `:fe` | load the clip's remote images now (Ctrl-I); see Remote images |
 | `:help` | one-line summary |
 
 Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
@@ -328,9 +329,33 @@ spanning lines, become `🖼`. Then raw HTML is escaped: the `<` of any tag with
 reader fetches `background="…"` and CSS `url(…)`), of `<style>` / `<link>`, and of any tag at
 the start of a line (it would open an HTML block, turning a following fence into raw HTML)
 becomes `&lt;`; inline tags without attributes, like `<b>` or `<br>`, stay. Seeing `[🖼 x](y)`
-inside a code span is the accepted cost. Loading remote content will be an explicit opt-in,
-never a side effect of selecting a clip. Image clips that are GIF or WebP animate (GPUI's
+inside a code span is the accepted cost. Image clips that are GIF or WebP animate (GPUI's
 `img()` plays their frames, unless the system asks for reduced motion).
+
+### Remote images (opt-in)
+
+`[remote] preview_images` in clipborg's `config.toml` (served by the `config` op, so both GUIs
+obey one switch) turns remote images on, **through the daemon**: this process still never opens
+a network connection. Ctrl-I / `:fetch` (or, in `on` mode, selecting the clip) sends the
+daemon's `fetch` op on its own connection; the daemon applies its rules — never for a clip that
+looks like a credential, http(s) only, no `user:pass@` or token-bearing URLs, no localhost /
+private / link-local / `.local` addresses (on every resolved address and every redirect) unless
+allowlisted, a timeout, a size cap, no cookies — downloads into a private cache under the image
+store (deleted with the clip), and answers with local paths. `preview::disarm_images_with`
+then keeps exactly those images, as `file://` URIs of the cached files, which the
+`local_image_path` guard already accepts; everything else stays a `🖼` link.
+
+| Mode | Behaviour |
+|---|---|
+| `off` (default) | nothing is fetched; Ctrl-I / `:fetch` say how to turn it on |
+| `ask` | a line over the preview says `🖼 3 remote images · Ctrl+I or :fetch to load`; nothing loads until you ask |
+| `on` | the clip's images are fetched as soon as it is previewed |
+
+The image set is `clipborg-ipc`'s `remote::image_spans` (inline `![](…)` images and `<img src>`
+tags outside fenced code, at most 16) — the same function the daemon fetches from, so what is
+fetched and what is swapped in cannot disagree. Reference-style images stay links. Pressing
+Ctrl-I while a clip's preview is still loading fetches once it lands, which is also what makes
+`-c fetch` work.
 
 ## App icons
 
@@ -406,6 +431,7 @@ are logical, because of its exclusive keyboard grab).
 | click a tree header | fold / unfold it | ✅ | |
 | click an action or pin mode | run it / set it | ✅ | QML's pin picker only selects on click; here it sets, like Enter |
 | click a tab / ⚙ | switch tab / settings | ✅ | |
+| Ctrl-I | load the previewed clip's remote images (`fetch`) | ✅ | any focus; `[remote] preview_images` ask/on; also `:fetch` |
 | Ctrl-L | LLM prompt list (`llm_prompts`) | ✅ | gated on `features.llm.enabled`; greyed rows show their reason; also `:llm` |
 | Enter / click (LLM list) | run, streamed into the result view (`llm_stream`) | ✅ | a greyed prompt shows its reason instead of running |
 | t (LLM list) | run in a background tmux session (`llm` op, `mode: tmux`) | ✅ | gated on `features.llm.tmux`; notify-send, then the popup closes |
@@ -473,6 +499,7 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
 | Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
 | `Ctrl+D` delete | ✅ | ✅ |
-| Preview never loads remote images (Markdown images shown as `🖼` links; opt-in `[remote]` planned) | ✅ | ✅ |
+| Preview never loads remote images itself (Markdown images shown as `🖼` links) | ✅ | ✅ |
+| Opt-in remote images: `[remote] preview_images = off\|ask\|on`; `Ctrl+I` / `:fetch`; the daemon downloads (`fetch` op), the preview shows its cached files | ✅ | ✅ |
 | Animated GIF / WebP image previews | ✅ `AnimatedImage` | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

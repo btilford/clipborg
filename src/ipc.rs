@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
 // Request shapes live in `clipborg-ipc` so clients serialize exactly what this decodes.
-use clipborg_ipc::{DeleteReq, EntryReq, InsertReq, ListReq, LlmReq};
+use clipborg_ipc::{DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq};
 
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, ListFilter};
@@ -271,6 +271,11 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 // How the daemon's terminal-mode actions open a terminal. Served so a GUI's
                 // `:term` / `:gedit` open the same one — not presentation, so it belongs here.
                 "terminal": config.terminal,
+                // The `[remote]` modes only: both GUIs must obey the same switch. Host lists
+                // and limits are applied by the daemon itself (`fetch`) and stay private.
+                "remote": {
+                    "preview_images": config.remote.preview_images,
+                },
             }),
             false,
         ),
@@ -418,6 +423,13 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(images) => {
                     for p in images {
                         let _ = std::fs::remove_file(p);
+                    }
+                    // and whatever `fetch` downloaded for them
+                    if let Ok(dir) = config.image_dir() {
+                        let cache = crate::remote::Cache::new(&dir);
+                        for v in &victims {
+                            cache.remove_entry(v.id);
+                        }
                     }
                     (json!({"ok": true, "deleted": n}), n > 0)
                 }
@@ -636,6 +648,20 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     outcome.entry_id.is_some(),
                 ),
                 Err(e) => (json!({"error": format!("{e:#}")}), false),
+            }
+        }
+        // A clip's remote content, downloaded by the daemon under `[remote]` and handed back
+        // as local paths: the front-ends never touch the network. Blocks this connection for
+        // up to `timeout_secs` (URLs run in parallel), so a GUI sends it on a connection of
+        // its own rather than queueing list/get behind it.
+        "fetch" => {
+            let r: FetchReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            match crate::remote::handle_fetch(&conn, config, r) {
+                Ok(resp) => (json!(resp), false),
+                Err(e) => (json!({"error": e}), false),
             }
         }
         other => {

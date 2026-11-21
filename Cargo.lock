@@ -1086,6 +1086,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
+ "regex",
  "serde",
  "serde_json",
 ]

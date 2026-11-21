@@ -190,6 +190,8 @@ pub enum Cmd {
     OutputScroll(f32),
     /// Ctrl-L: the LLM prompt list for the selected clip.
     OpenLlm,
+    /// Ctrl-I: load the selected clip's remote images (`[remote] preview_images = "ask"`).
+    FetchRemote,
     /// `t` on a prompt: run it in a background tmux session.
     LlmTmux,
     /// `h` on a prompt: pick the backend for this run.
@@ -450,6 +452,11 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
         return Some(CommandStart);
     }
 
+    // Ctrl-I loads remote images from any focus: it is the preview it acts on.
+    if k.ctrl("i") {
+        return Some(FetchRemote);
+    }
+
     if s.focus == Focus::Preview {
         // QML: with the preview focused, j/k/PgUp/PgDn/^d/^u/g/G scroll it and nothing else
         // fires — list-mutating keys only act on the list.
@@ -658,6 +665,9 @@ mod tests {
         assert_eq!(m("alt-h", s), None);
         assert_eq!(m("alt-h", State { tree: true, ..s }), Some(Collapse));
         assert_eq!(m("alt-r", s), Some(ExpandAll));
+        assert_eq!(m("ctrl-i", s), Some(FetchRemote));
+        assert_eq!(m("ctrl-i", st(Focus::List)), Some(FetchRemote));
+        assert_eq!(m("ctrl-i", st(Focus::Preview)), Some(FetchRemote));
         assert_eq!(m("shift-tab", s), Some(FocusPrev));
     }
 

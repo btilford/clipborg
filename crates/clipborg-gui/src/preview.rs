@@ -54,10 +54,16 @@ pub fn classify(e: &Entry, content: &str) -> Kind {
     Kind::Plain
 }
 
-/// The Markdown source to hand the `TextView`.
-pub fn markdown_source(kind: &Kind, content: &str) -> String {
+/// The Markdown source to hand the `TextView`. `fetched` maps a remote image URL to the local
+/// file the daemon cached it in (`fetch`); only those images are shown, everything else stays a
+/// placeholder link.
+pub fn markdown_source(
+    kind: &Kind,
+    content: &str,
+    fetched: &dyn Fn(&str) -> Option<String>,
+) -> String {
     match kind {
-        Kind::Markdown => disarm_images(content),
+        Kind::Markdown => disarm_images_with(content, fetched),
         Kind::Code(lang) => fenced(lang, content),
         Kind::Plain => fenced("", content),
     }
@@ -84,7 +90,19 @@ pub fn markdown_source(kind: &Kind, content: &str) -> String {
 /// (`[🖼 x](y)` where `![x](y)` was written) and is deliberate: telling those apart line by
 /// line is exactly what a crafted clip can fool. The QML dialog applies the same rules
 /// (`examples/quickshell/Clipborg/preview.js`), so both front-ends agree.
+/// (Test-only: the popup always goes through [`disarm_images_with`], with whatever was fetched.)
+#[cfg(test)]
 pub fn disarm_images(md: &str) -> String {
+    disarm_images_with(md, &|_| None)
+}
+
+/// [`disarm_images`], except that an image whose URL `fetched` resolves to a local file (one
+/// the daemon downloaded under `[remote]`) is kept as an image of that file. The spans are
+/// the daemon's own ([`clipborg_ipc::remote::image_spans`]), so what was fetched and what is
+/// swapped are the same references. The swap happens before disarming, behind placeholders
+/// disarming can't touch, and is restored after it: nothing in a clip can forge one, because
+/// the placeholders use private-use characters a clip's own copies of are removed first.
+pub fn disarm_images_with(md: &str, fetched: &dyn Fn(&str) -> Option<String>) -> String {
     use regex::Regex;
     use std::sync::LazyLock;
     static OPENER: LazyLock<Regex> =
@@ -98,7 +116,32 @@ pub fn disarm_images(md: &str) -> String {
     // Runs over a whole stretch of non-fence text at once, so a tag split across lines is
     // still one match.
     let disarm = |s: &str| -> String {
-        let s = BADGE.replace_all(s, "[\u{1F5BC} ${1}](");
+        // A clip's own placeholder characters go first, so only ours survive to be restored.
+        let s: String = s
+            .chars()
+            .filter(|c| !matches!(c, '\u{E000}' | '\u{E001}'))
+            .collect();
+        let mut kept: Vec<String> = Vec::new();
+        let mut swapped = String::with_capacity(s.len());
+        let mut at = 0;
+        for span in clipborg_ipc::remote::image_spans(&s) {
+            let Some(path) = fetched(&span.url) else {
+                continue;
+            };
+            swapped.push_str(&s[at..span.range.start]);
+            swapped.push_str(&format!("\u{E000}{}\u{E001}", kept.len()));
+            let alt: String = span
+                .alt
+                .chars()
+                .filter(|c| !matches!(c, '[' | ']' | '<' | '>' | '\\' | '\n' | '\r'))
+                .collect();
+            kept.push(format!("![{alt}]({})", file_uri(&path)));
+            at = span.range.end;
+        }
+        swapped.push_str(&s[at..]);
+        let s = swapped;
+
+        let s = BADGE.replace_all(&s, "[\u{1F5BC} ${1}](");
         let s = IMG_TAG.replace_all(&s, "\u{1F5BC}");
         let mut out = String::with_capacity(s.len() + 8);
         let mut prev = None;
@@ -113,7 +156,11 @@ pub fn disarm_images(md: &str) -> String {
             out.push(c);
             prev = Some(c);
         }
-        escape_html(&out)
+        let mut out = escape_html(&out);
+        for (i, image) in kept.iter().enumerate() {
+            out = out.replacen(&format!("\u{E000}{i}\u{E001}"), image, 1);
+        }
+        out
     };
 
     let mut out = String::with_capacity(md.len());
@@ -214,6 +261,81 @@ pub fn local_image_path(uri: &str) -> Option<std::path::PathBuf> {
         percent_decode(rest.split(['?', '#']).next().unwrap_or(rest))?
     };
     Some(std::path::PathBuf::from(path))
+}
+
+fn images(n: usize) -> String {
+    if n == 1 {
+        "1 remote image".into()
+    } else {
+        format!("{n} remote images")
+    }
+}
+
+/// The line over a Markdown preview that holds remote images: what there is, and how to load
+/// it. `None` when there is nothing to say (no images, `off`, or all of them shown). Same
+/// words as the QML dialog's `remoteHint` (`preview.js`).
+pub fn remote_hint(
+    mode: clipborg_ipc::RemoteMode,
+    total: usize,
+    fetched: Option<&clipborg_ipc::FetchResp>,
+    fetching: bool,
+) -> Option<String> {
+    use clipborg_ipc::RemoteMode;
+    if total == 0 || mode == RemoteMode::Off {
+        return None;
+    }
+    if fetching || (mode == RemoteMode::On && fetched.is_none()) {
+        return Some(format!("\u{1F5BC} loading {}…", images(total)));
+    }
+    match fetched {
+        None => Some(format!(
+            "\u{1F5BC} {} · Ctrl+I or :fetch to load",
+            images(total)
+        )),
+        Some(r) => {
+            let loaded = r.items.iter().filter(|i| i.path.is_some()).count();
+            let refused: Vec<&str> = r
+                .items
+                .iter()
+                .filter_map(|i| i.refused.as_deref())
+                .collect();
+            (loaded < total).then(|| {
+                format!(
+                    "\u{1F5BC} {loaded} of {} loaded{}",
+                    images(total),
+                    refused_suffix(&refused)
+                )
+            })
+        }
+    }
+}
+
+/// The status line after a `fetch`: `fetched 2 images · 1 refused: private address`.
+pub fn fetch_summary(loaded: usize, refused: &[&str]) -> String {
+    let what = if loaded == 1 { "image" } else { "images" };
+    format!("fetched {loaded} {what}{}", refused_suffix(refused))
+}
+
+fn refused_suffix(refused: &[&str]) -> String {
+    match refused.first() {
+        None => String::new(),
+        Some(first) => format!(" · {} refused: {first}", refused.len()),
+    }
+}
+
+/// A `file://` URI for a local path, percent-encoding everything but unreserved characters and
+/// `/`, so a path with spaces or parentheses is still one Markdown link destination.
+/// [`local_image_path`] decodes it back.
+fn file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// `%XX` decoding for a `file://` path; `None` on a malformed escape or non-UTF-8 result.
@@ -593,7 +715,7 @@ mod tests {
         );
         // and the Markdown path uses it
         assert_eq!(
-            markdown_source(&Kind::Markdown, "# T\n![p](http://h/p)\n"),
+            markdown_source(&Kind::Markdown, "# T\n![p](http://h/p)\n", &|_| None),
             "# T\n[\u{1F5BC} p](http://h/p)\n"
         );
     }
@@ -626,6 +748,99 @@ mod tests {
         ] {
             assert_eq!(l(refused), None, "{refused}");
         }
+    }
+
+    /// `[remote] preview_images = ask|on`: an image the daemon fetched shows as its cached local
+    /// file; every other image, and every raw-HTML rule, is exactly as with nothing fetched.
+    #[test]
+    fn fetched_images_swap_in_as_local_files() {
+        let cached = |u: &str| match u {
+            "http://h/a.png" => Some("/data/remote/4/aa.png".to_string()),
+            "http://h/b.png" => Some("/data/my dir/(b).png".to_string()),
+            _ => None,
+        };
+        let d = |s: &str| disarm_images_with(s, &cached);
+        assert_eq!(
+            d("![a](http://h/a.png)"),
+            "![a](file:///data/remote/4/aa.png)"
+        );
+        // a path with spaces and parens is one destination, and resolves back to itself
+        assert_eq!(
+            d("![b](http://h/b.png)"),
+            "![b](file:///data/my%20dir/%28b%29.png)"
+        );
+        assert_eq!(
+            local_image_path("file:///data/my%20dir/%28b%29.png"),
+            Some(std::path::PathBuf::from("/data/my dir/(b).png"))
+        );
+        // not fetched: still a placeholder link; in a fence: untouched
+        assert_eq!(
+            d("![a](http://h/a.png) ![z](http://h/z.png)"),
+            "![a](file:///data/remote/4/aa.png) [\u{1F5BC} z](http://h/z.png)"
+        );
+        assert_eq!(
+            d("```\n![a](http://h/a.png)\n```"),
+            "```\n![a](http://h/a.png)\n```"
+        );
+        // an <img> tag becomes a Markdown image of the file; a badge keeps its link
+        assert_eq!(
+            d("<img alt=\"x\" src=\"http://h/a.png\" onerror=\"y\">"),
+            "![x](file:///data/remote/4/aa.png)"
+        );
+        assert_eq!(
+            d("[![a](http://h/a.png)](https://h/repo)"),
+            "[![a](file:///data/remote/4/aa.png)](https://h/repo)"
+        );
+        // alt text can't break out of the image, and HTML around it is still escaped
+        assert_eq!(
+            d("![a](x)<b style=\"u\">![<i>](http://h/a.png)"),
+            "[\u{1F5BC} a](x)&lt;b style=\"u\">![i](file:///data/remote/4/aa.png)"
+        );
+        // a clip can't forge a placeholder to smuggle in a swapped image
+        assert_eq!(
+            d("\u{E000}0\u{E001} ![a](http://h/a.png)"),
+            "0 ![a](file:///data/remote/4/aa.png)"
+        );
+    }
+
+    #[test]
+    fn remote_hints() {
+        use clipborg_ipc::{FetchItem, FetchResp, RemoteMode::*};
+        assert_eq!(remote_hint(Off, 3, None, false), None);
+        assert_eq!(remote_hint(Ask, 0, None, false), None);
+        assert_eq!(
+            remote_hint(Ask, 3, None, false).unwrap(),
+            "\u{1F5BC} 3 remote images · Ctrl+I or :fetch to load"
+        );
+        assert_eq!(
+            remote_hint(Ask, 1, None, true).unwrap(),
+            "\u{1F5BC} loading 1 remote image…"
+        );
+        assert_eq!(
+            remote_hint(On, 2, None, false).unwrap(),
+            "\u{1F5BC} loading 2 remote images…"
+        );
+        let item = |p: Option<&str>, r: Option<&str>| FetchItem {
+            url: "u".into(),
+            path: p.map(String::from),
+            refused: r.map(String::from),
+        };
+        let all = FetchResp {
+            items: vec![item(Some("/a"), None), item(Some("/b"), None)],
+        };
+        assert_eq!(remote_hint(Ask, 2, Some(&all), false), None);
+        let some = FetchResp {
+            items: vec![item(Some("/a"), None), item(None, Some("private address"))],
+        };
+        assert_eq!(
+            remote_hint(On, 2, Some(&some), false).unwrap(),
+            "\u{1F5BC} 1 of 2 remote images loaded · 1 refused: private address"
+        );
+        assert_eq!(
+            fetch_summary(1, &["timed out", "HTTP 404"]),
+            "fetched 1 image · 2 refused: timed out"
+        );
+        assert_eq!(fetch_summary(2, &[]), "fetched 2 images");
     }
 
     #[test]
@@ -727,10 +942,13 @@ mod tests {
 
     #[test]
     fn fences_survive_backticks_in_content() {
-        let src = markdown_source(&Kind::Code("md".into()), "a ``` b\n");
+        let src = markdown_source(&Kind::Code("md".into()), "a ``` b\n", &|_| None);
         assert!(src.starts_with("````md\n"), "{src}");
         assert!(src.ends_with("\n````\n"));
-        assert_eq!(markdown_source(&Kind::Plain, "x"), "```\nx\n```\n");
+        assert_eq!(
+            markdown_source(&Kind::Plain, "x", &|_| None),
+            "```\nx\n```\n"
+        );
     }
 
     #[test]

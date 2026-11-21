@@ -112,6 +112,30 @@ title_regex = []             # e.g. ["(?i)incognito"]
 # A skipped clip logs its rule id (never its content) at info level.
 skip_secrets = true
 
+# ── Remote content ────────────────────────────────────────────────────────────────────
+# What a preview may load from the network. Everything is off by default: rendering a copied
+# `![](https://tracker/pixel.gif)` would otherwise tell that host what you copied.
+#
+# Modes: "off" never; "ask" only when you press Ctrl+I or run `:fetch` in the GUI (never on
+# selection); "on" automatically when the clip is previewed. Both GUIs read these modes from
+# the daemon, which does every download itself and hands them local files.
+#
+# The daemon's rules, whatever the mode: never for a clip that looks like a credential;
+# http(s) only; no `user:pass@` URLs or token-bearing query strings (`?token=`, `?sig=`, a
+# JWT, a known token shape); no localhost, private (RFC 1918 / ULA), link-local, CGNAT or
+# `.local` / single-label hosts, checked on every resolved address and on every redirect,
+# unless the host is in allow_hosts; no cookies; no proxy from the environment (it would
+# resolve names where these checks can't see them).
+[remote]
+preview_images = "off"       # Markdown / <img> images in a text clip's preview
+allow_hosts = []             # non-empty = ONLY these hosts (and subdomains); also exempts them
+                             # from the private-address rule, e.g. ["nas.home.arpa"]
+deny_hosts = []              # never these (and subdomains); wins over allow_hosts
+timeout_secs = 5             # per URL, redirects included
+max_bytes = 8388608          # largest body one URL may return (8 MiB)
+cache_max_bytes = 134217728  # bound on <image_dir>/remote/ (128 MiB); oldest go first.
+                             # A clip's cached files are deleted with the clip.
+
 [theme]
 # Mirror the quickshell Theme.qml switches: keep the warm ghostty base and the brand
 # orange accent regardless of the wallust palette.

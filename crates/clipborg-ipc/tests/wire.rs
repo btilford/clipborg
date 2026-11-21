@@ -278,3 +278,61 @@ fn llm_stream_unknown_events_decode() {
     // A frame with no `event` tag at all is still an error.
     assert!(serde_json::from_value::<LlmFrame>(json!({"text": "x"})).is_err());
 }
+
+#[test]
+fn fetch_request() {
+    assert_eq!(
+        wire(&Request::Fetch(FetchReq {
+            id: Some(4),
+            ..Default::default()
+        })),
+        json!({"op": "fetch", "id": 4, "kind": "image"})
+    );
+    assert_eq!(
+        wire(&Request::Fetch(FetchReq {
+            id: Some(4),
+            kind: FetchKind::Image,
+            urls: vec!["https://h/a.png".into()],
+        })),
+        json!({"op": "fetch", "id": 4, "kind": "image", "urls": ["https://h/a.png"]})
+    );
+    // What the QML dialog sends decodes; a kind this build doesn't know is `Unknown`.
+    let r: FetchReq = serde_json::from_value(json!({"id": 1})).unwrap();
+    assert_eq!((r.id, r.kind), (Some(1), FetchKind::Image));
+    let r: FetchReq = serde_json::from_value(json!({"id": 1, "kind": "hologram"})).unwrap();
+    assert_eq!(r.kind, FetchKind::Unknown);
+}
+
+#[test]
+fn fetch_response() {
+    let r: FetchResp = serde_json::from_value(json!({"items": [
+        {"url": "https://h/a.png", "path": "/data/images/remote/4/ab.png"},
+        {"url": "http://10.0.0.1/b.png", "refused": "private address"},
+        {"url": "https://h/c.png", "refused": "timed out", "from_the_future": 1}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        r.path_for("https://h/a.png"),
+        Some("/data/images/remote/4/ab.png")
+    );
+    assert_eq!(r.path_for("http://10.0.0.1/b.png"), None);
+    assert_eq!(r.items[1].refused.as_deref(), Some("private address"));
+    assert_eq!(
+        serde_json::to_value(&r.items[0]).unwrap(),
+        json!({"url": "https://h/a.png", "path": "/data/images/remote/4/ab.png"})
+    );
+}
+
+#[test]
+fn config_serves_remote_modes() {
+    let c: ConfigResp = serde_json::from_value(json!({
+        "features": {}, "remote": {"preview_images": "ask", "page_thumbnails": "sideways"}
+    }))
+    .unwrap();
+    assert_eq!(c.remote_mode("preview_images"), RemoteMode::Ask);
+    // unknown value, missing key, and an old daemon with no `remote` at all: all off
+    assert_eq!(c.remote_mode("page_thumbnails"), RemoteMode::Off);
+    assert_eq!(c.remote_mode("media"), RemoteMode::Off);
+    let old: ConfigResp = serde_json::from_value(json!({"features": {}})).unwrap();
+    assert_eq!(old.remote_mode("preview_images"), RemoteMode::Off);
+}
