@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
 // Request shapes live in `clipborg-ipc` so clients serialize exactly what this decodes.
-use clipborg_ipc::{DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq};
+use clipborg_ipc::{DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq, MetaEditReq};
 
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, ListFilter};
@@ -297,6 +297,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 limit: r.limit.or(Some(100)),
                 group_by: r.group_by,
                 sort: r.sort,
+                tag: r.tag,
             };
             match db::list(&conn, &filter) {
                 Ok(mut entries) => {
@@ -664,6 +665,31 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             match crate::remote::handle_fetch(&conn, config, r) {
                 Ok(resp) => (json!(resp), false),
                 Err(e) => (json!({"error": e}), false),
+            }
+        }
+        // An entry's stored metadata, both sources, and its tags: what an editor needs to tell
+        // the user's own values from fetched ones. `list` / `get` carry only the merged view.
+        "meta" => {
+            let r: EntryReq = serde_json::from_value(req.clone()).unwrap_or_default();
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            match db::meta_rows(&conn, id) {
+                Ok(resp) => (json!(resp), false),
+                Err(e) => (json!({"error": e.to_string()}), false),
+            }
+        }
+        "meta_edit" => {
+            let r: MetaEditReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            let Some(id) = r.id else {
+                return (json!({"error": "missing id"}), false);
+            };
+            match db::edit_meta(&conn, id, &r) {
+                Ok(()) => (json!({"ok": true}), true),
+                Err(e) => (json!({"error": e.to_string()}), false),
             }
         }
         other => {

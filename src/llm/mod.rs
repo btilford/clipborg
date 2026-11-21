@@ -1208,6 +1208,7 @@ mod tests {
             modified_at: 0,
             last_used_at: 0,
             use_count: 0,
+            ..Default::default()
         }
     }
 
