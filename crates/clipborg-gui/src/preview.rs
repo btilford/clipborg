@@ -57,10 +57,80 @@ pub fn classify(e: &Entry, content: &str) -> Kind {
 /// The Markdown source to hand the `TextView`.
 pub fn markdown_source(kind: &Kind, content: &str) -> String {
     match kind {
-        Kind::Markdown => content.to_string(),
+        Kind::Markdown => disarm_images(content),
         Kind::Code(lang) => fenced(lang, content),
         Kind::Plain => fenced("", content),
     }
+}
+
+/// Markdown with every image turned into a plain link, so rendering a clip never loads anything.
+///
+/// GPUI's `img()` loads a URI through the app's HTTP client, and the QuickShell dialog's Markdown
+/// reader was verified to fetch `![](http://…)` just to render it: previewing a copied tracking
+/// pixel would tell its host what you copied. Remote loading is meant to be an explicit opt-in
+/// (`[remote]`, a later change), never a side effect of moving the selection.
+///
+/// Every image — inline, reference or shortcut form — becomes a link to the same target labelled
+/// `🖼 alt`; a badge `[![alt](img)](url)` becomes one link to `url`; raw `<img>` tags are dropped.
+/// Code fences, code spans and indented code are left literal. The QML dialog does the same
+/// (`colorLinks` in `examples/quickshell/Clipborg/preview.js`), so both front-ends agree.
+pub fn disarm_images(md: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})").unwrap());
+    static SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+[^`]*`+").unwrap());
+    static BADGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[!\[([^\[\]\n]*)\]\([^()\s]*\)\]\(").unwrap());
+    static IMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\\])!\[").unwrap());
+    static IMG_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<img\b[^>]*>").unwrap());
+
+    let segment = |s: &str| -> String {
+        let s = BADGE.replace_all(s, "[\u{1F5BC} ${1}](");
+        let s = IMAGE.replace_all(&s, "${1}[\u{1F5BC} ");
+        IMG_TAG.replace_all(&s, "\u{1F5BC}").into_owned()
+    };
+
+    let mut out = String::with_capacity(md.len());
+    let mut fence: Option<String> = None;
+    let (mut prev_blank, mut indented) = (true, false);
+    for line in md.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let opener = FENCE.captures(body).map(|c| c[1].to_string());
+        if let Some(f) = &fence {
+            if opener
+                .as_ref()
+                .is_some_and(|o| o.starts_with(&f[..1]) && o.len() >= f.len())
+            {
+                fence = None;
+            }
+            out.push_str(line);
+            continue;
+        }
+        let blank = body.trim().is_empty();
+        // indented code can't interrupt a paragraph: it starts after a blank line
+        indented = !blank
+            && (body.starts_with("    ") || body.starts_with('\t'))
+            && (prev_blank || indented);
+        prev_blank = blank;
+        if opener.is_some() {
+            fence = opener;
+            out.push_str(line);
+            continue;
+        }
+        if indented {
+            out.push_str(line);
+            continue;
+        }
+        // keep code spans literal, rewrite what's between them
+        let mut last = 0;
+        for m in SPAN.find_iter(line) {
+            out.push_str(&segment(&line[last..m.start()]));
+            out.push_str(m.as_str());
+            last = m.end();
+        }
+        out.push_str(&segment(&line[last..]));
+    }
+    out
 }
 
 /// Wrap `content` in a backtick fence longer than any backtick run inside it, so a clip that
@@ -345,6 +415,33 @@ mod tests {
             filetype: filetype.map(Into::into),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn images_never_load() {
+        let d = disarm_images;
+        assert_eq!(d("![x](http://h/p.png)"), "[\u{1F5BC} x](http://h/p.png)");
+        assert_eq!(
+            d("a ![alt][ref]\n\n[ref]: http://h/p\n"),
+            "a [\u{1F5BC} alt][ref]\n\n[ref]: http://h/p\n"
+        );
+        assert_eq!(d("[![b](i.svg)](https://ci)"), "[\u{1F5BC} b](https://ci)");
+        assert_eq!(d("x <img src=\"http://h/p\"> y"), "x \u{1F5BC} y");
+        assert_eq!(d("<IMG SRC=x>"), "\u{1F5BC}");
+        // left alone: escaped, code span, fence, indented code, plain links
+        assert_eq!(d("\\![x](y)"), "\\![x](y)");
+        assert_eq!(d("`![x](y)` and ![z](w)"), "`![x](y)` and [\u{1F5BC} z](w)");
+        assert_eq!(
+            d("```\n![x](y)\n```\n![z](w)"),
+            "```\n![x](y)\n```\n[\u{1F5BC} z](w)"
+        );
+        assert_eq!(d("para\n\n    ![x](y)\n"), "para\n\n    ![x](y)\n");
+        assert_eq!(d("[a](b)\r\n"), "[a](b)\r\n");
+        // and the Markdown path uses it
+        assert_eq!(
+            markdown_source(&Kind::Markdown, "# T\n![p](http://h/p)\n"),
+            "# T\n[\u{1F5BC} p](http://h/p)\n"
+        );
     }
 
     #[test]

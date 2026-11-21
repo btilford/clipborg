@@ -313,6 +313,14 @@ already in the workspace for the TUI, and it covers every language with one feat
 the tree-sitter backend would need a grammar crate for each. Images render from the entry's
 `image_path`.
 
+**Images never load from the network in the preview.** A Markdown clip's images, inline,
+reference or a `[![badge](img)](url)`, are shown as `🖼 alt` links to their target, and raw
+`<img>` tags are dropped (`preview::disarm_images`, matching the QuickShell dialog). GPUI's
+`img()` would otherwise fetch a URI through the app's HTTP client, so previewing a copied
+tracking pixel would tell its host what you copied. Loading remote content will be an explicit
+opt-in, never a side effect of selecting a clip. Image clips that are GIF or WebP animate (GPUI's
+`img()` plays their frames, unless the system asks for reduced motion).
+
 ## App icons
 
 Each row carries the icon of the app it was copied from, found the freedesktop way, as the
@@ -454,4 +462,6 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
 | Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
 | `Ctrl+D` delete | ✅ | ✅ |
+| Preview never loads remote images (Markdown images shown as `🖼` links; opt-in `[remote]` planned) | ✅ | ✅ |
+| Animated GIF / WebP image previews | ✅ `AnimatedImage` | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |
