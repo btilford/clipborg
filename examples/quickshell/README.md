@@ -170,6 +170,27 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 In the list, a letter that isn't a key above is swallowed rather than typed into a
 search the list has focus over.
 
+## Preview
+
+Text clips render as one of three things, chosen by `Clipborg/preview.js` — a port of
+the GPUI popup's classifier (`src/preview.rs` there), so a clip previews the same way
+in both:
+
+| Shown as | When |
+|---|---|
+| **Markdown** | `filetype` is `markdown`, or the text has a standalone heading, a fence, a checkbox or a link plus enough other Markdown structure |
+| **Highlighted code** | `filetype` is set, or the content sniffs as code: a shebang, valid JSON, XML/HTML, a diff, TOML/INI/YAML, keyword shapes (Rust, Python, Lua, Go, SQL, JS), or a shell command line |
+| **Plain text** | everything else, and anything over 128 KiB |
+
+Markdown is Qt's own reader (`TextEdit.MarkdownText`). Code is highlighted by KDE's
+**KSyntaxHighlighting** when its QML module is installed (`syntax-highlighting` on
+Arch, `qml6-module-org-kde-syntaxhighlighting` on Debian), in its dark or light theme
+picked from `bg`'s luminance. It is an **optional** dependency: the highlighter lives
+in `CodeHighlighter.qml`, loaded through a `Loader`, so without the module code shows
+as plain monospace and nothing else changes. The preview header says what it chose
+(`code (rust)`, `markdown`). Known gap: Markdown links use Qt's default link colour,
+not the theme's accent.
+
 ## Command line
 
 `:` opens a vim-style command line in the status line — from the list, the preview,

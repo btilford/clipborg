@@ -5,6 +5,7 @@ import Quickshell.Io
 import Quickshell.Wayland
 import "command.js" as Cmd
 import "shell.js" as Shell
+import "preview.js" as Preview
 
 // Clipboard-history dialog for the clipborg daemon: a fullscreen wlr-layershell
 // overlay talking the clipborg IPC protocol over $XDG_RUNTIME_DIR/clipborg.sock.
@@ -2559,6 +2560,9 @@ PanelWindow {
 
                     readonly property var entry: (root.previewEntry && root.previewForId === root.selectedId) ? root.previewEntry : null
                     readonly property bool isImage: previewPane.entry && previewPane.entry.kind === "image"
+                    // markdown / code (+ language) / plain — preview.js, a port of the GPUI
+                    // popup's classifier, so a clip previews the same way in both
+                    readonly property var shownAs: previewPane.entry && !previewPane.isImage ? Preview.classify(previewPane.entry, previewPane.entry.content) : ({ kind: "plain", lang: "" })
 
                     Text {
                         visible: !previewPane.entry
@@ -2581,7 +2585,8 @@ PanelWindow {
                             spacing: 2
                             Text {
                                 width: parent.width
-                                text: previewPane.entry ? ("id: " + previewPane.entry.id + "  kind: " + previewPane.entry.kind + "  category: " + previewPane.entry.category) : ""
+                                text: previewPane.entry ? ("id: " + previewPane.entry.id + "  kind: " + previewPane.entry.kind + "  category: " + previewPane.entry.category
+                                    + (previewPane.shownAs.kind !== "plain" ? "  ·  " + previewPane.shownAs.kind + (previewPane.shownAs.lang ? " (" + previewPane.shownAs.lang + ")" : "") : "")) : ""
                                 color: theme.fg
                                 font.family: theme.fontMono
                                 font.pixelSize: theme.fontSize - 2
@@ -2660,7 +2665,10 @@ PanelWindow {
 
                         // text content: read-only, capped at ~100KB — entries up to 1MB
                         // choke QML's text layout, so this trims rather than trying to
-                        // render the whole thing. No syntax highlighting v1.
+                        // render the whole thing. Markdown renders as Markdown (Qt's own
+                        // CommonMark/GFM reader); code is highlighted when KDE's
+                        // KSyntaxHighlighting is installed (CodeHighlighter.qml), plain
+                        // monospace otherwise.
                         Flickable {
                             id: previewFlick
                             visible: !previewPane.isImage
@@ -2680,9 +2688,11 @@ PanelWindow {
                                 // drag-select still works; the window Escape Shortcut is the
                                 // backstop if focus ever does land here anyway.
                                 activeFocusOnPress: false
-                                wrapMode: TextEdit.WrapAnywhere
+                                readonly property bool markdown: previewPane.shownAs.kind === "markdown"
+                                textFormat: markdown ? TextEdit.MarkdownText : TextEdit.PlainText
+                                wrapMode: markdown ? TextEdit.Wrap : TextEdit.WrapAnywhere
                                 color: theme.fg
-                                font.family: theme.fontMono
+                                font.family: markdown ? theme.fontUi : theme.fontMono
                                 font.pixelSize: theme.fontSize - 1
                                 text: {
                                     const e = previewPane.entry;
@@ -2690,6 +2700,27 @@ PanelWindow {
                                         return "";
                                     const cap = 100000;
                                     return e.content.length > cap ? e.content.slice(0, cap) + "\n… (truncated)" : e.content;
+                                }
+                            }
+                            // Through a Loader on purpose: see CodeHighlighter.qml. A missing KDE
+                            // module leaves this Loader in Error and the text plain.
+                            Loader {
+                                id: highlighter
+                                active: previewPane.shownAs.kind === "code"
+                                source: "CodeHighlighter.qml"
+                                onLoaded: item.textEdit = previewText
+                                Binding {
+                                    when: highlighter.item !== null
+                                    target: highlighter.item
+                                    property: "fileName"
+                                    value: Preview.highlightFile(previewPane.shownAs.lang)
+                                }
+                                Binding {
+                                    when: highlighter.item !== null
+                                    target: highlighter.item
+                                    property: "dark"
+                                    // highlight palette follows the frame: dark bg -> dark theme
+                                    value: (0.2126 * theme.bg.r + 0.7152 * theme.bg.g + 0.0722 * theme.bg.b) < 0.5
                                 }
                             }
                         }
