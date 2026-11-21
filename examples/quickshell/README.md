@@ -194,6 +194,9 @@ would paint them in the application palette's link blue, which no item property
 reaches, so `[text](url)` and `<https://…>` links are rewritten to inline HTML with
 an explicit colour first (code fences, code spans and indented code are left alone).
 
+Image clips preview at the pane's size; a GIF or WebP **animates** (Qt's
+`AnimatedImage`, playing only while the dialog is open).
+
 **Nothing in the preview loads from the network.** Qt's Markdown reader fetches over the
 network just to render — verified with a local listener for `![](http://…)` images and for raw
 HTML carrying `background="…"` attributes or CSS `url(…)` — so previewing a copied tracking
@@ -372,4 +375,6 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
 | Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
 | `Ctrl+D` delete | ✅ | ✅ |
+| Preview never loads remote images (Markdown images shown as `🖼` links; opt-in `[remote]` planned) | ✅ | ✅ |
+| Animated GIF / WebP image previews | ✅ `AnimatedImage` | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |
