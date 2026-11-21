@@ -417,6 +417,8 @@ Worth knowing before you run a clipboard manager at all:
   by a headless browser the daemon runs with a throwaway profile, plus the page's title.
   The browser is pinned to the address the rules checked (`--host-resolver-rules`), also
   with a custom `screenshot_args` template, so that must be a Chromium-family browser.
+  `media = "ask"` lets the daemon fetch a URL's video with yt-dlp — only when you press Space
+  or `:play`, never on its own.
 
 ## Integrations
 

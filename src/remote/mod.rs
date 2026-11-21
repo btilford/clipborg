@@ -32,6 +32,7 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use crate::config::{Config, Remote};
 use crate::db;
 
+mod media;
 mod page;
 mod video;
 
@@ -66,6 +67,11 @@ pub fn handle_fetch(
                 return Err("page thumbnails are off ([remote] page_thumbnails = \"off\")".into());
             }
         }
+        FetchKind::Media => {
+            if config.remote.media == RemoteMode::Off {
+                return Err("remote media is off ([remote] media = \"off\")".into());
+            }
+        }
         FetchKind::Unknown => return Err("unknown fetch kind".into()),
     }
     let entry = db::get(conn, id).map_err(|e| e.to_string())?;
@@ -83,6 +89,10 @@ pub fn handle_fetch(
         FetchKind::PageThumb => {
             let url = clipborg_ipc::remote::page_url(&entry).ok_or("not a URL clip")?;
             page::fetch_page(&config.remote, &cache, id, &url, req.viewport)
+        }
+        FetchKind::Media => {
+            let url = clipborg_ipc::remote::page_url(&entry).ok_or("not a URL clip")?;
+            media::fetch_media(&config.remote, &cache, id, &url)
         }
         _ => fetch_images(&config.remote, &cache, id, content, req.urls),
     };
@@ -157,6 +167,7 @@ fn refused(url: String, why: impl Into<String>) -> FetchItem {
         url,
         path: None,
         refused: Some(why.into()),
+        stream: None,
     }
 }
 
@@ -173,6 +184,7 @@ fn fetch_image(remote: &Remote, cache: &Cache, entry_id: i64, url: &str) -> Fetc
             url: url.into(),
             path: Some(p.to_string_lossy().into_owned()),
             refused: None,
+            stream: None,
         };
     }
     let outcome = download(remote, url, "image/*").and_then(|bytes| {
@@ -186,6 +198,7 @@ fn fetch_image(remote: &Remote, cache: &Cache, entry_id: i64, url: &str) -> Fetc
             url: url.into(),
             path: Some(p.to_string_lossy().into_owned()),
             refused: None,
+            stream: None,
         },
         Err(why) => {
             tracing::debug!(why, "remote: fetch refused"); // never the URL: it is clip content
@@ -647,6 +660,31 @@ impl Cache {
         }
         let path = dir.join(format!("{key}.{ext}"));
         std::fs::rename(&tmp, &path)?;
+        Ok(path)
+    }
+
+    /// A fresh `0700` working directory inside the clip's cache directory, for a tool that
+    /// writes its own files (`yt-dlp`): created exclusively, removed by the caller.
+    fn scratch_dir(&self, id: i64) -> anyhow::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        crate::secure_fs::create_dir_private(&self.root)?;
+        let dir = self.entry_dir(id);
+        crate::secure_fs::create_dir_private(&dir)?;
+        let work = dir.join(format!(
+            ".work-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&work)?;
+        Ok(work)
+    }
+
+    /// Move a finished file (from [`Cache::scratch_dir`], same filesystem) into the cache.
+    fn adopt(&self, id: i64, key: &str, ext: &str, file: &Path) -> anyhow::Result<PathBuf> {
+        let path = self.entry_dir(id).join(format!("{key}.{ext}"));
+        crate::secure_fs::tighten_file(file)?;
+        std::fs::rename(file, &path)?;
         Ok(path)
     }
 

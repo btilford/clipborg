@@ -156,6 +156,20 @@ screenshot_args = []         # replaces the built-in Chromium flags, one argv el
 screenshot_width = 1280      # CSS width: 1280, 1366, 1440 or 1920; height follows the pane
 screenshot_timeout_secs = 20
 
+# Video and audio behind URL clips (YouTube, Rumble, … or a direct .mp4 / .mp3 link), resolved
+# by yt-dlp (run with --ignore-config, no cookies, never through a shell). Only ever fetched
+# when you ask — Space or :play in the preview — and never autoplayed, so "on" is not a mode
+# here. Local media files (a copied path to an .mp4, .mp3, …) play without any of this.
+media = "off"                # off | ask
+media_delivery = "download"  # download: the daemon downloads into the cache, the GUI plays the
+                             #   file, and no GUI touches the network.
+                             # stream: the daemon only resolves a stream URL and the GUI's player
+                             #   fetches it — quicker, but outside the address rules above.
+ytdlp = "yt-dlp"             # a name on PATH or an absolute path
+media_max_bytes = 104857600  # 100 MiB; at most cache_max_bytes
+media_height = 720           # tallest format picked (one file with both audio and video)
+media_timeout_secs = 120
+
 [theme]
 # Mirror the quickshell Theme.qml switches: keep the warm ghostty base and the brand
 # orange accent regardless of the wallust palette.

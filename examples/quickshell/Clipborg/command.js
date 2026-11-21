@@ -129,7 +129,7 @@ function parseDurationSecs(s) {
 
 // Commands, for completion and :help.
 var COMMANDS = ["set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete",
-                "help", "yank", "save", "term", "edit", "gedit", "fetch"];
+                "help", "yank", "save", "term", "edit", "gedit", "fetch", "play"];
 
 // `line` (without or with its leading ':') -> a command object, or { error }.
 // An empty line is { error: "" }: nothing to run, nothing to report.
@@ -172,6 +172,8 @@ function parse(line) {
         return { cmd: "yank" };
     case "sav": case "save":
         return { cmd: "save" };
+    case "pl": case "play":
+        return { cmd: "play" };
     case "fe": case "fetch":
         return { cmd: "fetch" };
     case "te": case "ter": case "term": case "terminal":
@@ -295,6 +297,6 @@ function extend(line, word, candidates) {
 function help() {
     return ":set opt=v|opt?|opt&|noopt  ·  :w  :q  :q!  :wq  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  " +
            ":pin forever|session|none|24h  ·  :delete  ·  :!cmd (% = the clip as a file)  :yank  :save  ·  " +
-           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  :fetch (remote images)  ·  options: " +
+           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  :fetch (remote images)  :play (media)  ·  options: " +
            OPTIONS.map(function (o) { return o.name; }).join(" ");
 }

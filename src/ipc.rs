@@ -276,6 +276,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 "remote": {
                     "preview_images": config.remote.preview_images,
                     "page_thumbnails": config.remote.page_thumbnails,
+                    "media": config.remote.media,
                 },
             }),
             false,

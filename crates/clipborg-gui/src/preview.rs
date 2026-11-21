@@ -879,6 +879,7 @@ mod tests {
             url: "u".into(),
             path: p.map(String::from),
             refused: r.map(String::from),
+            stream: None,
         };
         let all = FetchResp {
             items: vec![item(Some("/a"), None), item(Some("/b"), None)],
@@ -908,6 +909,7 @@ mod tests {
                 url: "https://h/".into(),
                 path: path.map(String::from),
                 refused: refused.map(String::from),
+                stream: None,
             }],
             page: None,
         };

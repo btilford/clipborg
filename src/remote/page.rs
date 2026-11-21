@@ -179,6 +179,7 @@ pub(super) fn fetch_page(
             url: url.into(),
             path: Some(p.to_string_lossy().into_owned()),
             refused: None,
+            stream: None,
         },
         // No browser, or it failed: the page's own preview image, under the same rules.
         Err(why) => match meta.as_ref().and_then(|m| m.image.as_deref()) {
@@ -249,7 +250,7 @@ fn cached_meta(cache: &Cache, entry_id: i64, url: &str) -> Option<Meta> {
 
 /// The address the page's name resolves to, if it is allowed: public, or the host is
 /// allowlisted. `None` for an IP literal (already checked).
-fn resolve_checked(t: &Target) -> Result<Option<IpAddr>, String> {
+pub(super) fn resolve_checked(t: &Target) -> Result<Option<IpAddr>, String> {
     let host = t.uri.host().unwrap_or("").trim_matches(['[', ']']);
     if host.parse::<IpAddr>().is_ok() {
         return Ok(None);
@@ -330,13 +331,13 @@ pub(super) fn find_browser(remote: &Remote) -> Option<PathBuf> {
     }
 }
 
-fn on_path(name: &str) -> Option<PathBuf> {
+pub(super) fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(name))
         .find(|p| is_executable(p))
 }
 
-fn is_executable(p: &Path) -> bool {
+pub(super) fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
@@ -455,12 +456,36 @@ fn throwaway_dir() -> std::io::Result<PathBuf> {
 
 /// Run `bin argv…` in its own process group, no stdio, killed (the whole group) at `limit`.
 /// The group goes on success too: a browser can leave helpers behind.
-fn run_bounded(bin: &Path, argv: &[OsString], limit: Duration) -> Result<(), String> {
+pub(super) fn run_bounded(bin: &Path, argv: &[OsString], limit: Duration) -> Result<(), String> {
+    run_group(bin, argv, limit, false).map(drop)
+}
+
+/// [`run_bounded`], keeping what the program printed (a few lines: the pipe is read once it
+/// has exited, so a chatty program would block on a full pipe and time out).
+pub(super) fn run_capture(
+    bin: &Path,
+    argv: &[OsString],
+    limit: Duration,
+) -> Result<String, String> {
+    run_group(bin, argv, limit, true)
+}
+
+fn run_group(
+    bin: &Path,
+    argv: &[OsString],
+    limit: Duration,
+    capture: bool,
+) -> Result<String, String> {
+    use std::io::Read;
     use std::os::unix::process::CommandExt;
     let mut child = Command::new(bin)
         .args(argv)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
@@ -487,7 +512,13 @@ fn run_bounded(bin: &Path, argv: &[OsString], limit: Duration) -> Result<(), Str
     let status = child.wait().map_err(|e| e.to_string())?;
     match status {
         _ if timed_out => Err("the browser timed out".into()),
-        s if s.success() => Ok(()),
+        s if s.success() => {
+            let mut out = String::new();
+            if let Some(mut o) = child.stdout.take() {
+                let _ = o.by_ref().take(64 * 1024).read_to_string(&mut out);
+            }
+            Ok(out)
+        }
         s => Err(format!("the browser failed ({s})")),
     }
 }
