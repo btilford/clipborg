@@ -2,8 +2,9 @@
 //! [`keymap`]. Layout follows the QuickShell dialog: header (wordmark · search · count),
 //! tab bar, list | preview, with sub-mode overlays drawn over the body.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clipborg_ipc::client::Client;
 use clipborg_ipc::theme::Rgb;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::keymap::{self, Cmd, Focus, Key, Overlay, SettingsMode};
-use crate::model::{Model, Row, RowKind, parse_duration_secs};
+use crate::model::{Click, Model, Row, RowKind, parse_duration_secs};
 use crate::preview;
 use crate::settings;
 use crate::shell;
@@ -298,6 +299,15 @@ pub struct Popup {
     pub tokens: Tokens,
     status: Option<SharedString>,
     was_active: bool,
+    /// app_class → its freedesktop icon file (`None` = looked up, nothing found). Filled off
+    /// the UI thread by [`Popup::request_icons`].
+    app_icons: HashMap<String, Option<PathBuf>>,
+    /// Lookups in flight, so a requery doesn't start the same one twice.
+    icons_pending: HashSet<String>,
+    /// For the open fade.
+    opened_at: Instant,
+    /// Set once the popup is closing: it fades out for `anim_med`, then the process exits.
+    closing: Option<Instant>,
     opts: Options,
 }
 
@@ -398,6 +408,10 @@ impl Popup {
             tokens,
             status: None,
             was_active: false,
+            app_icons: HashMap::new(),
+            icons_pending: HashSet::new(),
+            opened_at: Instant::now(),
+            closing: None,
             opts,
         };
         apply_component_theme(&this.tokens, cx);
@@ -419,7 +433,7 @@ impl Popup {
             if window.is_window_active() {
                 this.was_active = true;
             } else if this.was_active && this.opts.close_on_blur {
-                cx.quit();
+                this.close(cx);
             }
         })
         .detach();
@@ -429,6 +443,117 @@ impl Popup {
         }
         this.input.update(cx, |s, cx| s.focus(window, cx));
         this
+    }
+
+    /// Close the popup: fade out over `anim_med` (the QML dialog's close animation), then
+    /// exit. Everything that used to `cx.quit()` comes through here. Whatever the popup was
+    /// closing *for* (a copy, an action) has already reached the daemon by now, so the fade
+    /// only delays the exit, never the work. Keys are ignored while it runs.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
+        let ms = self.tokens.anim_med;
+        if ms == 0 {
+            return cx.quit();
+        }
+        self.closing = Some(Instant::now());
+        cx.notify();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ms as u64))
+                .await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// Opacity for this frame: 0 → 1 over `anim_med` after opening, 1 → 0 while closing.
+    /// Asks for another frame while either fade is still running.
+    fn fade(&self, window: &mut Window) -> f32 {
+        let ms = self.tokens.anim_med as f32;
+        if ms <= 0. {
+            return 1.;
+        }
+        let since = self.closing.unwrap_or(self.opened_at);
+        let p = (since.elapsed().as_secs_f32() * 1000. / ms).min(1.);
+        if p < 1. {
+            window.request_animation_frame();
+        }
+        // Ease out (quadratic): most of the change up front.
+        let eased = 1. - (1. - p) * (1. - p);
+        if self.closing.is_some() {
+            1. - eased
+        } else {
+            eased
+        }
+    }
+
+    /// Resolve the app icons of the rows on screen that haven't been looked up yet. The first
+    /// lookup scans every `.desktop` file, so it runs on the background executor; rows show
+    /// their glyph until it lands.
+    fn request_icons(&mut self, cx: &mut Context<Self>) {
+        let want: Vec<String> = self
+            .model
+            .entries
+            .iter()
+            .map(|e| e.app_class.clone())
+            .filter(|a| {
+                !a.is_empty() && !self.app_icons.contains_key(a) && !self.icons_pending.contains(a)
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if want.is_empty() {
+            return;
+        }
+        self.icons_pending.extend(want.iter().cloned());
+        let task = cx.background_executor().spawn(async move {
+            want.into_iter()
+                .map(|a| {
+                    let p = crate::appicon::lookup(&a);
+                    (a, p)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                for (app, path) in found {
+                    this.icons_pending.remove(&app);
+                    this.app_icons.insert(app, path);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A click on list row `i` (see [`Model::click`]): a header folds or unfolds, a clip or
+    /// register copies and closes by Enter's path, bulk mode toggles the mark.
+    fn click_row(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.closing.is_some() || self.overlay != Overlay::None {
+            return;
+        }
+        match self.model.click(i) {
+            Click::Copy => self.copy_current(cx),
+            Click::Folded => self.moved(cx),
+            Click::Toggled | Click::Nothing => cx.notify(),
+        }
+    }
+
+    /// A click on item `i` of the open picker: select it and accept, as Enter would.
+    fn click_overlay_item(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
+        match self.overlay {
+            Overlay::Actions if i < self.actions.len() => self.actions_index = i,
+            Overlay::PinPicker if i < PIN_MODES.len() => self.pin_index = i,
+            _ => return,
+        }
+        self.accept_overlay(cx);
+        cx.notify();
     }
 
     // ---- IPC ----------------------------------------------------------------------------
@@ -703,7 +828,7 @@ impl Popup {
             if in_settings {
                 this.close_settings(window, cx);
             } else {
-                cx.quit();
+                this.close(cx);
             }
         };
         self.status = None;
@@ -1079,7 +1204,7 @@ impl Popup {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| match res {
-                Ok(()) => cx.quit(),
+                Ok(()) => this.close(cx),
                 Err(e) => {
                     this.say(e);
                     cx.notify();
@@ -1382,6 +1507,7 @@ impl Popup {
     // ---- selection + preview --------------------------------------------------------------
 
     fn after_rows_changed(&mut self, cx: &mut Context<Self>) {
+        self.request_icons(cx);
         if let Some(i) = self.model.cursor {
             self.list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
@@ -1449,6 +1575,10 @@ impl Popup {
     /// Returns true when the key was consumed (the caller stops propagation, so the filter
     /// input never sees it).
     pub fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Fading out: the popup is already gone as far as the user is concerned.
+        if self.closing.is_some() {
+            return true;
+        }
         let key = Key {
             key: ks.key.to_lowercase(),
             ctrl: ks.modifiers.control,
@@ -1488,7 +1618,7 @@ impl Popup {
         let pinning = self.config.feature("pinning");
         let actions_on = self.config.feature("actions");
         match cmd {
-            Cmd::Close => cx.quit(),
+            Cmd::Close => self.close(cx),
             Cmd::Move(d) => {
                 self.model.move_by(d);
                 self.moved(cx);
@@ -1837,7 +1967,7 @@ impl Popup {
 
     fn fire_and_quit(&mut self, req: Request, cx: &mut Context<Self>) {
         match call::<serde_json::Value>(&req) {
-            Ok(_) => cx.quit(),
+            Ok(_) => self.close(cx),
             Err(e) => {
                 self.overlay = Overlay::None;
                 self.status = Some(format!("{e:#}").into());
@@ -2135,11 +2265,13 @@ impl Render for Popup {
             .child(body)
             .children(self.render_shell(&t))
             .child(status)
-            .children(self.render_overlay(&t));
+            .children(self.render_overlay(&t, cx));
 
+        let alpha = self.fade(window);
         div()
             .track_focus(&self.focus_handle)
             .size_full()
+            .opacity(alpha)
             .child(frame)
     }
 }
@@ -2149,12 +2281,18 @@ impl Popup {
         let rows = self.model.rows.clone();
         let cursor = self.model.cursor;
         let bulk = self.model.bulk.clone();
+        // QML's placement: flat rows carry their app's icon; in tree mode the app header does
+        // and the rows under it don't repeat it — except under a site header, which names no
+        // app, so the row keeps it.
+        let row_icons = !self.model.tree_mode || self.model.tab().by_host;
+        let icons = self.app_icons.clone();
+        let icon_for = move |app: &str| icons.get(app).cloned().flatten();
         let (fg, sub, accent) = (hsla(t.fg), hsla(t.subtext), hsla(t.accent));
         let fs = px(t.font_size);
         uniform_list(
             "history",
             rows.len(),
-            cx.processor(move |_this, range: std::ops::Range<usize>, _window, _cx| {
+            cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
                 range
                     .map(|i| {
                         let row: &Row = &rows[i];
@@ -2178,47 +2316,65 @@ impl Popup {
                             .pl(px(8. + indent))
                             .pr(px(8.))
                             .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(accent.opacity(0.08)))
                             .when(selected, |d| {
                                 d.bg(accent.opacity(0.2)).border_l_2().border_color(accent)
-                            });
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| this.click_row(i, cx)));
+                        let app_icon =
+                            |app: &str| icon_for(app).map(|p| img(p).size(px(16.)).flex_none());
                         if row.is_header() {
+                            let lead: Option<AnyElement> = match row.kind {
+                                RowKind::HeaderApp => {
+                                    let app = row.key.trim_start_matches("app:");
+                                    app_icon(app).map(IntoElement::into_any_element)
+                                }
+                                // A site header has no app icon; the site glyph stands in.
+                                RowKind::HeaderHost => Some(div().child("🔗").into_any_element()),
+                                _ => None,
+                            };
                             base.text_color(accent)
                                 .font_weight(FontWeight::BOLD)
                                 .child(if row.collapsed { "▸" } else { "▾" })
+                                .children(lead)
                                 .child(div().truncate().child(row.label.clone()))
                         } else {
                             let icon = match &row.kind {
                                 RowKind::Clip(e) => glyph(&e.category),
                                 _ => "⌨",
                             };
-                            base.child(
-                                div()
-                                    .w(px(18.))
-                                    .text_color(if marked { accent } else { sub })
-                                    .child(if bulk.is_some() {
-                                        if marked { "■" } else { "□" }
-                                    } else {
-                                        icon
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div().truncate().text_color(fg).child(
+                            let app = row
+                                .clip()
+                                .filter(|_| row_icons)
+                                .and_then(|e| app_icon(&e.app_class));
+                            base.children(app)
+                                .child(
+                                    div()
+                                        .w(px(18.))
+                                        .text_color(if marked { accent } else { sub })
+                                        .child(if bulk.is_some() {
+                                            if marked { "■" } else { "□" }
+                                        } else {
+                                            icon
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(div().truncate().text_color(fg).child(
                                             row.label.lines().next().unwrap_or("").to_string(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(fs - px(3.))
+                                                .text_color(sub)
+                                                .child(row.sub.clone()),
                                         ),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(fs - px(3.))
-                                            .text_color(sub)
-                                            .child(row.sub.clone()),
-                                    ),
-                            )
+                                )
                         }
                     })
                     .collect::<Vec<_>>()
@@ -2343,7 +2499,7 @@ impl Popup {
             .child(content)
     }
 
-    fn render_overlay(&self, t: &Tokens) -> Option<AnyElement> {
+    fn render_overlay(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (fg, sub, accent, urgent, bg) = (
             hsla(t.fg),
             hsla(t.subtext),
@@ -2351,6 +2507,7 @@ impl Popup {
             hsla(t.urgent),
             hsla(t.bg),
         );
+        // Items are clickable: a click selects and accepts, as Enter would.
         let picker = |title: String, items: Vec<String>, sel: usize| {
             div()
                 .flex()
@@ -2363,13 +2520,17 @@ impl Popup {
                         .pb(px(6.))
                         .child(title),
                 )
-                .children(items.into_iter().enumerate().map(move |(i, label)| {
+                .children(items.into_iter().enumerate().map(|(i, label)| {
                     div()
+                        .id(("picker-item", i))
                         .px(px(8.))
                         .py(px(3.))
                         .rounded(px(4.))
+                        .cursor_pointer()
                         .text_color(if i == sel { fg } else { sub })
                         .when(i == sel, |d| d.bg(accent.opacity(0.2)))
+                        .hover(|d| d.bg(accent.opacity(0.1)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.click_overlay_item(i, cx)))
                         .child(label)
                 }))
         };
@@ -2470,6 +2631,8 @@ impl Popup {
             div()
                 .absolute()
                 .inset_0()
+                // The scrim takes the mouse: rows under it mustn't be clickable.
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2590,7 +2753,9 @@ impl Popup {
             .unwrap_or_else(|| "(no config path)".into());
 
         div()
+            .id("settings-panel")
             .absolute()
+            .occlude()
             .top(px(t.pad + 74.))
             .bottom(px(t.pad + 22.))
             .right(px(t.pad))
@@ -2675,6 +2840,7 @@ impl Popup {
         Some(
             div()
                 .absolute()
+                .occlude()
                 .top(px(t.pad + 74.))
                 .bottom(px(t.pad + 22.))
                 .left(px(t.pad))

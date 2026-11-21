@@ -187,6 +187,19 @@ pub fn parse_duration_secs(s: &str) -> Option<i64> {
     n.parse::<i64>().ok()?.checked_mul(mult)
 }
 
+/// What a click on a list row did, or wants done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    /// A header folded or unfolded.
+    Folded,
+    /// Bulk mode: the row's mark toggled. (Copying would close the popup mid-selection.)
+    Toggled,
+    /// A clip or register: the caller copies it and closes, as Enter does.
+    Copy,
+    /// Past the end (a stale click while the rows changed).
+    Nothing,
+}
+
 #[derive(Debug, Default)]
 pub struct Model {
     pub tabs: Vec<Tab>,
@@ -479,6 +492,29 @@ impl Model {
         };
     }
 
+    /// A mouse click on row `i`, the QML delegate's MouseArea: select it, then fold or unfold
+    /// a header, toggle the mark in bulk mode, or ask the caller to copy and close.
+    pub fn click(&mut self, i: usize) -> Click {
+        let Some(row) = self.rows.get(i) else {
+            return Click::Nothing;
+        };
+        let (header, collapsed) = (row.is_header(), row.collapsed);
+        self.cursor = Some(i);
+        if header {
+            if collapsed {
+                self.expand_or_into();
+            } else {
+                self.collapse_or_up();
+            }
+            Click::Folded
+        } else if self.bulk.is_some() {
+            self.bulk_toggle_current();
+            Click::Toggled
+        } else {
+            Click::Copy
+        }
+    }
+
     pub fn bulk_toggle_current(&mut self) {
         let id = self.current_clip().map(|e| e.id);
         if let (Some(sel), Some(id)) = (self.bulk.as_mut(), id)
@@ -530,6 +566,41 @@ mod tests {
             e(3, "ghostty", "nvim", "c"),
             e(4, "firefox", "docs", "d"),
         ]
+    }
+
+    #[test]
+    fn clicks_fold_headers_copy_rows_and_toggle_in_bulk() {
+        let mut m = Model::new();
+        m.tree_mode = true;
+        m.set_entries(sample());
+        // [app ghostty, win zsh, 1, 2, win nvim, 3, app firefox, win docs, 4]
+        assert_eq!(m.rows[0].kind, RowKind::HeaderApp);
+        assert_eq!(m.click(0), Click::Folded);
+        assert!(m.rows[0].collapsed, "a click folds an open header");
+        assert_eq!(m.rows.len(), 4, "ghostty's rows are hidden");
+        assert_eq!(m.click(0), Click::Folded);
+        assert!(!m.rows[0].collapsed, "and unfolds a folded one");
+        assert_eq!(m.cursor, Some(0), "the header stays selected");
+
+        assert_eq!(m.click(2), Click::Copy);
+        assert_eq!(
+            m.current_clip().unwrap().id,
+            1,
+            "a clip row is selected first"
+        );
+
+        m.toggle_bulk();
+        assert_eq!(m.click(3), Click::Toggled);
+        assert!(m.bulk.as_ref().unwrap().contains(&2));
+        assert_eq!(m.click(3), Click::Toggled);
+        assert!(m.bulk.as_ref().unwrap().is_empty());
+
+        assert_eq!(m.click(99), Click::Nothing);
+        assert_eq!(
+            m.current_clip().unwrap().id,
+            2,
+            "a stale click changes nothing"
+        );
     }
 
     #[test]
