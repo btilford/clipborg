@@ -1032,6 +1032,9 @@ fn run_app(
                 KeyCode::Char('E') if app.focus == Pane::List => {
                     edit_entry_content(terminal, &mut app, conn)?;
                 }
+                KeyCode::Char('m') if app.focus == Pane::List => {
+                    edit_entry_meta(terminal, &mut app, conn)?;
+                }
                 KeyCode::Char('d') if app.focus == Pane::List => {
                     if let Some(e) = app.selected_entry() {
                         app.mode = Mode::ConfirmDelete {
@@ -1571,6 +1574,9 @@ fn active_filter_summary(f: &ListFilter, now: i64, tab_categories: &str) -> Opti
     if let Some(pin) = &f.pin_mode {
         parts.push(format!("pin:{pin}"));
     }
+    if let Some(tag) = &f.tag {
+        parts.push(format!("tag:{tag}"));
+    }
     if let Some(before) = f.expiring_before {
         parts.push(format!("expiring:{}", humanize_secs(before - now)));
     }
@@ -1607,6 +1613,7 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
     filter.kind = None;
     filter.pin_mode = None;
     filter.expiring_before = None;
+    filter.tag = None;
     for tok in buf.split_whitespace() {
         if let Some(v) = tok.strip_prefix("app:") {
             filter.app = Some(v.to_string());
@@ -1616,6 +1623,8 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
             filter.kind = Some(v.to_string());
         } else if let Some(v) = tok.strip_prefix("pin:") {
             filter.pin_mode = Some(v.to_string());
+        } else if let Some(v) = tok.strip_prefix("tag:") {
+            filter.tag = Some(v.to_string());
         } else if let Some(v) = tok.strip_prefix("expiring:") {
             if let Ok(secs) = crate::cli::parse_duration(v) {
                 filter.expiring_before = Some(db::now() + secs);
@@ -1659,6 +1668,80 @@ fn edit_entry_content(
         Err(e) => app.status = format!("edit failed: {e:#}"),
     }
     Ok(())
+}
+
+/// Edit an entry's title, note, category override and tags in `$EDITOR` (the `m` binding):
+/// the same TOML form as `clipborg meta edit`.
+fn edit_entry_meta(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    conn: &Connection,
+) -> Result<()> {
+    let Some(id) = app.selected_entry().map(|e| e.id) else {
+        return Ok(());
+    };
+    let before = db::meta_rows(conn, id)?;
+    let detected = db::detected_category(conn, id)?;
+    let form = crate::metaedit::buffer(id, &before, &detected);
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let edited = editing::edit_in_editor(&form);
+    enable_raw_mode()?;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    let result = edited.and_then(|text| {
+        let edit = crate::metaedit::diff(&before, &text)?;
+        if edit.is_empty() {
+            return Ok(false);
+        }
+        db::edit_meta(conn, id, &edit)?;
+        Ok(true)
+    });
+    match result {
+        Ok(true) => {
+            app.status = format!("metadata saved for #{id}");
+            app.reload(conn)?;
+        }
+        Ok(false) => app.status = format!("#{id}: metadata unchanged"),
+        Err(e) => app.status = format!("metadata not saved: {e:#}"),
+    }
+    Ok(())
+}
+
+/// ` #a #b` after a list row's text, or nothing.
+fn tag_suffix(tags: &[String]) -> String {
+    tags.iter().map(|t| format!(" #{t}")).collect()
+}
+
+/// The detail pane's metadata block: the title, then note, tags and the page's own data.
+fn meta_lines(e: &Entry) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    if let Some(t) = e.title() {
+        out.push(Line::from(Span::styled(
+            t.to_string(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+    }
+    let site = e.meta("site");
+    if let Some(s) = site {
+        out.push(Line::from(format!("site: {s}")));
+    }
+    if let Some(d) = e.meta("description") {
+        out.push(Line::from(format!(
+            "about: {}",
+            truncate(&d.replace('\n', " "), 240)
+        )));
+    }
+    if let Some(n) = e.meta("note") {
+        for (i, l) in n.lines().enumerate() {
+            let label = if i == 0 { "note: " } else { "      " };
+            out.push(Line::from(format!("{label}{l}")));
+        }
+    }
+    if !e.tags.is_empty() {
+        out.push(Line::from(format!("tags:{}", tag_suffix(&e.tags))));
+    }
+    out
 }
 
 /// Compose the prompt (with an optional `$EDITOR` hop) and resolve the
@@ -2319,7 +2402,7 @@ NAVIGATION
 
 SEARCH + FILTER
   /                 full-text search (FTS5)
-  f                 filter: app:X cat:X kind:X pin:X expiring:24h
+  f                 filter: app:X cat:X kind:X pin:X tag:X expiring:24h
   r                 reload from the db
   Whatever is active shows in the list title. Esc (in the
   list) clears search and filters together — there is no way
@@ -2329,6 +2412,7 @@ ENTRIES
   Enter             copy to clipboard and quit
   p / s / u         pin forever / session / until a duration
   e / E             edit the source file / the stored content
+  m                 edit title, note, category, tags ($EDITOR)
   a                 actions (open, browser, editor, curl, …)
   R                 live nvim registers
   d / D             delete / bulk-delete mode
@@ -2523,7 +2607,13 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                         Style::default().fg(theme.accent),
                     ),
                     Span::styled(format!("{indent}{pin}{src}{glyph} "), Style::default().fg(theme.fg)),
-                    Span::styled(truncate(&e.preview, 60), Style::default().fg(theme.fg)),
+                    // A title of the entry's own (or a fetched page title) reads better than
+                    // the head of a URL.
+                    Span::styled(
+                        truncate(e.title().unwrap_or(&e.preview), 60),
+                        Style::default().fg(theme.fg),
+                    ),
+                    Span::styled(tag_suffix(&e.tags), Style::default().fg(theme.accent)),
                     Span::styled(
                         format!("  (x{})", e.use_count),
                         Style::default().fg(theme.subtext),
@@ -2647,7 +2737,7 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let mut lines = vec![
         Line::from(format!("id: {}  kind: {}  category: {}", e.id, kind, category)),
         Line::from(format!("app: {}", display_app_class(e))),
-        Line::from(format!("title: {}", display_window_title(e))),
+        Line::from(format!("window: {}", display_window_title(e))),
         Line::from(format!("source: {}  pin: {}", e.source, pin_desc)),
         Line::from(format!(
             "created: {}  modified: {}  used: {} (x{})",
@@ -2657,6 +2747,11 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             e.use_count
         )),
     ];
+    // Metadata first: it is what the user wrote about the entry (or what its page says).
+    let meta = meta_lines(e);
+    if !meta.is_empty() {
+        lines.splice(0..0, meta.into_iter().chain([Line::from("")]));
+    }
     if let Some(ft) = &e.filetype {
         lines.push(Line::from(format!("filetype: {ft}")));
     }
@@ -2753,7 +2848,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::PendingZ => "z…  a=toggle fold  R=open all  M=close all".into(),
         Mode::Search(buf) => format!("search: {buf}"),
         Mode::Filter(buf) => {
-            format!("filter (app:X cat:X kind:X pin:X expiring:24h): {buf}")
+            format!("filter (app:X cat:X kind:X pin:X tag:X expiring:24h): {buf}")
         }
         Mode::PinDuration { buf, .. } => format!("pin until (e.g. 24h, 30m): {buf}"),
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
@@ -2783,7 +2878,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         },
         Mode::BulkDelete => match app.bulk.editing {
             BulkInput::Filter => format!(
-                "filter (app:X cat:X kind:X pin:X expiring:24h): {}",
+                "filter (app:X cat:X kind:X pin:X tag:X expiring:24h): {}",
                 app.bulk.filter_buf
             ),
             BulkInput::Search => format!("search: {}", app.bulk.search_buf),
@@ -3162,6 +3257,35 @@ mod tests {
         assert_eq!(
             active_filter_summary(&f, now, "").as_deref(),
             Some("/rust app:firefox pin:forever expiring:24h")
+        );
+    }
+
+    #[test]
+    fn tag_filter_token() {
+        let mut f = ListFilter::default();
+        apply_filter_tokens(&mut f, "tag:work app:x", "");
+        assert_eq!(f.tag.as_deref(), Some("work"));
+        assert_eq!(
+            active_filter_summary(&f, 0, "").as_deref(),
+            Some("app:x tag:work")
+        );
+        apply_filter_tokens(&mut f, "app:x", "");
+        assert_eq!(f.tag, None);
+    }
+
+    #[test]
+    fn metadata_lines_and_tags() {
+        let mut e = entry(1, "brave", "w");
+        assert!(meta_lines(&e).is_empty());
+        assert_eq!(tag_suffix(&e.tags), "");
+        e.meta.insert("title".into(), "Kittens".into());
+        e.meta.insert("note".into(), "one\ntwo".into());
+        e.meta.insert("site".into(), "".into());
+        e.tags = vec!["a".into(), "b".into()];
+        let text: Vec<String> = meta_lines(&e).iter().map(|l| l.to_string()).collect();
+        assert_eq!(
+            text,
+            vec!["Kittens", "note: one", "      two", "tags: #a #b"]
         );
     }
 }
