@@ -80,7 +80,7 @@ struct ProviderProbe {
 
 /// Providers are detected by the presence of an API key in the environment, and written with
 /// the variable *named*, never its value — `api_key = "${ANTHROPIC_API_KEY}"`. Config load
-/// expands it (an unset variable becomes empty, with a warning), so the generated file is safe
+/// expands it (an unset *secret* becomes empty, with a warning), so the generated file is safe
 /// to commit to a dotfiles repo, and a missing key fails naming the provider when that
 /// provider is used instead of becoming a 401 three layers down.
 ///

@@ -155,8 +155,8 @@ impl Provider {
     pub fn key(&self) -> Result<&str> {
         if self.api_key.is_empty() {
             bail!(
-                "llm provider {} has an empty api_key (is the environment variable it \
-                 references set?)",
+                "llm provider {} has an empty api_key (set the environment variable it \
+                 references, or write the key in a local config)",
                 self.id
             );
         }

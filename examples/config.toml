@@ -20,10 +20,10 @@
 # replaces wholesale.
 #
 # Any string here may contain ${VAR}, expanded from the environment at load. `$${` is a
-# literal `${`. ${VAR:-default} uses `default` when VAR is unset or empty; the default
-# runs to the first `}` and is literal (no nested expansion). An unset ${VAR} with no
-# default expands to "" with a warning naming it — not an error, so the daemon still
-# starts. A provider whose api_key comes out empty fails when it is used, naming it.
+# literal `${`. ${VAR:-default} uses `default` when VAR is unset or empty, and defaults
+# nest: "${XDG_DATA_HOME:-${HOME}/.local/share}". An unset ${VAR} with no default is a load
+# error naming it (write ${VAR:-} for "may be unset"), except in an api_key: that expands
+# to "" with a warning, so the daemon still starts, and the provider fails when it is used.
 
 # Terminal emulator for `terminal`-mode actions. Unset = $TERMINAL, then ghostty.
 # Does NOT affect `open`-mode actions: those go through xdg-open, which picks its own

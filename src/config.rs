@@ -256,6 +256,25 @@ impl Default for Storage {
     }
 }
 
+impl Storage {
+    /// The storage paths must be absolute (after `~`): a relative one would resolve against
+    /// whatever directory the daemon happened to start in, and quietly create a database or
+    /// image directory there. That includes one an empty `${VAR:-}` left relative.
+    fn validate(&self) -> Result<()> {
+        for (key, path) in [("db_path", &self.db_path), ("image_dir", &self.image_dir)] {
+            if let Some(p) = path
+                && !expand_home(p).is_absolute()
+            {
+                anyhow::bail!(
+                    "storage.{key} must be an absolute path (or start with `~/`), got {}",
+                    p.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Retention {
@@ -408,7 +427,14 @@ impl Config {
             &|name| std::env::var(name).ok(),
             &mut unset,
         )?;
-        warn_unset(&unset);
+        // Only a secret may be left unset (it expands to empty and fails where it is used);
+        // anything else unset is an error, not a silently emptied path or URL.
+        let (secret, missing): (Vec<_>, Vec<_>) =
+            unset.into_iter().partition(|u| is_secret_key(&u.at));
+        if !missing.is_empty() {
+            return Err(unset_error(&missing));
+        }
+        warn_unset(&secret);
 
         // Deserializing the *merged* value keeps `deny_unknown_fields` working, at the cost
         // of losing which file a bad key came from. `attribute` puts that back.
@@ -420,19 +446,20 @@ impl Config {
         // to consult both.
         config.llm.features = config.features.llm.clone();
         config.llm.validate()?;
+        config.storage.validate()?;
         Ok(config)
     }
 
     pub fn db_path(&self) -> Result<PathBuf> {
         if let Some(p) = &self.storage.db_path {
-            return Ok(p.clone());
+            return Ok(expand_home(p));
         }
         Ok(data_dir()?.join("db.sqlite3"))
     }
 
     pub fn image_dir(&self) -> Result<PathBuf> {
         if let Some(p) = &self.storage.image_dir {
-            return Ok(p.clone());
+            return Ok(expand_home(p));
         }
         Ok(data_dir()?.join("images"))
     }
@@ -730,8 +757,8 @@ fn is_skipped(at: &str, skip: &[&str]) -> bool {
 }
 
 /// Expand `${VAR}` in every string of the merged value. Strings-everywhere rather than a
-/// list of secret-ish fields: `db_path = "${XDG_DATA_HOME}/clipborg"` is a legitimate want,
-/// and "strings expand, `$$` escapes" is one sentence where a field list goes stale.
+/// list of fields: "strings expand, `$${` escapes" is one sentence where a field list goes
+/// stale. What an *unset* variable means does depend on the key: see [`is_secret_key`].
 ///
 /// `at` is the key path, recorded with each unset variable pushed onto `unset`. `lookup` is
 /// injected so tests don't have to mutate the process environment.
@@ -740,7 +767,7 @@ fn expand_env(
     at: &str,
     skip: &[&str],
     lookup: &dyn Fn(&str) -> Option<String>,
-    unset: &mut Vec<Unset>,
+    unset: &mut Vec<UnsetVar>,
 ) -> Result<()> {
     if is_skipped(at, skip) {
         return Ok(());
@@ -768,15 +795,64 @@ fn expand_env(
 }
 
 /// An unset `${VAR}` met during expansion: the variable's name and the key path that
-/// referenced it. Never a value — there isn't one, and the warning must not grow one.
+/// referenced it. Never a value: there isn't one, and neither the warning nor the error may
+/// grow one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Unset {
+struct UnsetVar {
     name: String,
     at: String,
 }
 
-/// One warning per unset variable, naming every key path that referenced it.
-fn warn_unset(unset: &[Unset]) {
+/// Keys an unset variable may leave empty. A secret is the one thing a config legitimately
+/// references without every machine having it (the daemon never calls an LLM, so one missing
+/// API key must not take clipboard history down; ADR-002). The empty value then fails where
+/// it is used, naming the provider (`Provider::key`). Anywhere else an empty expansion is a
+/// different value, not a missing one (`"${XDG_DATA_HOME}/clipborg"` would become
+/// `/clipborg`), so an unset variable there is a load error. Matched on the last key segment.
+const SECRET_KEYS: &[&str] = &["api_key"];
+
+fn is_secret_key(at: &str) -> bool {
+    let last = at.rsplit('.').next().unwrap_or(at);
+    SECRET_KEYS.contains(&last)
+}
+
+/// The load error for unset variables outside a secret: each variable with the key paths that
+/// referenced it, and the way out.
+fn unset_error(missing: &[UnsetVar]) -> anyhow::Error {
+    let mut names: Vec<&str> = missing.iter().map(|u| u.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let list: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let at: Vec<&str> = missing
+                .iter()
+                .filter(|u| u.name == *name)
+                .map(|u| u.at.as_str())
+                .collect();
+            format!("{name} (at {})", at.join(", "))
+        })
+        .collect();
+    anyhow!(
+        "config references unset environment variable{}: {}. Set it, or give a default: \
+         ${{{}:-…}} (an empty default, `${{VAR:-}}`, means \"may be unset\")",
+        if names.len() == 1 { "" } else { "s" },
+        list.join("; "),
+        names[0]
+    )
+}
+
+/// `~` and `~/…` become the home directory, for the path-valued keys (`storage.db_path`,
+/// `storage.image_dir`). Anything else, or no home directory, is returned as written.
+fn expand_home(p: &Path) -> PathBuf {
+    match (p.strip_prefix("~"), dirs::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// One warning per unset secret, naming every key path that referenced it.
+fn warn_unset(unset: &[UnsetVar]) {
     let mut names: Vec<&str> = unset.iter().map(|u| u.name.as_str()).collect();
     names.sort_unstable();
     names.dedup();
@@ -789,7 +865,7 @@ fn warn_unset(unset: &[Unset]) {
         tracing::warn!(
             var = name,
             at = at.join(", "),
-            "config references an unset environment variable; expanding it to an empty string"
+            "config references an unset environment variable for a secret; it is empty until set"
         );
     }
 }
@@ -798,20 +874,19 @@ fn warn_unset(unset: &[Unset]) {
 /// empty (shell semantics); `$${` → a literal `${` (action templates and filter regexes are
 /// strings too, so they need a way out).
 ///
-/// An unset `${VAR}` with no default expands to the empty string and is recorded in `unset`
-/// for the caller to warn about — it is not an error. Config load serves every subcommand,
-/// the daemon included, and the daemon never touches an LLM: one missing API key must not
-/// take clipboard history down with it. An empty key is caught where it is used instead
-/// (`Provider::key`), so an LLM run still fails naming the provider rather than with a 401.
+/// A default is expanded in turn, so defaults nest: `${XDG_DATA_HOME:-${HOME}/.local/share}`.
+/// It is expanded only when it is used, and braces are matched, so a default may hold `${…}`
+/// placeholders (but no other `}`). `$${` inside one is still the escape.
 ///
-/// A default runs to the first `}` and is taken literally — no nested expansion. So
-/// `${A:-$B}` yields `$B` (not B's value), and `${A:-x}y}` yields `xy}`: a default cannot
-/// contain `}`.
+/// An unset `${VAR}` with no default expands to the empty string and is recorded in `unset`;
+/// the caller decides what that means for the key (see [`is_secret_key`]). A name that isn't
+/// an environment-variable name is an error here: that is how `${VAR-x}` (the shell's
+/// colon-less form, not supported) and `${}` are caught instead of being read as unset.
 fn expand_str(
     s: &str,
     at: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
-    unset: &mut Vec<Unset>,
+    unset: &mut Vec<UnsetVar>,
 ) -> Result<String> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -822,22 +897,28 @@ fn expand_str(
             out.push_str("${");
             rest = after;
         } else if let Some(after) = tail.strip_prefix("${") {
-            let end = after
-                .find('}')
+            let end = closing_brace(after)
                 .with_context(|| format!("`{at}`: unterminated `${{` in {s:?}"))?;
             let body = &after[..end];
-            match body.split_once(":-") {
-                Some((name, default)) => match lookup(name) {
-                    Some(v) if !v.is_empty() => out.push_str(&v),
-                    _ => out.push_str(default),
-                },
-                None => match lookup(body) {
-                    Some(v) => out.push_str(&v),
-                    None => unset.push(Unset {
-                        name: body.to_string(),
-                        at: at.to_string(),
-                    }),
-                },
+            let (name, default) = match body.split_once(":-") {
+                Some((name, default)) => (name, Some(default)),
+                None => (body, None),
+            };
+            if !is_var_name(name) {
+                anyhow::bail!(
+                    "`{at}`: `${{{body}}}` is not a placeholder clipborg understands. Write \
+                     `${{NAME}}` or `${{NAME:-default}}` (the colon is required), or `$${{` \
+                     for a literal `${{`"
+                );
+            }
+            match (lookup(name), default) {
+                (Some(v), _) if !v.is_empty() => out.push_str(&v),
+                (_, Some(default)) => out.push_str(&expand_str(default, at, lookup, unset)?),
+                (Some(_), None) => {} // set but empty: the value is the empty string
+                (None, None) => unset.push(UnsetVar {
+                    name: name.to_string(),
+                    at: at.to_string(),
+                }),
             }
             rest = &after[end + 1..];
         } else {
@@ -847,6 +928,39 @@ fn expand_str(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// The index of the `}` that closes a placeholder whose body starts at `s[0]`. Nested `${`
+/// count; `$${` (a literal) doesn't.
+fn closing_brace(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut i) = (0usize, 0);
+    while i < b.len() {
+        if b[i..].starts_with(b"$${") {
+            i += 3;
+        } else if b[i..].starts_with(b"${") {
+            depth += 1;
+            i += 2;
+        } else {
+            if b[i] == b'}' {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// An environment-variable name, POSIX-style: a letter or `_`, then letters, digits or `_`.
+fn is_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Name the file a bad key came from. The common failure is a typo in the local file, and
@@ -1401,7 +1515,7 @@ mod tests {
     // tests run in parallel in one process, and mutating the environment out from under the
     // other threads is exactly the kind of flake that isn't worth the fidelity.
 
-    fn expand_recording(s: &str, env: &[(&str, &str)]) -> Result<(String, Vec<Unset>)> {
+    fn expand_recording(s: &str, env: &[(&str, &str)]) -> Result<(String, Vec<UnsetVar>)> {
         let mut value = toml::Value::String(s.to_string());
         let lookup = |name: &str| {
             env.iter()
@@ -1446,7 +1560,7 @@ mod tests {
         assert_eq!(out, "ab");
         assert_eq!(
             unset,
-            vec![Unset {
+            vec![UnsetVar {
                 name: "NOPE_UNSET".into(),
                 at: "storage.db_path".into(),
             }]
@@ -1476,16 +1590,128 @@ mod tests {
         assert!(unset.is_empty());
     }
 
-    /// The default ends at the first `}` and is literal: no nested expansion, and `$$`
-    /// inside it is not an escape.
+    /// Defaults nest, so a path can fall back the way the XDG spec does, and are expanded
+    /// only when used.
     #[test]
-    fn a_default_is_literal_and_ends_at_the_first_brace() {
+    fn defaults_nest_and_expand_lazily() {
+        let env = [("HOME", "/home/me")];
+        assert_eq!(
+            expand("${XDG_DATA_HOME:-${HOME}/.local/share}/clipborg", &env).unwrap(),
+            "/home/me/.local/share/clipborg"
+        );
+        assert_eq!(
+            expand(
+                "${XDG_DATA_HOME:-${HOME}/.local/share}/clipborg",
+                &[("XDG_DATA_HOME", "/data"), ("HOME", "/home/me")]
+            )
+            .unwrap(),
+            "/data/clipborg"
+        );
+        // Two levels deep.
+        assert_eq!(
+            expand("${A:-${B:-${C}}}", &[("C", "c")]).unwrap(),
+            "c"
+        );
+        // Not used, so an unset variable in it isn't recorded.
+        let (out, unset) = expand_recording("${S:-${NOPE}}", &[("S", "v")]).unwrap();
+        assert_eq!(out, "v");
+        assert!(unset.is_empty());
+        // Used: the nested unset is recorded against the same key.
+        let (_, unset) = expand_recording("${A:-${NOPE}}", &[]).unwrap();
+        assert_eq!(unset.len(), 1);
+        assert_eq!(unset[0].name, "NOPE");
+    }
+
+    /// Inside a default, everything that isn't a placeholder stays literal, and `$${` is
+    /// still the escape.
+    #[test]
+    fn a_default_keeps_literals_and_the_escape() {
         assert_eq!(expand("${NOPE:-$B}", &[("B", "b")]).unwrap(), "$B");
-        assert_eq!(expand("${NOPE:-x}y}", &[]).unwrap(), "xy}");
         assert_eq!(expand("${NOPE:-a$$b}", &[]).unwrap(), "a$$b");
         assert_eq!(expand("${NOPE:-a:-b}", &[]).unwrap(), "a:-b");
-        // `${` inside a default does not open a nested placeholder.
-        assert_eq!(expand("${NOPE:-${B}", &[("B", "b")]).unwrap(), "${B");
+        assert_eq!(expand("${NOPE:-$${B}}", &[("B", "b")]).unwrap(), "${B}");
+        // A `}` that isn't a placeholder's closes the default; what follows is text.
+        assert_eq!(expand("${NOPE:-x}y}", &[]).unwrap(), "xy}");
+    }
+
+    /// The shell's colon-less `${VAR-x}` and an empty `${}` are not read as an unset
+    /// variable with a strange name: they are errors that say what to write instead.
+    #[test]
+    fn a_placeholder_that_isnt_a_variable_name_is_an_error() {
+        for bad in ["${VAR-x}", "${}", "${1X}", "${A B}"] {
+            let err = expand(bad, &[]).unwrap_err().to_string();
+            assert!(err.contains("storage.db_path"), "{bad}: {err}");
+            assert!(err.contains("NAME:-default"), "{bad}: {err}");
+        }
+        assert_eq!(expand("${_ok_1}", &[("_ok_1", "y")]).unwrap(), "y");
+    }
+
+    #[test]
+    fn secret_keys_are_matched_on_the_last_segment() {
+        assert!(is_secret_key("llm.providers[0].api_key"));
+        assert!(is_secret_key("api_key"));
+        assert!(!is_secret_key("storage.db_path"));
+        assert!(!is_secret_key("llm.providers[0].base_url"));
+        assert!(!is_secret_key("llm.providers[0].api_key_hint"));
+    }
+
+    /// The footgun this rule exists for: an unset `${XDG_DATA_HOME}` silently turning
+    /// `db_path` into `/clipborg`. Outside a secret, an unset variable fails the load, naming
+    /// the variable, the key, and the way out.
+    #[test]
+    fn an_unset_variable_outside_a_secret_fails_the_load() {
+        let err = load_files(&[(
+            "config.toml",
+            Some("[storage]\ndb_path = \"${NOPE_CLIPBORG_TEST_DATA}/clipborg/db.sqlite3\"\n"),
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("NOPE_CLIPBORG_TEST_DATA"), "{err}");
+        assert!(err.contains("storage.db_path"), "{err}");
+        assert!(err.contains(":-"), "{err}");
+    }
+
+    /// An empty default is the way to say "this may be unset" anywhere.
+    #[test]
+    fn an_empty_default_makes_any_key_optional() {
+        let cfg = load_files(&[(
+            "config.toml",
+            Some("[storage]\ndb_path = \"/tmp/x${NOPE_CLIPBORG_TEST_SUFFIX:-}/db.sqlite3\"\n"),
+        )])
+        .unwrap();
+        assert_eq!(cfg.db_path().unwrap(), PathBuf::from("/tmp/x/db.sqlite3"));
+    }
+
+    /// A relative storage path would create a database or image directory wherever the
+    /// daemon started; the load refuses it, including one an empty default left relative.
+    #[test]
+    fn relative_storage_paths_are_refused() {
+        for toml in [
+            "[storage]\ndb_path = \"clipborg/db.sqlite3\"\n",
+            "[storage]\nimage_dir = \"${NOPE_CLIPBORG_TEST_ROOT:-}images\"\n",
+        ] {
+            let err = load_files(&[("config.toml", Some(toml))])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("must be an absolute path"), "{toml}: {err}");
+        }
+    }
+
+    #[test]
+    fn storage_paths_expand_the_home_directory() {
+        let home = dirs::home_dir().expect("tests need a home directory");
+        let cfg = load_files(&[(
+            "config.toml",
+            Some("[storage]\ndb_path = \"~/clip/db.sqlite3\"\nimage_dir = \"~\"\n"),
+        )])
+        .unwrap();
+        assert_eq!(cfg.db_path().unwrap(), home.join("clip/db.sqlite3"));
+        assert_eq!(cfg.image_dir().unwrap(), home);
+        // Only a leading `~`.
+        assert_eq!(
+            expand_home(Path::new("/srv/~/db")),
+            PathBuf::from("/srv/~/db")
+        );
     }
 
     #[test]
