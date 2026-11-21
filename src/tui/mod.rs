@@ -1036,11 +1036,11 @@ fn run_app(
                                 Err(err) => app.status = format!("edit failed: {err:#}"),
                             }
                         }
-                        None => edit_entry_content(terminal, &mut app, conn)?,
+                        None => edit_entry_content(terminal, &mut app, conn, config)?,
                     }
                 }
                 KeyCode::Char('E') if app.focus == Pane::List => {
-                    edit_entry_content(terminal, &mut app, conn)?;
+                    edit_entry_content(terminal, &mut app, conn, config)?;
                 }
                 KeyCode::Char('m') => {
                     edit_entry_meta(terminal, &mut app, conn)?;
@@ -1675,6 +1675,7 @@ fn edit_entry_content(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
     conn: &Connection,
+    config: &Config,
 ) -> Result<()> {
     let Some(e) = app.selected_entry() else {
         return Ok(());
@@ -1694,6 +1695,8 @@ fn edit_entry_content(
     match edit_result {
         Ok(new_content) => {
             db::edit_content(conn, id, &new_content)?;
+            // classify the new content (and with `metadata = "on"`, read its page)
+            crate::remote::metadata::on_inserted(conn, config, id);
             app.status = format!("edited #{id}");
             app.reload(conn)?;
         }

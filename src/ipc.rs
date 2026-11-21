@@ -665,14 +665,20 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
             let (id, kind) = (r.id, r.kind);
+            // the content the card is fetched for: a screenshot takes seconds, and the entry
+            // may be edited or deleted (and its id reused) meanwhile
+            let hash = id.and_then(|id| db::get(&conn, id).ok()).map(|e| e.hash);
             match crate::remote::handle_fetch(&conn, config, r) {
                 Ok(resp) => {
                     // the card's metadata is saved on the entry (`[remote] metadata`), and the
                     // front-ends requery when that changed it
                     let saved = kind == clipborg_ipc::FetchKind::PageThumb
-                        && id.is_some_and(|id| {
-                            crate::remote::metadata::save_card(&conn, config, id, &resp)
-                        });
+                        && match (id, hash.as_deref()) {
+                            (Some(id), Some(hash)) => {
+                                crate::remote::metadata::save_card(&conn, config, id, hash, &resp)
+                            }
+                            _ => false,
+                        };
                     (json!(resp), saved)
                 }
                 Err(e) => (json!({"error": e}), false),

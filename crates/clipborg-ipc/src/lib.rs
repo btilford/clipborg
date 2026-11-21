@@ -57,8 +57,9 @@ pub struct Entry {
     pub last_used_at: i64,
     pub use_count: i64,
     /// The entry's metadata (`title`, `note`, `description`, `site`, …), one value per key: a
-    /// value the user set wins over a fetched one. Empty values are left out, so a user can
-    /// hide a fetched title by setting it to `""`. `category`, when overridden, is already
+    /// value the user set wins over a fetched one. A user can hide a fetched value by setting it
+    /// to `""`, which is sent as `""` (hidden, not missing: a card must not show a live fetch's
+    /// title instead); [`Entry::title`] and [`Entry::meta`] read it as unset. `category`, when overridden, is already
     /// applied to the `category` field above.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, String>,

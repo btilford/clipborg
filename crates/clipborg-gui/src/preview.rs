@@ -342,7 +342,12 @@ pub fn page_hint(
 /// site and description from this fetch or, before one, from what the entry has saved
 /// (`[remote] metadata`). `None` when there is nothing to say.
 pub fn card_meta(e: &Entry, fetched: Option<&PageMeta>) -> Option<PageMeta> {
+    // a value the user hid (`:title` set to "") stays hidden, whatever the page says now
+    let hidden = |key: &str| e.meta.get(key).is_some_and(|v| v.is_empty());
     let pick = |key: &str, from_fetch: Option<&String>| {
+        if hidden(key) {
+            return None;
+        }
         from_fetch
             .filter(|v| !v.trim().is_empty())
             .cloned()
@@ -1262,5 +1267,18 @@ mod tests {
             card_meta(&e, Some(&fetched)).unwrap().title.as_deref(),
             Some("Page")
         );
+    }
+
+    #[test]
+    fn a_hidden_value_stays_hidden_on_the_card() {
+        let mut e = entry("url", None);
+        e.meta.insert("title".into(), String::new());
+        let fetched = PageMeta {
+            title: Some("Page".into()),
+            site: Some("Site".into()),
+            ..Default::default()
+        };
+        let m = card_meta(&e, Some(&fetched)).unwrap();
+        assert_eq!((m.title, m.site.as_deref()), (None, Some("Site")));
     }
 }

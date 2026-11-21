@@ -642,6 +642,9 @@ function tagLine(tags) {
 function cardMeta(e, fetchedPage) {
     var f = fetchedPage || {};
     function pick(key) {
+        // a value the user hid (:title set to "") stays hidden, whatever the page says now
+        if (e && e.meta && Object.prototype.hasOwnProperty.call(e.meta, key) && e.meta[key] === "")
+            return "";
         var v = typeof f[key] === "string" ? f[key].trim() : "";
         return v.length ? f[key] : metaValue(e, key);
     }

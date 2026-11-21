@@ -437,6 +437,7 @@ pub fn run() -> Result<()> {
                 crate::editing::edit_in_editor(e.content.as_deref().unwrap_or_default())?
             };
             db::edit_content(&conn, id, &new_content)?;
+            crate::remote::metadata::on_inserted(&conn, &config, id);
         }
         Command::Actions { id, json } => {
             let e = db::get(&conn, id)?;

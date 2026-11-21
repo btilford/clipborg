@@ -1453,14 +1453,26 @@ mod tests {
             }),
         };
         let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Off, &[]), &url);
-        assert!(!metadata::save_card(&conn, &config, id, &resp));
+        assert!(!metadata::save_card(
+            &conn,
+            &config,
+            id,
+            &h(&conn, id),
+            &resp
+        ));
         assert_eq!(db::get(&conn, id).unwrap().title(), None);
         std::fs::remove_dir_all(dir).ok();
 
         let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &[]), &url);
-        assert!(metadata::save_card(&conn, &config, id, &resp));
+        assert!(metadata::save_card(
+            &conn,
+            &config,
+            id,
+            &h(&conn, id),
+            &resp
+        ));
         assert!(
-            !metadata::save_card(&conn, &config, id, &resp),
+            !metadata::save_card(&conn, &config, id, &h(&conn, id), &resp),
             "same answer twice"
         );
         assert_eq!(db::get(&conn, id).unwrap().title(), Some("From the card"));
@@ -1468,6 +1480,81 @@ mod tests {
             s.seen.lock().unwrap().is_empty(),
             "saving the card fetched nothing"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn h(conn: &Connection, id: i64) -> String {
+        db::get(conn, id).unwrap().hash
+    }
+
+    #[test]
+    fn a_fetch_never_lands_on_changed_content_or_a_reused_id() {
+        let url = "https://example.com/page";
+        let resp = FetchResp {
+            items: Vec::new(),
+            page: Some(clipborg_ipc::PageMeta {
+                title: Some("Page title".into()),
+                ..Default::default()
+            }),
+        };
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &[]), url);
+        let before = h(&conn, id);
+        // edited while the fetch ran
+        db::edit_content(&conn, id, "https://example.com/other").unwrap();
+        assert!(!metadata::save_card(&conn, &config, id, &before, &resp));
+        assert_eq!(db::get(&conn, id).unwrap().title(), None);
+        // deleted, and the id reused by a plain-text clip
+        let gone = db::get(&conn, id).unwrap();
+        let old_hash = gone.hash.clone();
+        db::delete_ids(&conn, &[gone]).unwrap();
+        let again = match crate::insert::insert_text(
+            &conn,
+            &config,
+            "just some words".into(),
+            crate::insert::Meta::default(),
+        )
+        .unwrap()
+        {
+            crate::insert::Inserted::Stored(id) => id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(again, id, "SQLite reuses the id");
+        assert!(!metadata::save_card(&conn, &config, id, &old_hash, &resp));
+        let e = db::get(&conn, id).unwrap();
+        assert_eq!((e.title(), e.meta("subcategory")), (None, None));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_content_edit_reclassifies() {
+        let (dir, config, conn, id) = setup(
+            Remote::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        db::edit_content(&conn, id, "https://rumble.com/v4abcd-x.html").unwrap();
+        metadata::on_inserted(&conn, &config, id);
+        let e = db::get(&conn, id).unwrap();
+        assert_eq!(e.meta("subcategory"), Some("video/rumble"));
+        assert_eq!(e.meta("video_id"), Some("v4abcd"));
+        db::edit_content(&conn, id, "no longer a url").unwrap();
+        metadata::on_inserted(&conn, &config, id);
+        assert!(db::get(&conn, id).unwrap().meta.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_invalid_subcategory_filter_matches_nothing() {
+        let (dir, _config, conn, _id) = setup(
+            Remote::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        for s in ["%", "a/b/c", ",", "vid eo"] {
+            let f = db::ListFilter {
+                subcategory: Some(s.into()),
+                ..Default::default()
+            };
+            assert!(db::list(&conn, &f).unwrap().is_empty(), "{s:?}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -55,9 +55,15 @@ fn values(config: &Config, url: &str, page: Option<&PageMeta>) -> Vec<(&'static 
     out
 }
 
-/// Replace the entry's fetched rows with `vals`, unless they already say that. True when
-/// something changed (so the front-ends are told to requery).
-fn store(conn: &Connection, id: i64, vals: &[(&'static str, String)]) -> Result<bool, String> {
+/// Replace the entry's fetched rows with `vals`, unless they already say that, and only while
+/// the entry still holds the content (`hash`) they were read for. True when something
+/// changed (so the front-ends are told to requery).
+fn store(
+    conn: &Connection,
+    id: i64,
+    hash: &str,
+    vals: &[(&'static str, String)],
+) -> Result<bool, String> {
     let before = db::meta_rows(conn, id).map_err(|e| e.to_string())?;
     let mut old: Vec<(&str, &str)> = before
         .rows
@@ -66,7 +72,9 @@ fn store(conn: &Connection, id: i64, vals: &[(&'static str, String)]) -> Result<
         .map(|r| (r.key.as_str(), r.value.as_str()))
         .collect();
     old.sort();
-    db::set_fetched(conn, id, vals).map_err(|e| e.to_string())?;
+    if !db::set_fetched_if(conn, id, Some(hash), vals).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
     let after = db::meta_rows(conn, id).map_err(|e| e.to_string())?;
     let mut new: Vec<(&str, &str)> = after
         .rows
@@ -89,7 +97,7 @@ pub fn on_inserted(conn: &Connection, config: &Config, id: i64) {
     };
     let vals = values(config, &url, None);
     if !vals.is_empty()
-        && let Err(e) = store(conn, id, &vals)
+        && let Err(e) = store(conn, id, &entry.hash, &vals)
     {
         warn!(id, "metadata: classifying failed: {e}");
     }
@@ -102,8 +110,15 @@ pub fn on_inserted(conn: &Connection, config: &Config, id: i64) {
 }
 
 /// The card was loaded (`fetch kind=page_thumb`): save what the page said, unless the mode is
-/// off. True when the entry's metadata changed.
-pub fn save_card(conn: &Connection, config: &Config, id: i64, resp: &FetchResp) -> bool {
+/// off. `hash` is the entry's content hash from before the fetch: if the entry changed (or its
+/// id now belongs to another clip) nothing is saved. True when the entry's metadata changed.
+pub fn save_card(
+    conn: &Connection,
+    config: &Config,
+    id: i64,
+    hash: &str,
+    resp: &FetchResp,
+) -> bool {
     if config.remote.metadata == RemoteMode::Off {
         return false;
     }
@@ -113,7 +128,7 @@ pub fn save_card(conn: &Connection, config: &Config, id: i64, resp: &FetchResp) 
     let Some(url) = clipborg_ipc::remote::page_url(&entry) else {
         return false;
     };
-    store(conn, id, &values(config, &url, Some(page))).unwrap_or_else(|e| {
+    store(conn, id, hash, &values(config, &url, Some(page))).unwrap_or_else(|e| {
         warn!(id, "metadata: saving the card's metadata failed: {e}");
         false
     })
@@ -143,7 +158,9 @@ pub fn refetch(conn: &Connection, config: &Config, id: i64, fresh: bool) -> Resu
         // reachable, but nothing readable: keep whatever was saved before
         return Ok(false);
     };
-    let changed = store(conn, id, &values(config, &url, Some(&page)))?;
+    // the entry as it was when the fetch started: an edit or a reused id in between is not
+    // written to
+    let changed = store(conn, id, &entry.hash, &values(config, &url, Some(&page)))?;
     cache.sweep_orphans(|id| super::entry_exists(conn, id));
     cache.enforce_cap(config.remote.cache_max_bytes);
     Ok(changed)
