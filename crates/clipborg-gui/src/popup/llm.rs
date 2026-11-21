@@ -15,7 +15,9 @@
 //!    tmux session instead (the blocking `llm` op), which has nothing to show: the user is
 //!    told where it went and the popup closes.
 
-use clipborg_ipc::client::Client;
+use std::sync::{Arc, Mutex};
+
+use clipborg_ipc::client::{Client, Closer};
 use clipborg_ipc::{
     EntryReq, LlmBackend, LlmBackendKind, LlmBackendsResp, LlmFrame, LlmInsertResp, LlmPrompt,
     LlmPromptsResp, LlmReq, LlmResp, OkResp, Request,
@@ -53,6 +55,9 @@ pub(super) struct LlmState {
     /// Bumped by every run and every discard. A stream's frames are dropped once it no
     /// longer matches, and dropping the stream closes its connection.
     seq: u64,
+    /// The connection of the run in flight, so a discard (or the next run) closes it at
+    /// once rather than after its next frame.
+    cancel: Cancel,
     scroll: ScrollHandle,
     /// Keep the tail of a running stream in view. Off once the user scrolls, so reading
     /// back up isn't yanked down by the next line.
@@ -61,10 +66,60 @@ pub(super) struct LlmState {
 
 type Frames = Box<dyn Iterator<Item = LlmFrame> + Send>;
 
+/// Cancels one run's connection from the UI thread while a background read is blocked on
+/// it. Closing it ends that read at once (a stream with its synthetic `error` + `done`) and
+/// tells the daemon the run was abandoned, so neither a pool thread nor the harness is left
+/// running until the next frame.
+#[derive(Clone, Default)]
+pub(super) struct Cancel(Arc<Mutex<CancelSlot>>);
+
+#[derive(Default)]
+struct CancelSlot {
+    cancelled: bool,
+    closer: Option<Closer>,
+}
+
+impl Cancel {
+    fn slot(&self) -> std::sync::MutexGuard<'_, CancelSlot> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register a run's connection. `false` when the run was discarded before it connected:
+    /// the caller must not start it.
+    fn arm(&self, c: &Client) -> bool {
+        let mut slot = self.slot();
+        if slot.cancelled {
+            return false;
+        }
+        slot.closer = c.closer().ok();
+        true
+    }
+
+    fn cancel(&self) {
+        let mut slot = self.slot();
+        slot.cancelled = true;
+        if let Some(c) = slot.closer.take() {
+            c.close();
+        }
+    }
+}
+
+/// Connect for one run, registered with `cancel`.
+fn connect_run(cancel: &Cancel) -> anyhow::Result<Client> {
+    let c = Client::connect()?;
+    if !cancel.arm(&c) {
+        anyhow::bail!("discarded");
+    }
+    Ok(c)
+}
+
 /// One request with no read timeout: the blocking `llm` op holds the connection for as long
 /// as the harness takes (the daemon enforces `[llm] timeout_secs`).
-fn call_untimed<T: serde::de::DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
-    let mut c = Client::connect()?;
+fn call_untimed<T: serde::de::DeserializeOwned>(
+    req: &Request,
+    cancel: &Cancel,
+) -> anyhow::Result<T> {
+    let mut c = connect_run(cancel)?;
     c.set_timeout(None)?;
     c.call(req)
 }
@@ -302,6 +357,9 @@ impl Popup {
         }
         self.llm.seq += 1;
         let seq = self.llm.seq;
+        // A run still in flight is superseded: close it now, not at its next frame.
+        self.llm.cancel.cancel();
+        self.llm.cancel = Cancel::default();
         self.llm.pending = None;
         self.llm.run = Some(LlmRun {
             label,
@@ -325,9 +383,10 @@ impl Popup {
     /// nothing to stream. A prompt pinned to capture mode ignores the tmux request and
     /// answers here instead, so that case shows its output like a stream would.
     fn run_blocking(&mut self, req: LlmReq, seq: u64, cx: &mut Context<Self>) {
+        let cancel = self.llm.cancel.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { call_untimed::<LlmResp>(&Request::Llm(req)) });
+            .spawn(async move { call_untimed::<LlmResp>(&Request::Llm(req), &cancel) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -370,18 +429,20 @@ impl Popup {
     /// executor and applied here, until `done` (which the client guarantees, even when the
     /// connection fails) or until this run is discarded.
     fn run_stream(&mut self, req: LlmReq, seq: u64, cx: &mut Context<Self>) {
+        let cancel = self.llm.cancel.clone();
         cx.spawn(async move |this, cx| {
             let mut req = Some(req);
             let mut frames: Option<Frames> = None;
             loop {
                 let pending = req.take();
+                let cancel = cancel.clone();
                 let (next, frame) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut it: Frames = match (frames, pending) {
                             (Some(it), _) => it,
                             (None, Some(req)) => {
-                                match Client::connect().and_then(|c| c.llm_stream(req)) {
+                                match connect_run(&cancel).and_then(|c| c.llm_stream(req)) {
                                     Ok(it) => Box::new(it),
                                     Err(e) => Box::new(
                                         [
@@ -417,7 +478,8 @@ impl Popup {
                     !done
                 });
                 if !matches!(keep_going, Ok(true)) {
-                    // Dropping `frames` closes the connection, which tells the daemon too.
+                    // Dropping `frames` closes the connection, which tells the daemon too. A
+                    // discard has already shut it down, which is what ended a blocked read.
                     return;
                 }
             }
@@ -521,8 +583,10 @@ impl Popup {
     }
 
     /// Esc in the result view: the answer is discarded unless it was copied or stored, and a
-    /// running stream is dropped (its connection closes).
+    /// running stream's connection is closed at once, which frees its reader and tells the
+    /// daemon to stop.
     pub(super) fn llm_discard(&mut self) {
+        self.llm.cancel.cancel();
         self.llm.seq += 1;
         self.llm.run = None;
         self.overlay = Overlay::None;
@@ -755,5 +819,49 @@ impl Popup {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cancel, Client};
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    fn listener(name: &str) -> (std::path::PathBuf, UnixListener) {
+        let dir = std::env::temp_dir().join(format!(
+            "clipborg-gui-llm-test-{}-{name}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sock");
+        let l = UnixListener::bind(&path).unwrap();
+        (path, l)
+    }
+
+    #[test]
+    fn cancel_closes_an_armed_connection() {
+        let (path, l) = listener("armed");
+        let c = Client::connect_to(&path).unwrap();
+        let (mut server, _) = l.accept().unwrap();
+        let cancel = Cancel::default();
+        assert!(cancel.arm(&c));
+        cancel.cancel();
+        // The daemon side sees EOF even though `c` itself is still alive.
+        let mut buf = [0u8; 8];
+        assert_eq!(server.read(&mut buf).unwrap(), 0);
+        drop(c);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_run_discarded_before_it_connects_does_not_start() {
+        let (path, _l) = listener("early");
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let c = Client::connect_to(&path).unwrap();
+        assert!(!cancel.arm(&c));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
