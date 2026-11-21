@@ -346,17 +346,18 @@ The handler is `src/keymap.rs`, a pure function with unit tests. Its structure f
 QML `Keys.onPressed`: each sub-mode takes all input until it closes, and the global keys come
 after.
 
-**One deliberate difference: focus.** The QML dialog has a single focus target, the search
-field. Here the filter, the list and the preview are separate focus states, as in the TUI, so
+**Focus.** The filter, the list and the preview are separate focus states, as in the TUI, so
 that `j`/`k`/`gg`/`G` work in the list without taking letters away from the search. The popup
-opens in **filter** focus, so you can type to search at once, as in QML. `Tab` and `Shift-Tab`
-cycle filter → list → preview, and `/` (or `i` in the list) returns to the filter.
+opens in **filter** focus, so you can type to search at once. `Tab` and `Shift-Tab` cycle
+filter → list → preview, and `/` (or `i` in the list) returns to the filter. The QML dialog
+now has the same three panes (there, keyboard focus stays on its search field and the panes
+are logical, because of its exclusive keyboard grab).
 
 | QML binding | Meaning | Ported | Notes |
 |---|---|---|---|
 | ↓ / Ctrl-N | next row | ✅ | filter + list focus |
 | ↑ / Ctrl-P | previous row | ✅ | |
-| j / k | next / previous row | ✅ | list focus. In QML these only scroll the preview. |
+| j / k | next / previous row | ✅ | list focus |
 | gg / G | top / bottom | ✅ | list focus |
 | PageDown / PageUp | page the list | ✅ | 10 rows a step |
 | Ctrl-U | page up | ✅ | list focus. Ctrl-D stays **delete**, as in QML. |
@@ -380,8 +381,8 @@ cycle filter → list → preview, and `/` (or `i` in the list) returns to the f
 | "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
 | Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |
 | registers tab | live nvim registers, Enter copies | ✅ | gated on `features.registers` |
-| `:` | command line (not in QML): `:set`, `:w`, `:q`, `:tab`, `:pin`, … | new | anywhere, incl. an empty search; see Command line |
-| Ctrl-, / ⚙ | settings panel (not in QML) | new | `--settings` opens on it; vim keys, `:w` saves; see Settings screen |
+| `:` | command line: `:set`, `:w`, `:q`, `:tab`, `:pin`, … | ✅ | anywhere, incl. an empty search; see Command line. QML has it too (its `:set` sets dialog settings, not a theme) |
+| Ctrl-, / ⚙ | settings panel | ✅ | `--settings` opens on it; vim keys, `:w` saves; see Settings screen. QML's panel has no theming |
 | click a row | copy back and close (Enter's path) | ✅ | in bulk mode a click toggles the row's mark instead |
 | click a tree header | fold / unfold it | ✅ | |
 | click an action or pin mode | run it / set it | ✅ | QML's pin picker only selects on click; here it sets, like Enter |
@@ -433,3 +434,24 @@ when the process exits. API providers stream token by token.
 - **macOS blur corners.** `NSVisualEffectView` fills the window rectangle, so blur may show
   outside the rounded frame. That needs a Mac to fix and verify.
 - **Not run on X11, macOS or Windows yet**, and the macOS build isn't even type-checked. See the table above.
+
+## Parity: QuickShell dialog ↔ GPUI popup
+
+The two front-ends speak the same socket protocol and aim for the same features. Where
+they differ, it is on purpose and listed here; keep this table identical in
+`examples/quickshell/README.md` and `crates/clipborg-gui/README.md`.
+
+| Feature | QuickShell dialog | GPUI popup |
+|---|---|---|
+| LLM panel: `Ctrl+L` prompts, streamed run, `t` tmux, `h` backend picker, result view | ✅ | ✅ (plus a `:llm` command) |
+| Per-row app icons (app id → `.desktop` → `Icon=` → icon theme) | ✅ | ✅ Linux; category glyph elsewhere |
+| Mouse: click row = copy, click header = fold, click an action / pin mode | ✅ | ✅ |
+| Open/close fade (`anim_med`) | ✅ | ✅ |
+| `:` command line (`:set`, `:w`/`:q`, `:tab`, `:tree`, `:pin`, `:delete`, `:help`) | ✅ | ✅ |
+| `:!cmd`, `:term`, `:edit`, `:gedit`, `:yank`/`:save`, interactive guard, secret/pinned confirm | ✅ (no `:edit builtin`: not needed, an external editor covers it) | ✅ |
+| Settings panel (`Ctrl+,`, ⚙, `:settings`) | ✅ icon + basic items in `dialog.json`; **no theming** — the host shell themes the dialog | ✅ full theme in `gui.toml` |
+| List / preview focus with vim keys (`j`/`k`, `gg`/`G`, `/`) | ✅ | ✅ |
+| Preview: Markdown + syntax-highlighted code | ✅ (code needs KSyntaxHighlighting, optional) | ✅ |
+| Header icon variant | ✅ `icon` setting | ✅ `[theme] icon` |
+| `Ctrl+D` delete | ✅ | ✅ |
+| Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |
