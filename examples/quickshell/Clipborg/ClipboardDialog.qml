@@ -1186,7 +1186,7 @@ PanelWindow {
                                 root.llmBackendIndex = Math.max(root.llmBackendIndex - 1, 0);
                             } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
                                 const b = root.llmBackendList[root.llmBackendIndex];
-                                if (h)
+                                if (b)
                                     root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, b);
                             }
                             e.accepted = true;
@@ -1401,9 +1401,11 @@ PanelWindow {
                         } else if (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier)) {
                             const item = root.results[list.currentIndex];
                             if (item && item.kind === "clip")
+                                // The daemon's delete op takes `ids` (a list); a bare `id` is
+                                // read as "no filter" and refused.
                                 root.action({
                                     op: "delete",
-                                    id: item.id
+                                    ids: [item.id]
                                 });
                             e.accepted = true;
                         } else if (e.key === Qt.Key_P && (e.modifiers & Qt.AltModifier)) {
