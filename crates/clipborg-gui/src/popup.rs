@@ -26,6 +26,8 @@ use crate::preview;
 use crate::settings;
 use crate::shell;
 
+mod llm;
+
 /// What a `:!` command runs on.
 #[derive(Clone)]
 enum ShellTarget {
@@ -308,6 +310,8 @@ pub struct Popup {
     opened_at: Instant,
     /// Set once the popup is closing: it fades out for `anim_med`, then the process exits.
     closing: Option<Instant>,
+    /// The LLM panel: prompt list, backend picker, result view.
+    llm: llm::LlmState,
     opts: Options,
 }
 
@@ -412,6 +416,7 @@ impl Popup {
             icons_pending: HashSet::new(),
             opened_at: Instant::now(),
             closing: None,
+            llm: Default::default(),
             opts,
         };
         apply_component_theme(&this.tokens, cx);
@@ -550,6 +555,10 @@ impl Popup {
         match self.overlay {
             Overlay::Actions if i < self.actions.len() => self.actions_index = i,
             Overlay::PinPicker if i < PIN_MODES.len() => self.pin_index = i,
+            Overlay::LlmPrompts | Overlay::LlmBackends => {
+                self.llm_click(i, cx);
+                return cx.notify();
+            }
             _ => return,
         }
         self.accept_overlay(cx);
@@ -976,6 +985,7 @@ impl Popup {
                     }
                 }
             }
+            Command::Llm { prompt, backend } => self.llm_command(prompt, backend, cx),
             Command::GEdit(editor) => {
                 match editor.or_else(|| nonblank(&self.gui_config.commands.gui_editor)) {
                     Some(ed) => self.launch(ed, Launch::Editor { terminal: false }, cx),
@@ -1747,7 +1757,14 @@ impl Popup {
                     );
                 }
             }
-            Cmd::Unported(why) => self.status = Some(why.into()),
+            Cmd::OpenLlm => self.open_llm(cx),
+            Cmd::LlmTmux => self.llm_tmux(cx),
+            Cmd::LlmBackendPicker => self.llm_backend_picker(cx),
+            Cmd::LlmCopy => self.llm_copy(cx),
+            Cmd::LlmInsert => self.llm_insert(cx),
+            Cmd::LlmCopyClose => self.llm_copy_close(cx),
+            Cmd::LlmScroll(n) => self.llm_scroll(n),
+            Cmd::LlmPage(f) => self.llm_page(f),
             Cmd::OpenSettings => self.open_settings(),
             Cmd::SettingsEdit => self.start_field_edit(window, cx),
             Cmd::EditCommit => self.finish_field_edit(true, window, cx),
@@ -1831,6 +1848,7 @@ impl Popup {
                     Overlay::Settings => (&mut self.settings_index, settings::FIELDS.len()),
                     Overlay::Actions => (&mut self.actions_index, self.actions.len()),
                     Overlay::PinPicker => (&mut self.pin_index, PIN_MODES.len()),
+                    Overlay::LlmPrompts | Overlay::LlmBackends => return self.llm_move(d),
                     _ => return,
                 };
                 *idx = (*idx as isize + d).clamp(0, len.saturating_sub(1) as isize) as usize;
@@ -1848,6 +1866,9 @@ impl Popup {
                     // Esc in settings = discard the unsaved edits.
                     self.gui_config = self.saved_config.clone();
                     self.retheme(cx);
+                }
+                if self.overlay == Overlay::LlmResult {
+                    self.llm_discard();
                 }
                 self.overlay = Overlay::None;
                 self.bulk_confirm.clear();
@@ -1950,7 +1971,9 @@ impl Popup {
                 }
             }
             // Ctrl-S saves the editor; Enter is a newline there.
-            Overlay::Editor | Overlay::None => {}
+            Overlay::LlmPrompts | Overlay::LlmBackends => self.llm_accept(cx),
+            // The result view's Enter is LlmCopyClose.
+            Overlay::LlmResult | Overlay::Editor | Overlay::None => {}
         }
     }
 
@@ -2009,7 +2032,7 @@ fn hint(model: &Model, bulk: bool) -> SharedString {
     } else if model.tree_mode {
         "Clipboard (tree)  ·  Alt+H/L fold  ·  Alt+R/M all  ·  Ctrl+T flat  ·  Ctrl+Shift+X bulk delete".into()
     } else {
-        "Search  ·  Enter copies  ·  Tab list/preview  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin  ·  Ctrl+, settings".into()
+        "Search  ·  Enter copies  ·  Tab list/preview  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+L llm  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin  ·  Ctrl+, settings".into()
     }
 }
 
@@ -2170,8 +2193,10 @@ impl Render for Popup {
         let list = (self.overlay != Overlay::Editor).then(|| self.render_list(&t, cx));
         // The Markdown TextView paints its text in a later layer than our overlays, so it would
         // show through the settings panel that sits over it. The panel covers the pane anyway.
-        let preview = (self.overlay != Overlay::Settings && self.overlay != Overlay::Editor)
-            .then(|| self.render_preview(&t));
+        let preview = (self.overlay != Overlay::Settings
+            && self.overlay != Overlay::Editor
+            && !self.llm_is_open())
+        .then(|| self.render_preview(&t));
 
         let focus_ring = |f: Focus| {
             if self.focus == f {
@@ -2542,6 +2567,9 @@ impl Popup {
         }
         let inner: AnyElement = match self.overlay {
             Overlay::None | Overlay::Settings | Overlay::Editor => return None,
+            Overlay::LlmPrompts | Overlay::LlmBackends | Overlay::LlmResult => {
+                self.render_llm(t, cx)?
+            }
             Overlay::ShellConfirm => {
                 let (what, reason) = self
                     .pending_shell

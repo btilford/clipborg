@@ -138,3 +138,143 @@ fn insert_and_inspect() {
     let r: InspectResp = serde_json::from_value(json!({"secret": null})).unwrap();
     assert_eq!(r.secret, None);
 }
+
+#[test]
+fn llm_requests() {
+    let run = LlmReq {
+        id: Some(3),
+        prompt: Some("summarize".into()),
+        api: Some("anthropic/claude-haiku-4-5".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        wire(&Request::LlmStream(run)),
+        json!({"op": "llm_stream", "id": 3, "prompt": "summarize", "api": "anthropic/claude-haiku-4-5"})
+    );
+    let tmux = LlmReq {
+        id: Some(3),
+        prompt: Some("explain".into()),
+        harness: Some("claude".into()),
+        mode: Some("tmux".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        wire(&Request::Llm(tmux)),
+        json!({"op": "llm", "id": 3, "prompt": "explain", "harness": "claude", "mode": "tmux"})
+    );
+    assert_eq!(
+        wire(&Request::LlmBackends(LlmReq {
+            prompt: Some("explain".into()),
+            ..Default::default()
+        })),
+        json!({"op": "llm_backends", "prompt": "explain"})
+    );
+    assert_eq!(
+        wire(&Request::LlmInsert { text: "x".into() }),
+        json!({"op": "llm_insert", "text": "x"})
+    );
+}
+
+#[test]
+fn llm_prompts_and_backends_responses() {
+    let r: LlmPromptsResp = serde_json::from_value(json!({"prompts": [
+        {"id": "summarize", "label": "Summarize", "available": true, "reason": null},
+        {"id": "cloud", "label": "Cloud", "available": false, "reason": "no llm provider `x`"},
+        {"id": "old", "label": "From an older daemon"}
+    ]}))
+    .unwrap();
+    assert!(r.prompts[0].is_available());
+    assert!(!r.prompts[1].is_available());
+    assert_eq!(r.prompts[1].reason.as_deref(), Some("no llm provider `x`"));
+    assert!(
+        r.prompts[2].is_available(),
+        "missing `available` = runnable"
+    );
+
+    let b: LlmBackendsResp = serde_json::from_value(json!({
+        "backends": [
+            {"kind": "harness", "key": "claude", "label": "Claude Code"},
+            {"kind": "api", "key": "anthropic/claude-haiku-4-5", "label": "anthropic ▸ claude-haiku-4-5",
+             "provider": "anthropic", "model": "claude-haiku-4-5"},
+            {"kind": "carrier-pigeon", "key": "p", "label": "?"}
+        ],
+        "default_key": "claude"
+    }))
+    .unwrap();
+    assert_eq!(b.backends[0].kind, LlmBackendKind::Harness);
+    assert_eq!(b.backends[1].kind, LlmBackendKind::Api);
+    assert_eq!(b.backends[1].model.as_deref(), Some("claude-haiku-4-5"));
+    assert_eq!(b.backends[2].kind, LlmBackendKind::Unknown);
+    assert_eq!(b.default_key, "claude");
+}
+
+#[test]
+fn llm_run_responses() {
+    let tmux: LlmResp = serde_json::from_value(json!({
+        "ok": true, "entry_id": null, "copied": false, "tmux_session": "clipborg-llm-3", "output": null
+    }))
+    .unwrap();
+    assert_eq!(tmux.tmux_session.as_deref(), Some("clipborg-llm-3"));
+    let capture: LlmResp = serde_json::from_value(json!({
+        "ok": true, "entry_id": 9, "copied": true, "tmux_session": null, "output": "answer"
+    }))
+    .unwrap();
+    assert_eq!((capture.entry_id, capture.copied), (Some(9), true));
+    assert_eq!(capture.output.as_deref(), Some("answer"));
+
+    let ins: LlmInsertResp = serde_json::from_value(json!({"ok": true, "entry_id": 12})).unwrap();
+    assert_eq!(ins.entry_id, Some(12));
+}
+
+#[test]
+fn llm_stream_frames() {
+    let f = |v: Value| serde_json::from_value::<LlmFrame>(v).unwrap();
+    assert_eq!(
+        f(json!({"event": "delta", "text": "hel"})),
+        LlmFrame::Delta { text: "hel".into() }
+    );
+    assert_eq!(
+        f(json!({"event": "error", "message": "timed out"})),
+        LlmFrame::Error {
+            message: "timed out".into()
+        }
+    );
+    // A bare `done` (error path, or an empty answer) and a routed one.
+    assert_eq!(
+        f(json!({"event": "done"})),
+        LlmFrame::Done {
+            entry_id: None,
+            copied: None
+        }
+    );
+    assert_eq!(
+        f(json!({"event": "done", "entry_id": null, "copied": true})),
+        LlmFrame::Done {
+            entry_id: None,
+            copied: Some(true)
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(LlmFrame::Delta { text: "x".into() }).unwrap(),
+        json!({"event": "delta", "text": "x"})
+    );
+}
+
+#[test]
+fn llm_stream_unknown_events_decode() {
+    // A newer daemon's event, with or without fields, is `Unknown` — not a decode error that
+    // would end the stream as malformed.
+    let f = |v: Value| serde_json::from_value::<LlmFrame>(v).unwrap();
+    assert_eq!(f(json!({"event": "progress"})), LlmFrame::Unknown);
+    assert_eq!(
+        f(json!({"event": "tool_call", "name": "grep", "args": {"q": "x"}})),
+        LlmFrame::Unknown
+    );
+    // The known events are unchanged by the catch-all.
+    assert_eq!(
+        f(json!({"event": "delta", "text": "x"})),
+        LlmFrame::Delta { text: "x".into() }
+    );
+    // A frame with no `event` tag at all is still an error.
+    assert!(serde_json::from_value::<LlmFrame>(json!({"text": "x"})).is_err());
+}

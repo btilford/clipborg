@@ -8,11 +8,24 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{Event, Request};
+use crate::{Event, LlmFrame, LlmReq, Request};
+
+/// Closes a [`Client`]'s connection from outside it. A read blocked on the connection
+/// returns at once: an `llm_stream` iterator ends with its synthetic `error` + `done`, a
+/// `call` returns `Err`. The daemon sees the connection close, which is how it learns a run
+/// was abandoned.
+pub struct Closer(UnixStream);
+
+impl Closer {
+    pub fn close(&self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
 
 pub struct Client {
     writer: UnixStream,
@@ -34,6 +47,12 @@ impl Client {
         })?;
         let reader = BufReader::new(writer.try_clone()?);
         Ok(Self { writer, reader })
+    }
+
+    /// A handle that can close this connection from another thread, e.g. while
+    /// [`Self::llm_stream`]'s iterator is blocked in a read. See [`Closer`].
+    pub fn closer(&self) -> Result<Closer> {
+        Ok(Closer(self.writer.try_clone()?))
     }
 
     /// Bound how long a single response may take. `None` waits forever, which only an
@@ -69,6 +88,60 @@ impl Client {
         serde_json::from_str(&buf).context("daemon sent malformed JSON")
     }
 
+    /// Turn this connection into an `llm_stream` run. The iterator yields each frame as the
+    /// daemon writes it and ends after `done`. Anything that would leave a reader waiting
+    /// forever ends it with a synthetic `error` + `done` instead: a daemon too old for the op
+    /// (`{"error": …}`), a malformed line, or the connection dropping (including a
+    /// [`Closer`]). An event kind this client doesn't know is skipped. No read timeout — the
+    /// daemon enforces `[llm] timeout_secs` and always sends `done`.
+    pub fn llm_stream(mut self, req: LlmReq) -> Result<impl Iterator<Item = LlmFrame>> {
+        self.set_timeout(None)?;
+        let mut line = serde_json::to_string(&Request::LlmStream(req))?;
+        line.push('\n');
+        self.writer.write_all(line.as_bytes())?;
+        let mut pending: Vec<LlmFrame> = Vec::new();
+        let mut finished = false;
+        Ok(std::iter::from_fn(move || {
+            if let Some(f) = pending.pop() {
+                return Some(f);
+            }
+            if finished {
+                return None;
+            }
+            let frame = loop {
+                break match self.read_value() {
+                    Ok(v) if v.get("event").is_some() => {
+                        match serde_json::from_value::<LlmFrame>(v) {
+                            // A newer daemon's event: nothing to show, keep reading.
+                            Ok(LlmFrame::Unknown) => continue,
+                            Ok(f) => Ok(f),
+                            Err(e) => Err(format!("malformed llm_stream frame: {e}")),
+                        }
+                    }
+                    Ok(v) => Err(match v.get("error").and_then(Value::as_str) {
+                        Some(e) => format!("clipborg: {e}"),
+                        None => "unexpected llm_stream reply".to_string(),
+                    }),
+                    Err(e) => Err(format!("{e:#}")),
+                };
+            };
+            match frame {
+                Ok(f) => {
+                    finished = matches!(f, LlmFrame::Done { .. });
+                    Some(f)
+                }
+                Err(message) => {
+                    finished = true;
+                    pending.push(LlmFrame::Done {
+                        entry_id: None,
+                        copied: None,
+                    });
+                    Some(LlmFrame::Error { message })
+                }
+            }
+        }))
+    }
+
     /// Turn this connection into the `subscribe` push feed. The returned iterator yields one
     /// item per change and ends when the daemon goes away.
     pub fn subscribe(mut self) -> Result<impl Iterator<Item = Event>> {
@@ -82,5 +155,104 @@ impl Client {
                 .ok()
                 .or(Some(Event::Changed))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    /// A one-connection fake daemon on a fresh socket. `serve` gets the accepted stream
+    /// after the request line has been read.
+    fn fake_daemon(
+        name: &str,
+        serve: impl FnOnce(UnixStream) + Send + 'static,
+    ) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!(
+            "clipborg-ipc-test-{}-{name}-{:?}",
+            std::process::id(),
+            Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            serve(stream);
+        });
+        (path, handle)
+    }
+
+    #[test]
+    fn unknown_stream_events_are_skipped() {
+        let (path, daemon) = fake_daemon("unknown", |mut s| {
+            s.write_all(
+                b"{\"event\":\"delta\",\"text\":\"a\"}\n\
+                  {\"event\":\"progress\",\"pct\":50}\n\
+                  {\"event\":\"delta\",\"text\":\"b\"}\n\
+                  {\"event\":\"done\"}\n",
+            )
+            .unwrap();
+        });
+        let frames: Vec<LlmFrame> = Client::connect_to(&path)
+            .unwrap()
+            .llm_stream(LlmReq::default())
+            .unwrap()
+            .collect();
+        daemon.join().unwrap();
+        assert_eq!(
+            frames,
+            [
+                LlmFrame::Delta { text: "a".into() },
+                LlmFrame::Delta { text: "b".into() },
+                LlmFrame::Done {
+                    entry_id: None,
+                    copied: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn closer_ends_a_blocked_stream_with_one_done() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (path, daemon) = fake_daemon("closer", move |mut s| {
+            // Never answer; report when the client's side goes away.
+            let mut buf = [0u8; 16];
+            let n = s.read(&mut buf).unwrap_or(0);
+            tx.send(n).unwrap();
+        });
+        let client = Client::connect_to(&path).unwrap();
+        let closer = client.closer().unwrap();
+        let mut frames = client.llm_stream(LlmReq::default()).unwrap();
+        let reader = std::thread::spawn(move || {
+            let first = frames.next();
+            let rest: Vec<LlmFrame> = frames.collect();
+            (first, rest)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        closer.close();
+        let (first, rest) = reader.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(matches!(first, Some(LlmFrame::Error { .. })));
+        assert_eq!(
+            rest,
+            [LlmFrame::Done {
+                entry_id: None,
+                copied: None
+            }]
+        );
+        // The daemon saw the connection close (EOF), not a hang.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        daemon.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

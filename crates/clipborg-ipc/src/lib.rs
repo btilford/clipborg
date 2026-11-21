@@ -334,6 +334,119 @@ impl ConfigResp {
     }
 }
 
+// ---- llm ------------------------------------------------------------------------------
+
+/// One prompt from `llm_prompts`: the `[[llm.prompts]]` that apply to the entry's category.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LlmPrompt {
+    pub id: String,
+    pub label: String,
+    /// `false` = configured but can't run (an api prompt whose provider is missing, no
+    /// harness at all). Omitted by older daemons, which only listed runnable prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
+    /// Why it can't run, when `available` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl LlmPrompt {
+    /// Missing `available` means runnable, so an older daemon doesn't grey everything out.
+    pub fn is_available(&self) -> bool {
+        self.available != Some(false)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LlmPromptsResp {
+    #[serde(default)]
+    pub prompts: Vec<LlmPrompt>,
+}
+
+/// Which request field a backend's `key` goes back in: `harness` or `api`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmBackendKind {
+    #[default]
+    Harness,
+    Api,
+    /// A kind this client doesn't know (a newer daemon). Shown, never sent.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One row of `llm_backends`: every harness, and every provider/model pair.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LlmBackend {
+    pub kind: LlmBackendKind,
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LlmBackendsResp {
+    #[serde(default)]
+    pub backends: Vec<LlmBackend>,
+    /// The key the prompt would resolve to with no override; empty when none is configured.
+    #[serde(default)]
+    pub default_key: String,
+}
+
+/// The blocking `llm` op's answer. A tmux run sets `tmux_session` and nothing else; a
+/// capture run carries the text in `output`, and `entry_id` / `copied` say where it went.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LlmResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub entry_id: Option<i64>,
+    #[serde(default)]
+    pub copied: bool,
+    #[serde(default)]
+    pub tmux_session: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
+/// One line of an `llm_stream` answer: deltas, any number of errors, then exactly one
+/// `done` — after an error too, so a reader can always wait for it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LlmFrame {
+    Delta {
+        #[serde(default)]
+        text: String,
+    },
+    Error {
+        #[serde(default)]
+        message: String,
+    },
+    /// `entry_id` / `copied` are present only when there was text to route.
+    Done {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copied: Option<bool>,
+    },
+    /// An event this client doesn't know (a newer daemon). [`crate::client::Client::llm_stream`]
+    /// skips it rather than ending the stream as malformed.
+    #[serde(other)]
+    Unknown,
+}
+
+/// `llm_insert`: an already-shown result stored after the fact (the result view's `i`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LlmInsertResp {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub entry_id: Option<i64>,
+}
+
 /// One line of a `subscribe` feed after the initial `{"ok":true}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
