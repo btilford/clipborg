@@ -57,14 +57,23 @@ var OPTIONS = [
     { name: "close_on_select", type: "bool", def: true,
       help: "Enter / click closes after copying" },
     { name: "limit", type: "int", min: 10, max: 1000, step: 50, def: 100,
-      help: "rows fetched per query" }
+      help: "rows fetched per query" },
+    // External programs for :edit / :gedit / :term. Empty = the fallback in `help`.
+    { name: "editor", type: "string", def: "",
+      help: ":edit's terminal editor (unset: $EDITOR)" },
+    { name: "gui_editor", type: "string", def: "",
+      help: ":gedit's graphical editor (code, zed, idea, …)" },
+    { name: "terminal", type: "string", def: "",
+      help: ":term / :edit terminal (unset: the daemon's, $TERMINAL, ghostty)" }
 ];
 
 var ALIASES = {
     deftab: "tab",
     closeonselect: "close_on_select",
     cos: "close_on_select",
-    pv: "preview"
+    pv: "preview",
+    guieditor: "gui_editor",
+    term: "terminal"
 };
 
 function option(name) {
@@ -96,6 +105,8 @@ function coerce(opt, text) {
             return { error: "E474: Invalid argument: " + opt.name + "=" + t + " (" + opt.min + "–" + opt.max + ")" };
         return { value: n };
     }
+    if (opt.type === "string")
+        return { value: t };
     // choice
     var c = t.toLowerCase();
     if (opt.choices.indexOf(c) < 0)
@@ -281,6 +292,7 @@ function extend(line, word, candidates) {
 
 function help() {
     return ":set opt=v|opt?|opt&|noopt  ·  :w  :q  :q!  :wq  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  " +
-           ":pin forever|session|none|24h  ·  :delete  ·  options: " +
+           ":pin forever|session|none|24h  ·  :delete  ·  :!cmd (% = the clip as a file)  :yank  :save  ·  " +
+           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  options: " +
            OPTIONS.map(function (o) { return o.name; }).join(" ");
 }
