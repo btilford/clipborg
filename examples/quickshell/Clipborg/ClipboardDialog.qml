@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
+import "command.js" as Cmd
 
 // Clipboard-history dialog for the clipborg daemon: a fullscreen wlr-layershell
 // overlay talking the clipborg IPC protocol over $XDG_RUNTIME_DIR/clipborg.sock.
@@ -74,20 +75,53 @@ PanelWindow {
         right: true
     }
 
-    // The default `brandIcon`: clipborg's icon from the icon theme, so the dialog and the GPUI
-    // popup show the same head. `iconPath(_, true)` returns "" when the theme has no such
-    // icon; the Image then collapses to zero width and the Loader below hides it.
+    // The default `brandIcon`: the `icon` setting (dialog.json / `:set icon=`). "theme" —
+    // the default — is clipborg's icon from the icon theme, so the dialog and the GPUI popup
+    // show the same head; `iconPath(_, true)` returns "" when the theme has no such icon. Any
+    // other variant is a file under assets/icons/, found relative to this module, so it
+    // needs the repo checkout this module is imported from. Whatever doesn't resolve leaves
+    // the Image at zero width and the Loader below hides it.
     Component {
         id: defaultBrandIcon
         Image {
-            source: Quickshell.iconPath("clipborg", true)
-            width: source.toString() !== "" ? root.theme.fontSize + 9 : 0
-            height: root.theme.fontSize + 9
-            sourceSize.width: width * 2
-            sourceSize.height: height * 2
+            readonly property int size: root.theme.fontSize + 9
+            source: root.brandSource
+            // A missing file (no repo checkout next to the module) collapses it like an
+            // empty source. Not `status !== Image.Error` in `width` directly: sourceSize
+            // would then depend on width and every reload would loop.
+            width: source.toString() !== "" && status !== Image.Error ? size : 0
+            height: size
+            sourceSize.width: size * 2
+            sourceSize.height: size * 2
             fillMode: Image.PreserveAspectFit
             smooth: true
         }
+    }
+
+    readonly property string iconsDir: Qt.resolvedUrl("../../../assets/icons/")
+    readonly property var brandFile: Cmd.iconFile(root.settings.values.icon)
+    readonly property string brandSource: {
+        const v = root.settings.values.icon;
+        if (v === "theme")
+            return Quickshell.iconPath("clipborg", true);
+        if (!root.brandFile)
+            return "";
+        if (!root.brandFile.line)
+            return root.iconsDir + root.brandFile.path;
+        // Line art strokes in `currentColor`, which an <img>-style renderer paints black:
+        // draw it in the accent instead, as the GPUI popup does.
+        const svg = lineIconFile.loaded ? lineIconFile.text() : "";
+        return svg.length ? "data:image/svg+xml;utf8," + encodeURIComponent(svg.replace(/currentColor/g, root.hexColor(root.theme.accent))) : "";
+    }
+    function hexColor(c) {
+        const h = x => ("0" + Math.round(x * 255).toString(16)).slice(-2);
+        return "#" + h(c.r) + h(c.g) + h(c.b);
+    }
+    FileView {
+        id: lineIconFile
+        readonly property bool loaded: path.length > 0 && text().length > 0
+        path: root.brandFile && root.brandFile.line ? (root.iconsDir + root.brandFile.path).replace(/^file:\/\//, "") : ""
+        printErrors: false
     }
 
     property string query: ""
@@ -208,9 +242,258 @@ PanelWindow {
     property string llmResultBody: ""
     property int llmResultEntryId: -1
     property bool llmResultCopied: false
-    // Tab toggles which pane j/k-style keys drive; list-mutating keys (delete,
-    // pin, actions, bulk) only fire when the list has focus.
-    property bool previewFocused: false
+    // Which pane the keys drive: "filter" (typing searches), "list" (j/k/gg/G, letters
+    // never type) or "preview" (j/k scroll it). Tab / Shift-Tab cycle them, `/` (or `i` in
+    // the list) returns to the filter. Keyboard focus itself never moves — `input` keeps it
+    // (see the keyboardFocus note at the top) and handleKey() routes by this instead.
+    property string focusPane: "filter"
+    property bool pendingG: false
+    function cycleFocus(dir) {
+        const panes = root.settings.values.preview ? ["filter", "list", "preview"] : ["filter", "list"];
+        const at = Math.max(0, panes.indexOf(root.focusPane));
+        root.focusPane = panes[(at + dir + panes.length) % panes.length];
+    }
+
+    // ---- the dialog's own settings (dialog.json; `:set`, `:w`) ----
+    readonly property alias settings: settingsStore
+    DialogSettings {
+        id: settingsStore
+    }
+
+    // ---- status line + `:` command line ----
+    // One line at the foot of the frame: the command line while it's open, else the last
+    // command's message (an error in `urgent`), else a hint for the focused pane.
+    property string statusMsg: ""
+    property bool statusError: false
+    property bool cmdOpen: false
+    property string cmdBuf: ""
+    property var cmdHistory: []
+    property int cmdHistIdx: -1
+    readonly property color urgentColor: root.theme.urgent !== undefined ? root.theme.urgent : "#f38ba8"
+
+    function setStatus(msg, isError) {
+        root.statusMsg = msg;
+        root.statusError = !!isError;
+    }
+    function openCmdline() {
+        root.cmdOpen = true;
+        root.cmdBuf = "";
+        root.cmdHistIdx = -1;
+        root.statusMsg = "";
+    }
+    function closeCmdline() {
+        root.cmdOpen = false;
+        root.cmdBuf = "";
+        root.cmdHistIdx = -1;
+    }
+    function cmdlineKey(e) {
+        const ctrl = e.modifiers & Qt.ControlModifier;
+        if (e.key === Qt.Key_Escape || (ctrl && e.key === Qt.Key_C)) {
+            root.closeCmdline();
+        } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+            const line = root.cmdBuf;
+            root.closeCmdline();
+            if (line.trim().length && root.cmdHistory[root.cmdHistory.length - 1] !== line)
+                root.cmdHistory = root.cmdHistory.concat([line]);
+            root.runCommand(line);
+        } else if (e.key === Qt.Key_Backspace) {
+            // vim: backspace on an empty line leaves command-line mode
+            if (!root.cmdBuf.length)
+                root.closeCmdline();
+            else
+                root.cmdBuf = root.cmdBuf.slice(0, -1);
+        } else if (e.key === Qt.Key_Tab) {
+            const done = Cmd.complete(root.cmdBuf);
+            if (done !== null)
+                root.cmdBuf = done;
+        } else if (e.key === Qt.Key_Up || e.key === Qt.Key_Down) {
+            const h = root.cmdHistory;
+            if (!h.length)
+                return;
+            let i = root.cmdHistIdx < 0 ? h.length : root.cmdHistIdx;
+            i = e.key === Qt.Key_Up ? Math.max(0, i - 1) : i + 1;
+            if (i >= h.length) {
+                root.cmdHistIdx = -1;
+                root.cmdBuf = "";
+            } else {
+                root.cmdHistIdx = i;
+                root.cmdBuf = h[i];
+            }
+        } else if (ctrl && e.key === Qt.Key_U) {
+            root.cmdBuf = "";
+        } else if (ctrl && e.key === Qt.Key_W) {
+            root.cmdBuf = root.cmdBuf.replace(/\S*\s*$/, "");
+        } else if (!ctrl && !(e.modifiers & Qt.AltModifier) && e.text && e.text.length && e.text >= " ") {
+            root.cmdBuf += e.text;
+        }
+    }
+
+    function selectedClip() {
+        const item = root.results[list.currentIndex];
+        return item && item.kind === "clip" ? item : null;
+    }
+    // Enter / click on a row: copy it back, then close unless `close_on_select` is off.
+    function copyItem(item) {
+        if (item && item.kind === "clip") {
+            root.action({
+                op: "copy",
+                id: item.id
+            });
+        } else if (item && item.kind === "register") {
+            // no id to copy by — the text goes straight to the clipboard
+            root.action({
+                op: "copy_text",
+                text: item.content
+            });
+        } else {
+            return;
+        }
+        if (root.settings.values.close_on_select)
+            root.closeRequested();
+        else
+            root.setStatus("copied", false);
+    }
+    function toggleTree() {
+        root.treeMode = !root.treeMode;
+        root.collapsed = {};
+        debounce.restart();
+    }
+    // A tab by name ("urls") or 1-based number ("3"); -1 when there's no such tab.
+    function tabIndexOf(name) {
+        const n = String(name).trim().toLowerCase();
+        if (/^[0-9]+$/.test(n)) {
+            const i = parseInt(n, 10) - 1;
+            return i >= 0 && i < root.tabs.length ? i : -1;
+        }
+        return root.tabs.findIndex(t => t.label.toLowerCase().split(/\s+/).pop() === n);
+    }
+
+    function runCommand(line) {
+        const c = Cmd.parse(line);
+        if (c.error !== undefined) {
+            if (c.error.length)
+                root.setStatus(c.error, true);
+            return;
+        }
+        switch (c.cmd) {
+        case "write":
+            root.writeSettings();
+            break;
+        case "writequit":
+            if (root.writeSettings())
+                root.closeRequested();
+            break;
+        case "quit":
+            if (root.settings.dirty)
+                root.setStatus("E37: No write since last change (add ! to override)", true);
+            else
+                root.closeRequested();
+            break;
+        case "forcequit":
+            root.settings.discard();
+            root.closeRequested();
+            break;
+        case "set":
+            root.applySet(c);
+            break;
+        case "tab": {
+            const i = root.tabIndexOf(c.arg);
+            if (i < 0)
+                root.setStatus("E94: No matching tab: " + c.arg, true);
+            else
+                root.switchTab(i);
+            break;
+        }
+        case "tree":
+            root.toggleTree();
+            break;
+        case "pin": {
+            const item = root.selectedClip();
+            if (!root.features.pinning)
+                root.setStatus("pinning is disabled in clipborg's [features]", true);
+            else if (!item)
+                root.setStatus("E35: No clip selected", true);
+            else
+                root.action(c.mode === "until"
+                    ? { op: "pin", id: item.id, pin_mode: "until", expires_at: Math.floor(Date.now() / 1000) + c.secs }
+                    : { op: "pin", id: item.id, pin_mode: c.mode });
+            break;
+        }
+        case "delete": {
+            const item = root.selectedClip();
+            if (!item)
+                root.setStatus("E35: No clip selected", true);
+            else if (item.pin_mode !== "none")
+                // the daemon never deletes a pinned clip by id; say so instead of no-oping
+                root.setStatus("E21: Clip is pinned (" + item.pin_mode + ") — :pin none first", true);
+            else
+                root.action({ op: "delete", ids: [item.id] });
+            break;
+        }
+        case "help":
+            root.setStatus(Cmd.help(), false);
+            break;
+        default:
+            root.setStatus("E492: Not an editor command: " + line.trim().replace(/^:+/, ""), true);
+        }
+    }
+
+    // `:set` — every change previews at once and stays unsaved until `:w`.
+    function applySet(c) {
+        const opt = Cmd.option(c.opt);
+        const cur = root.settings.values[opt.name];
+        let v;
+        switch (c.action) {
+        case "show":
+            root.setStatus("  " + opt.name + "=" + cur + root.settings.origin(opt.name), false);
+            return;
+        case "reset":
+            root.settings.reset(opt.name);
+            root.settingApplied(opt.name);
+            return;
+        case "switch":
+            v = c.value === "toggle" ? !cur : c.value;
+            break;
+        case "add": {
+            const r = Cmd.coerce(opt, String(cur + c.value));
+            if (r.error) {
+                root.setStatus(r.error, true);
+                return;
+            }
+            v = r.value;
+            break;
+        }
+        default:
+            v = c.value;
+        }
+        root.settings.set(opt.name, v);
+        root.settingApplied(opt.name);
+    }
+    // What changing a setting does to the open dialog — the live half of `:set`.
+    function settingApplied(name) {
+        const v = root.settings.values[name];
+        if (name === "tree") {
+            if (root.treeMode !== v)
+                root.toggleTree();
+        } else if (name === "tab") {
+            const i = root.tabIndexOf(v);
+            if (i >= 0)
+                root.switchTab(i);
+        } else if (name === "limit") {
+            debounce.restart();
+        } else if (name === "preview" && !v && root.focusPane === "preview") {
+            root.focusPane = "list";
+        }
+    }
+    function writeSettings() {
+        const err = root.settings.write();
+        if (err) {
+            root.setStatus(err, true);
+            return false;
+        }
+        root.setStatus("\"" + root.settings.path + "\" written", false);
+        return true;
+    }
 
     onVisibleChanged: if (visible) {
         query = "";
@@ -227,7 +510,16 @@ PanelWindow {
         llmOpen = false;
         closeLlmBackend();
         closeLlmResult();
-        previewFocused = false;
+        focusPane = "filter";
+        pendingG = false;
+        closeCmdline();
+        statusMsg = "";
+        // `:set` changes are for the dialog they were made in; reopening starts from the
+        // saved settings again.
+        settings.discard();
+        treeMode = settings.values.tree;
+        const startTab = tabIndexOf(settings.values.tab);
+        tabIndex = startTab < 0 ? 0 : startTab;
         input.forceActiveFocus();
         runQuery();
     }
@@ -383,7 +675,7 @@ PanelWindow {
             op: "list",
             query: q.length ? q : undefined,
             category: root.tab.categories.length ? root.tab.categories : undefined,
-            limit: 100,
+            limit: root.settings.values.limit,
             group_by: root.treeMode ? (root.tab.byHost ? "host" : "app") : undefined
         });
     }
@@ -992,6 +1284,362 @@ PanelWindow {
         root.rebuild();
     }
 
+    // Every key the dialog handles, in one function: `input` is the only item that ever has
+    // keyboard focus (see the keyboardFocus note at the top), and its Keys.onPressed just
+    // forwards here. Being a plain function also lets a headless probe drive it with
+    // synthetic events, without a keyboard grab or injecting keys into the desktop.
+    function handleKey(e) {
+        // The command line, once open, takes every key until it closes.
+        if (root.cmdOpen) {
+            root.cmdlineKey(e);
+            e.accepted = true;
+            return;
+        }
+        // vim: a message stays up until the next key
+        root.statusMsg = "";
+        if (root.actionsOpen) {
+            // action sub-list steals all input until closed
+            if (e.key === Qt.Key_Escape) {
+                root.closeActions();
+            } else if (e.key === Qt.Key_Down || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
+                root.actionsIndex = Math.min(root.actionsIndex + 1, root.actionsList.length - 1);
+            } else if (e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
+                root.actionsIndex = Math.max(root.actionsIndex - 1, 0);
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                const act = root.actionsList[root.actionsIndex];
+                if (act)
+                    root.runAction(act.id);
+            }
+            e.accepted = true;
+            return;
+        }
+        if (root.llmResultOpen) {
+            // llm result view: c/Enter copies the answer, i stores it as
+            // an entry, Esc dismisses (and drops it), j/k scroll.
+            const rf = llmResultFlick;
+            if (e.key === Qt.Key_Escape) {
+                root.closeLlmResult();
+            } else if (e.key === Qt.Key_C || e.key === Qt.Key_Y) {
+                root.copyLlmResult();
+            } else if (e.key === Qt.Key_I) {
+                root.insertLlmResult();
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                root.copyLlmResult();
+                root.closeLlmResult();
+                root.closeRequested();
+            } else if (e.key === Qt.Key_J || e.key === Qt.Key_Down) {
+                rf.contentY = Math.min(rf.contentY + 40, Math.max(0, rf.contentHeight - rf.height));
+            } else if (e.key === Qt.Key_K || e.key === Qt.Key_Up) {
+                rf.contentY = Math.max(rf.contentY - 40, 0);
+            } else if (e.key === Qt.Key_PageDown || (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier))) {
+                rf.contentY = Math.min(rf.contentY + rf.height * 0.9, Math.max(0, rf.contentHeight - rf.height));
+            } else if (e.key === Qt.Key_PageUp || (e.key === Qt.Key_U && (e.modifiers & Qt.ControlModifier))) {
+                rf.contentY = Math.max(rf.contentY - rf.height * 0.9, 0);
+            }
+            e.accepted = true;
+            return;
+        }
+        if (root.llmBackendOpen) {
+            // harness override sub-list — Enter fires the pending run
+            if (e.key === Qt.Key_Escape) {
+                root.closeLlmBackend();
+            } else if (e.key === Qt.Key_Down || e.key === Qt.Key_J || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
+                root.llmBackendIndex = Math.min(root.llmBackendIndex + 1, root.llmBackendList.length - 1);
+            } else if (e.key === Qt.Key_Up || e.key === Qt.Key_K || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
+                root.llmBackendIndex = Math.max(root.llmBackendIndex - 1, 0);
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                const b = root.llmBackendList[root.llmBackendIndex];
+                if (b)
+                    root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, b);
+            }
+            e.accepted = true;
+            return;
+        }
+        if (root.llmOpen) {
+            // llm prompt sub-list steals all input until closed
+            const p = root.llmList[root.llmIndex];
+            if (e.key === Qt.Key_Escape) {
+                root.closeLlm();
+            } else if (e.key === Qt.Key_Down || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
+                root.llmIndex = Math.min(root.llmIndex + 1, root.llmList.length - 1);
+            } else if (e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
+                root.llmIndex = Math.max(root.llmIndex - 1, 0);
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                if (p && !root.guardUnavailable(p))
+                    root.runLlm(p.id, p.label, "", null);
+            } else if (e.key === Qt.Key_T) {
+                // background tmux session — the answer lands in the
+                // session, not here
+                if (p && root.features.llm.tmux && !root.guardUnavailable(p))
+                    root.runLlm(p.id, p.label, "tmux", null);
+            } else if (e.key === Qt.Key_H) {
+                // No picker when the backend override is off: the prompt runs
+                // on the backend it configures, and nothing else is offered.
+                if (p && root.features.llm.backend_picker)
+                    root.openLlmBackend(p.id, p.label, "");
+            }
+            e.accepted = true;
+            return;
+        }
+        if (root.pinDurationOpen) {
+            if (e.key === Qt.Key_Escape) {
+                root.pinDurationOpen = false;
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                const secs = root.parseDurationSecs(root.pinDurationBuf);
+                if (secs !== null) {
+                    root.action({
+                        op: "pin",
+                        id: root.pinDurationFor,
+                        pin_mode: "until",
+                        expires_at: Math.floor(Date.now() / 1000) + secs
+                    });
+                    root.pinDurationOpen = false;
+                }
+            } else if (e.key === Qt.Key_Backspace) {
+                root.pinDurationBuf = root.pinDurationBuf.slice(0, -1);
+            } else if (e.text && e.text.length) {
+                root.pinDurationBuf += e.text;
+            }
+            e.accepted = true;
+            return;
+        }
+        if (root.pinPickerOpen) {
+            if (e.key === Qt.Key_Escape) {
+                root.pinPickerOpen = false;
+            } else if (e.key === Qt.Key_Down || e.key === Qt.Key_J) {
+                root.pinPickerIndex = Math.min(root.pinPickerIndex + 1, root.pinModes.length - 1);
+            } else if (e.key === Qt.Key_Up || e.key === Qt.Key_K) {
+                root.pinPickerIndex = Math.max(root.pinPickerIndex - 1, 0);
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                const mode = root.pinModes[root.pinPickerIndex];
+                root.pinPickerOpen = false;
+                if (mode === "until") {
+                    root.pinDurationFor = root.pinPickerFor.id;
+                    root.pinDurationBuf = "";
+                    root.pinDurationOpen = true;
+                } else {
+                    root.action({
+                        op: "pin",
+                        id: root.pinPickerFor.id,
+                        pin_mode: mode
+                    });
+                }
+            }
+            e.accepted = true;
+            return;
+        }
+        if (root.bulkConfirmOpen) {
+            if (e.key === Qt.Key_Y || e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                root.action({
+                    op: "delete",
+                    ids: root.bulkConfirmIds
+                });
+                root.bulkMode = false;
+                root.bulkSelected = {};
+            }
+            root.bulkConfirmOpen = false;
+            e.accepted = true;
+            return;
+        }
+        if (root.bulkMode) {
+            if (e.key === Qt.Key_Escape) {
+                root.bulkMode = false;
+                root.bulkSelected = {};
+            } else if (e.key === Qt.Key_Space) {
+                const item = root.results[list.currentIndex];
+                if (item && item.kind === "clip") {
+                    const sel = Object.assign({}, root.bulkSelected);
+                    if (sel[item.id])
+                        delete sel[item.id];
+                    else
+                        sel[item.id] = true;
+                    root.bulkSelected = sel;
+                }
+            } else if (e.key === Qt.Key_A && (e.modifiers & Qt.ShiftModifier)) {
+                root.bulkSelected = {};
+            } else if (e.key === Qt.Key_A) {
+                const sel = {};
+                for (const r of root.results)
+                    if (r.kind === "clip")
+                        sel[r.id] = true;
+                root.bulkSelected = sel;
+            } else if (e.key === Qt.Key_Down || e.key === Qt.Key_Up) {
+                list.currentIndex = root.nextSelectable(list.currentIndex, e.key === Qt.Key_Down ? 1 : -1);
+            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                const ids = Object.keys(root.bulkSelected).map(Number);
+                if (ids.length) {
+                    root.bulkConfirmIds = ids;
+                    root.bulkConfirmOpen = true;
+                }
+            }
+            e.accepted = true;
+            return;
+        }
+        if (e.key === Qt.Key_Escape) {
+            root.closeRequested();
+            e.accepted = true;
+            return;
+        }
+        // Tab / Shift-Tab cycle filter -> list -> preview (the preview only when it's shown).
+        if ((e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
+            root.cycleFocus(e.key === Qt.Key_Backtab || (e.modifiers & Qt.ShiftModifier) ? -1 : 1);
+            e.accepted = true;
+            return;
+        }
+        // `:` opens the command line, as in vim — from the list, the preview, or an empty
+        // search field. Mid-search it is just a character (`foo:bar` still searches).
+        if (e.text === ":" && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier)) && (root.focusPane !== "filter" || input.text === "")) {
+            root.openCmdline();
+            e.accepted = true;
+            return;
+        }
+        if (root.focusPane === "preview") {
+            // preview has focus: j/k/PgUp/PgDn/^d/^u/g/G scroll the flickable and nothing
+            // else fires — list-mutating keys only act on the list.
+            const fl = previewFlick;
+            const page = fl.height * 0.9;
+            if (e.key === Qt.Key_J || e.key === Qt.Key_Down) {
+                fl.contentY = Math.min(fl.contentY + 40, Math.max(0, fl.contentHeight - fl.height));
+            } else if (e.key === Qt.Key_K || e.key === Qt.Key_Up) {
+                fl.contentY = Math.max(fl.contentY - 40, 0);
+            } else if (e.key === Qt.Key_PageDown || (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier))) {
+                fl.contentY = Math.min(fl.contentY + page, Math.max(0, fl.contentHeight - fl.height));
+            } else if (e.key === Qt.Key_PageUp || (e.key === Qt.Key_U && (e.modifiers & Qt.ControlModifier))) {
+                fl.contentY = Math.max(fl.contentY - page, 0);
+            } else if (e.key === Qt.Key_G && (e.modifiers & Qt.ShiftModifier)) {
+                fl.contentY = Math.max(0, fl.contentHeight - fl.height);
+            } else if (e.key === Qt.Key_G) {
+                fl.contentY = 0;
+            } else if (e.key === Qt.Key_Slash) {
+                root.focusPane = "filter";
+            }
+            e.accepted = true;
+            return;
+        }
+        // ---- list focus: vim keys. Only here, so they never eat a letter typed into the
+        // search field. `gg` is two presses; anything in between cancels the pending `g`.
+        const wasPendingG = root.pendingG;
+        root.pendingG = false;
+        const bare = !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier));
+        if (root.focusPane === "list" && bare) {
+            if (e.key === Qt.Key_G && (e.modifiers & Qt.ShiftModifier)) {
+                list.currentIndex = root.results.length - 1;
+                e.accepted = true;
+                return;
+            } else if (e.key === Qt.Key_G) {
+                if (wasPendingG)
+                    list.currentIndex = root.results.length ? 0 : -1;
+                else
+                    root.pendingG = true;
+                e.accepted = true;
+                return;
+            } else if (e.key === Qt.Key_J) {
+                list.currentIndex = root.nextSelectable(list.currentIndex, 1);
+                e.accepted = true;
+                return;
+            } else if (e.key === Qt.Key_K) {
+                list.currentIndex = root.nextSelectable(list.currentIndex, -1);
+                e.accepted = true;
+                return;
+            } else if (e.key === Qt.Key_Slash || e.key === Qt.Key_I) {
+                root.focusPane = "filter";
+                e.accepted = true;
+                return;
+            }
+        }
+        if (root.focusPane === "list" && e.key === Qt.Key_U && (e.modifiers & Qt.ControlModifier)) {
+            // ^d is delete (as before); ^u has no other meaning in the list, so it pages
+            list.currentIndex = root.nextSelectable(list.currentIndex, -10);
+            e.accepted = true;
+            return;
+        }
+        if (e.key === Qt.Key_Down || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
+            list.currentIndex = root.nextSelectable(list.currentIndex, 1);
+            e.accepted = true;
+        } else if (e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier) && !(e.modifiers & Qt.AltModifier))) {
+            list.currentIndex = root.nextSelectable(list.currentIndex, -1);
+            e.accepted = true;
+        } else if (e.key === Qt.Key_PageDown) {
+            list.currentIndex = root.nextSelectable(list.currentIndex, 10);
+            e.accepted = true;
+        } else if (e.key === Qt.Key_PageUp) {
+            list.currentIndex = root.nextSelectable(list.currentIndex, -10);
+            e.accepted = true;
+        } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+            root.copyItem(root.results[list.currentIndex]);
+            e.accepted = true;
+        } else if ((e.modifiers & Qt.AltModifier) && e.key === Qt.Key_BracketRight) {
+            root.switchTab((root.tabIndex + 1) % root.tabs.length);
+            e.accepted = true;
+        } else if ((e.modifiers & Qt.AltModifier) && e.key === Qt.Key_BracketLeft) {
+            root.switchTab((root.tabIndex + root.tabs.length - 1) % root.tabs.length);
+            e.accepted = true;
+        } else if ((e.modifiers & Qt.AltModifier) && e.key >= Qt.Key_1 && e.key <= Qt.Key_9) {
+            root.switchTab(e.key - Qt.Key_1);
+            e.accepted = true;
+        } else if (root.treeMode && e.key === Qt.Key_H && (e.modifiers & Qt.AltModifier)) {
+            root.collapseOrUp();
+            e.accepted = true;
+        } else if (root.treeMode && e.key === Qt.Key_L && (e.modifiers & Qt.AltModifier)) {
+            root.expandOrInto();
+            e.accepted = true;
+        } else if (e.key === Qt.Key_R && (e.modifiers & Qt.AltModifier)) {
+            root.expandAll();
+            e.accepted = true;
+        } else if (e.key === Qt.Key_M && (e.modifiers & Qt.AltModifier)) {
+            root.collapseAll();
+            e.accepted = true;
+        } else if (e.key === Qt.Key_T && (e.modifiers & Qt.ControlModifier)) {
+            root.toggleTree();
+            e.accepted = true;
+        } else if (e.key === Qt.Key_X && (e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier)) {
+            root.bulkMode = !root.bulkMode;
+            if (!root.bulkMode)
+                root.bulkSelected = {};
+            e.accepted = true;
+        } else if (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier)) {
+            const item = root.results[list.currentIndex];
+            if (item && item.kind === "clip" && item.app_class)
+                root.action({
+                    op: "delete",
+                    app: item.app_class
+                });
+            e.accepted = true;
+        } else if (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier)) {
+            const item = root.results[list.currentIndex];
+            if (item && item.kind === "clip")
+                // The daemon's delete op takes `ids` (a list); a bare `id` is
+                // read as "no filter" and refused.
+                root.action({
+                    op: "delete",
+                    ids: [item.id]
+                });
+            e.accepted = true;
+        } else if (e.key === Qt.Key_P && (e.modifiers & Qt.AltModifier)) {
+            const item = root.results[list.currentIndex];
+            if (root.features.pinning && item && item.kind === "clip") {
+                root.pinPickerFor = item;
+                root.pinPickerIndex = Math.max(0, root.pinModes.indexOf(item.pin_mode || "none"));
+                root.pinPickerOpen = true;
+            }
+            e.accepted = true;
+        } else if (e.key === Qt.Key_A && (e.modifiers & Qt.ControlModifier)) {
+            const item = root.results[list.currentIndex];
+            if (root.features.actions && item && item.kind === "clip")
+                root.openActions(item.id);
+            e.accepted = true;
+        } else if (e.key === Qt.Key_L && (e.modifiers & Qt.ControlModifier)) {
+            const item = root.results[list.currentIndex];
+            if (root.llmEnabled && item && item.kind === "clip")
+                root.openLlm(item.id);
+            e.accepted = true;
+        } else if (root.focusPane === "list") {
+            // Anything else in the list is swallowed: a stray letter mustn't type into a
+            // search field that doesn't have (logical) focus.
+            e.accepted = true;
+        }
+    }
+
     // ---- click-away to close ----
     Rectangle {
         anchors.fill: parent
@@ -1133,301 +1781,10 @@ PanelWindow {
                         root.query = text;
                         debounce.restart();
                     }
-                    Keys.onPressed: function (e) {
-                        if (root.actionsOpen) {
-                            // action sub-list steals all input until closed
-                            if (e.key === Qt.Key_Escape) {
-                                root.closeActions();
-                            } else if (e.key === Qt.Key_Down || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
-                                root.actionsIndex = Math.min(root.actionsIndex + 1, root.actionsList.length - 1);
-                            } else if (e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
-                                root.actionsIndex = Math.max(root.actionsIndex - 1, 0);
-                            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                const act = root.actionsList[root.actionsIndex];
-                                if (act)
-                                    root.runAction(act.id);
-                            }
-                            e.accepted = true;
-                            return;
-                        }
-                        if (root.llmResultOpen) {
-                            // llm result view: c/Enter copies the answer, i stores it as
-                            // an entry, Esc dismisses (and drops it), j/k scroll.
-                            const rf = llmResultFlick;
-                            if (e.key === Qt.Key_Escape) {
-                                root.closeLlmResult();
-                            } else if (e.key === Qt.Key_C || e.key === Qt.Key_Y) {
-                                root.copyLlmResult();
-                            } else if (e.key === Qt.Key_I) {
-                                root.insertLlmResult();
-                            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                root.copyLlmResult();
-                                root.closeLlmResult();
-                                root.closeRequested();
-                            } else if (e.key === Qt.Key_J || e.key === Qt.Key_Down) {
-                                rf.contentY = Math.min(rf.contentY + 40, Math.max(0, rf.contentHeight - rf.height));
-                            } else if (e.key === Qt.Key_K || e.key === Qt.Key_Up) {
-                                rf.contentY = Math.max(rf.contentY - 40, 0);
-                            } else if (e.key === Qt.Key_PageDown || (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier))) {
-                                rf.contentY = Math.min(rf.contentY + rf.height * 0.9, Math.max(0, rf.contentHeight - rf.height));
-                            } else if (e.key === Qt.Key_PageUp || (e.key === Qt.Key_U && (e.modifiers & Qt.ControlModifier))) {
-                                rf.contentY = Math.max(rf.contentY - rf.height * 0.9, 0);
-                            }
-                            e.accepted = true;
-                            return;
-                        }
-                        if (root.llmBackendOpen) {
-                            // harness override sub-list — Enter fires the pending run
-                            if (e.key === Qt.Key_Escape) {
-                                root.closeLlmBackend();
-                            } else if (e.key === Qt.Key_Down || e.key === Qt.Key_J || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmBackendIndex = Math.min(root.llmBackendIndex + 1, root.llmBackendList.length - 1);
-                            } else if (e.key === Qt.Key_Up || e.key === Qt.Key_K || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmBackendIndex = Math.max(root.llmBackendIndex - 1, 0);
-                            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                const b = root.llmBackendList[root.llmBackendIndex];
-                                if (b)
-                                    root.runLlm(root.llmPendingPrompt, root.llmPendingLabel, root.llmPendingMode, b);
-                            }
-                            e.accepted = true;
-                            return;
-                        }
-                        if (root.llmOpen) {
-                            // llm prompt sub-list steals all input until closed
-                            const p = root.llmList[root.llmIndex];
-                            if (e.key === Qt.Key_Escape) {
-                                root.closeLlm();
-                            } else if (e.key === Qt.Key_Down || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmIndex = Math.min(root.llmIndex + 1, root.llmList.length - 1);
-                            } else if (e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier))) {
-                                root.llmIndex = Math.max(root.llmIndex - 1, 0);
-                            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                if (p && !root.guardUnavailable(p))
-                                    root.runLlm(p.id, p.label, "", null);
-                            } else if (e.key === Qt.Key_T) {
-                                // background tmux session — the answer lands in the
-                                // session, not here
-                                if (p && root.features.llm.tmux && !root.guardUnavailable(p))
-                                    root.runLlm(p.id, p.label, "tmux", null);
-                            } else if (e.key === Qt.Key_H) {
-                                // No picker when the backend override is off: the prompt runs
-                                // on the backend it configures, and nothing else is offered.
-                                if (p && root.features.llm.backend_picker)
-                                    root.openLlmBackend(p.id, p.label, "");
-                            }
-                            e.accepted = true;
-                            return;
-                        }
-                        if (root.pinDurationOpen) {
-                            if (e.key === Qt.Key_Escape) {
-                                root.pinDurationOpen = false;
-                            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                const secs = root.parseDurationSecs(root.pinDurationBuf);
-                                if (secs !== null) {
-                                    root.action({
-                                        op: "pin",
-                                        id: root.pinDurationFor,
-                                        pin_mode: "until",
-                                        expires_at: Math.floor(Date.now() / 1000) + secs
-                                    });
-                                    root.pinDurationOpen = false;
-                                }
-                            } else if (e.key === Qt.Key_Backspace) {
-                                root.pinDurationBuf = root.pinDurationBuf.slice(0, -1);
-                            } else if (e.text && e.text.length) {
-                                root.pinDurationBuf += e.text;
-                            }
-                            e.accepted = true;
-                            return;
-                        }
-                        if (root.pinPickerOpen) {
-                            if (e.key === Qt.Key_Escape) {
-                                root.pinPickerOpen = false;
-                            } else if (e.key === Qt.Key_Down || e.key === Qt.Key_J) {
-                                root.pinPickerIndex = Math.min(root.pinPickerIndex + 1, root.pinModes.length - 1);
-                            } else if (e.key === Qt.Key_Up || e.key === Qt.Key_K) {
-                                root.pinPickerIndex = Math.max(root.pinPickerIndex - 1, 0);
-                            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                const mode = root.pinModes[root.pinPickerIndex];
-                                root.pinPickerOpen = false;
-                                if (mode === "until") {
-                                    root.pinDurationFor = root.pinPickerFor.id;
-                                    root.pinDurationBuf = "";
-                                    root.pinDurationOpen = true;
-                                } else {
-                                    root.action({
-                                        op: "pin",
-                                        id: root.pinPickerFor.id,
-                                        pin_mode: mode
-                                    });
-                                }
-                            }
-                            e.accepted = true;
-                            return;
-                        }
-                        if (root.bulkConfirmOpen) {
-                            if (e.key === Qt.Key_Y || e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                root.action({
-                                    op: "delete",
-                                    ids: root.bulkConfirmIds
-                                });
-                                root.bulkMode = false;
-                                root.bulkSelected = {};
-                            }
-                            root.bulkConfirmOpen = false;
-                            e.accepted = true;
-                            return;
-                        }
-                        if (root.bulkMode) {
-                            if (e.key === Qt.Key_Escape) {
-                                root.bulkMode = false;
-                                root.bulkSelected = {};
-                            } else if (e.key === Qt.Key_Space) {
-                                const item = root.results[list.currentIndex];
-                                if (item && item.kind === "clip") {
-                                    const sel = Object.assign({}, root.bulkSelected);
-                                    if (sel[item.id])
-                                        delete sel[item.id];
-                                    else
-                                        sel[item.id] = true;
-                                    root.bulkSelected = sel;
-                                }
-                            } else if (e.key === Qt.Key_A && (e.modifiers & Qt.ShiftModifier)) {
-                                root.bulkSelected = {};
-                            } else if (e.key === Qt.Key_A) {
-                                const sel = {};
-                                for (const r of root.results)
-                                    if (r.kind === "clip")
-                                        sel[r.id] = true;
-                                root.bulkSelected = sel;
-                            } else if (e.key === Qt.Key_Down || e.key === Qt.Key_Up) {
-                                list.currentIndex = root.nextSelectable(list.currentIndex, e.key === Qt.Key_Down ? 1 : -1);
-                            } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                                const ids = Object.keys(root.bulkSelected).map(Number);
-                                if (ids.length) {
-                                    root.bulkConfirmIds = ids;
-                                    root.bulkConfirmOpen = true;
-                                }
-                            }
-                            e.accepted = true;
-                            return;
-                        }
-                        if (e.key === Qt.Key_Escape) {
-                            root.closeRequested();
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_Tab) {
-                            root.previewFocused = !root.previewFocused;
-                            e.accepted = true;
-                        } else if (root.previewFocused) {
-                            // preview has focus: j/k/PgUp/PgDn/^d/^u scroll the flickable
-                            const fl = previewFlick;
-                            const page = fl.height * 0.9;
-                            if (e.key === Qt.Key_J || e.key === Qt.Key_Down) {
-                                fl.contentY = Math.min(fl.contentY + 40, Math.max(0, fl.contentHeight - fl.height));
-                            } else if (e.key === Qt.Key_K || e.key === Qt.Key_Up) {
-                                fl.contentY = Math.max(fl.contentY - 40, 0);
-                            } else if (e.key === Qt.Key_PageDown || (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier))) {
-                                fl.contentY = Math.min(fl.contentY + page, Math.max(0, fl.contentHeight - fl.height));
-                            } else if (e.key === Qt.Key_PageUp || (e.key === Qt.Key_U && (e.modifiers & Qt.ControlModifier))) {
-                                fl.contentY = Math.max(fl.contentY - page, 0);
-                            } else if (e.key === Qt.Key_G && (e.modifiers & Qt.ShiftModifier)) {
-                                fl.contentY = Math.max(0, fl.contentHeight - fl.height);
-                            } else if (e.key === Qt.Key_G) {
-                                fl.contentY = 0;
-                            }
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_Down || (e.key === Qt.Key_N && (e.modifiers & Qt.ControlModifier))) {
-                            list.currentIndex = root.nextSelectable(list.currentIndex, 1);
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_Up || (e.key === Qt.Key_P && (e.modifiers & Qt.ControlModifier) && !(e.modifiers & Qt.AltModifier))) {
-                            list.currentIndex = root.nextSelectable(list.currentIndex, -1);
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
-                            const item = root.results[list.currentIndex];
-                            if (item && item.kind === "clip") {
-                                root.action({
-                                    op: "copy",
-                                    id: item.id
-                                });
-                                root.closeRequested();
-                            } else if (item && item.kind === "register") {
-                                // no id to copy by — the text goes straight to the clipboard
-                                root.action({
-                                    op: "copy_text",
-                                    text: item.content
-                                });
-                                root.closeRequested();
-                            }
-                            e.accepted = true;
-                        } else if ((e.modifiers & Qt.AltModifier) && e.key === Qt.Key_BracketRight) {
-                            root.switchTab((root.tabIndex + 1) % root.tabs.length);
-                            e.accepted = true;
-                        } else if ((e.modifiers & Qt.AltModifier) && e.key === Qt.Key_BracketLeft) {
-                            root.switchTab((root.tabIndex + root.tabs.length - 1) % root.tabs.length);
-                            e.accepted = true;
-                        } else if ((e.modifiers & Qt.AltModifier) && e.key >= Qt.Key_1 && e.key <= Qt.Key_9) {
-                            root.switchTab(e.key - Qt.Key_1);
-                            e.accepted = true;
-                        } else if (root.treeMode && e.key === Qt.Key_H && (e.modifiers & Qt.AltModifier)) {
-                            root.collapseOrUp();
-                            e.accepted = true;
-                        } else if (root.treeMode && e.key === Qt.Key_L && (e.modifiers & Qt.AltModifier)) {
-                            root.expandOrInto();
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_R && (e.modifiers & Qt.AltModifier)) {
-                            root.expandAll();
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_M && (e.modifiers & Qt.AltModifier)) {
-                            root.collapseAll();
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_T && (e.modifiers & Qt.ControlModifier)) {
-                            root.treeMode = !root.treeMode;
-                            root.collapsed = {};
-                            debounce.restart();
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_X && (e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier)) {
-                            root.bulkMode = !root.bulkMode;
-                            if (!root.bulkMode)
-                                root.bulkSelected = {};
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier)) {
-                            const item = root.results[list.currentIndex];
-                            if (item && item.kind === "clip" && item.app_class)
-                                root.action({
-                                    op: "delete",
-                                    app: item.app_class
-                                });
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier)) {
-                            const item = root.results[list.currentIndex];
-                            if (item && item.kind === "clip")
-                                // The daemon's delete op takes `ids` (a list); a bare `id` is
-                                // read as "no filter" and refused.
-                                root.action({
-                                    op: "delete",
-                                    ids: [item.id]
-                                });
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_P && (e.modifiers & Qt.AltModifier)) {
-                            const item = root.results[list.currentIndex];
-                            if (root.features.pinning && item && item.kind === "clip") {
-                                root.pinPickerFor = item;
-                                root.pinPickerIndex = Math.max(0, root.pinModes.indexOf(item.pin_mode || "none"));
-                                root.pinPickerOpen = true;
-                            }
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_A && (e.modifiers & Qt.ControlModifier)) {
-                            const item = root.results[list.currentIndex];
-                            if (root.features.actions && item && item.kind === "clip")
-                                root.openActions(item.id);
-                            e.accepted = true;
-                        } else if (e.key === Qt.Key_L && (e.modifiers & Qt.ControlModifier)) {
-                            const item = root.results[list.currentIndex];
-                            if (root.llmEnabled && item && item.kind === "clip")
-                                root.openLlm(item.id);
-                            e.accepted = true;
-                        }
-                    }
+                    // Keyboard focus stays here whatever the pane; the caret shows only when
+                    // typing would actually search.
+                    cursorVisible: root.focusPane === "filter" && !root.cmdOpen
+                    Keys.onPressed: e => root.handleKey(e)
                 }
             }
 
@@ -1490,12 +1847,12 @@ PanelWindow {
 
             Row {
                 width: parent.width
-                height: parent.height - header.height - tabBar.height - 2 * theme.pad
+                height: parent.height - header.height - tabBar.height - statusBar.height - 3 * theme.pad
                 spacing: theme.pad
 
                 ListView {
                     id: list
-                    width: parent.width * 0.58 - theme.pad / 2
+                    width: root.settings.values.preview ? parent.width * 0.58 - theme.pad / 2 : parent.width
                     height: parent.height
                     clip: true
                     model: root.results
@@ -1692,12 +2049,8 @@ PanelWindow {
                                         root.expandOrInto();
                                     else
                                         root.collapseOrUp();
-                                } else if (modelData.kind === "clip") {
-                                    root.action({
-                                        op: "copy",
-                                        id: modelData.id
-                                    });
-                                    root.closeRequested();
+                                } else {
+                                    root.copyItem(modelData);
                                 }
                             }
                         }
@@ -1707,12 +2060,13 @@ PanelWindow {
                 // ---- preview pane ----
                 Rectangle {
                     id: previewPane
+                    visible: root.settings.values.preview
                     width: parent.width * 0.42 - theme.pad / 2
                     height: parent.height
                     radius: theme.radius
                     color: Qt.rgba(theme.surface.r, theme.surface.g, theme.surface.b, 0.4)
                     clip: true
-                    border.width: root.previewFocused ? 1 : 0
+                    border.width: root.focusPane === "preview" ? 1 : 0
                     border.color: theme.accent
 
                     readonly property var entry: (root.previewEntry && root.previewForId === root.selectedId) ? root.previewEntry : null
@@ -1852,6 +2206,53 @@ PanelWindow {
                             }
                         }
                     }
+                }
+            }
+
+            // Status line: the `:` command line while it's open, else the last message, else
+            // a hint for the focused pane. Right side: the pane, and [+] for unsaved `:set`s.
+            Rectangle {
+                id: statusBar
+                width: parent.width
+                height: theme.fontSize + 12
+                radius: theme.radius
+                color: Qt.rgba(theme.surface.r, theme.surface.g, theme.surface.b, root.cmdOpen ? 0.7 : 0.35)
+
+                Text {
+                    id: statusMode
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: (root.settings.dirty ? "[+]  " : "") + (root.bulkMode ? "-- BULK --" : "-- " + root.focusPane.toUpperCase() + " --")
+                    color: root.focusPane === "filter" ? theme.subtext : theme.accent
+                    font.family: theme.fontMono
+                    font.pixelSize: theme.fontSize - 3
+                }
+
+                Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 10
+                    anchors.right: statusMode.left
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    elide: root.cmdOpen ? Text.ElideLeft : Text.ElideRight
+                    text: {
+                        if (root.cmdOpen)
+                            return ":" + root.cmdBuf + "\u258f";
+                        if (root.statusMsg.length)
+                            return root.statusMsg;
+                        switch (root.focusPane) {
+                        case "list":
+                            return "j/k move  ·  gg/G  ·  Enter copy  ·  / search  ·  Tab " + (root.settings.values.preview ? "preview" : "filter") + "  ·  : command";
+                        case "preview":
+                            return "j/k scroll  ·  ^d/^u page  ·  g/G  ·  / search  ·  Tab filter  ·  : command";
+                        default:
+                            return "Tab list  ·  : command (empty search)  ·  :help";
+                        }
+                    }
+                    color: root.cmdOpen ? theme.fg : (root.statusMsg.length && root.statusError ? root.urgentColor : theme.subtext)
+                    font.family: theme.fontMono
+                    font.pixelSize: theme.fontSize - (root.cmdOpen ? 1 : 3)
                 }
             }
         }
