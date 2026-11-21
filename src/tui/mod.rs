@@ -284,6 +284,9 @@ struct App {
     theme: Theme,
     highlighter: Highlighter,
     image_preview: ImagePreview,
+    /// clipborg's icon for the tab row; `None` without a graphics protocol or when
+    /// `[tui] brand_icon = false`.
+    brand_icon: Option<ratatui_image::protocol::StatefulProtocol>,
     /// (entry id, cached render) — `None` or a mismatched id means "needs rebuilding".
     preview: Option<(i64, PreviewCache)>,
 }
@@ -779,8 +782,12 @@ fn run_app(
         theme: Theme::load(&config.theme),
         highlighter: Highlighter::load(),
         image_preview: ImagePreview::new(),
+        brand_icon: None,
         preview: None,
     };
+    if config.tui.brand_icon {
+        app.brand_icon = app.image_preview.brand_icon();
+    }
     app.reload(conn)?;
 
     loop {
@@ -1896,7 +1903,19 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(chunks[1]);
 
-    draw_tabs(f, chunks[0], app);
+    // clipborg's icon at the head of the tab row, when the terminal can draw one.
+    let tabs_area = match app.brand_icon.as_mut() {
+        Some(proto) if chunks[0].width > 4 => {
+            let [icon, rest] = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(3), Constraint::Min(0)])
+                .areas(chunks[0]);
+            f.render_stateful_widget(StatefulImage::default(), icon, proto);
+            rest
+        }
+        _ => chunks[0],
+    };
+    draw_tabs(f, tabs_area, app);
     draw_list(f, body[0], app);
     draw_detail(f, body[1], app);
     draw_input_or_status(f, chunks[2], app);

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=clipborg TUI
+GenericName=Clipboard History
+Comment=Browse and search clipboard history in the terminal
+# Started without a terminal (e.g. by a launcher that ignores Terminal=true), `clipborg tui`
+# opens one itself: [terminal] in config.toml, then $TERMINAL, then ghostty.
+Exec=clipborg tui
+Icon=clipborg
+Terminal=true
+Categories=Utility;ConsoleOnly;
+Keywords=clipboard;history;paste;copy;tui;terminal;

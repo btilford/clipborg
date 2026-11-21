@@ -36,6 +36,8 @@ pub struct Tokens {
     /// What shows through a translucent frame. Not a Theme.qml token: the QML dialog gets blur
     /// from a compositor rule instead. Only matters when `surface_opacity < 1`.
     pub backdrop: Backdrop,
+    /// The header icon: a variant name from `icons::names()`, or `"none"`.
+    pub icon: String,
 }
 
 /// The window backdrop behind a translucent frame — GPUI's `WindowBackgroundAppearance`,
@@ -93,6 +95,7 @@ impl Default for Tokens {
             font_mono: "monospace".into(),
             anim_med: 200,
             backdrop: Backdrop::Blur,
+            icon: crate::icons::DEFAULT.into(),
         }
     }
 }
@@ -115,6 +118,7 @@ pub struct TokenOverrides {
     pub font_mono: Option<String>,
     pub anim_med: Option<u32>,
     pub backdrop: Option<Backdrop>,
+    pub icon: Option<String>,
 }
 
 /// `[wallust]` in gui.toml.
@@ -287,6 +291,11 @@ impl GuiConfig {
         }
         if let Some(v) = o.backdrop {
             t.backdrop = v;
+        }
+        // An unknown name (a typo, or a variant from a newer build) keeps the default rather
+        // than leaving the header empty.
+        if let Some(v) = o.icon.as_ref().filter(|v| crate::icons::is_known(v)) {
+            t.icon = v.clone();
         }
         t
     }

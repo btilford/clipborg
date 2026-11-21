@@ -1963,6 +1963,11 @@ impl Render for Popup {
             .pb(px(8.))
             .border_b_1()
             .border_color(accent)
+            // The app icon, immediately left of the wordmark — the QML dialog's `brandIcon` slot.
+            .children(
+                crate::icons::image(&t.icon, t.accent)
+                    .map(|i| img(i).size(px(t.font_size + 9.)).flex_none()),
+            )
             .child(
                 div()
                     .text_color(accent)

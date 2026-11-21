@@ -74,6 +74,7 @@ pub enum SetAction {
 /// `:set` names. Each field's own label works too (`font size` aside — it has a space), so
 /// what the settings panel shows and what `:set` takes are the same words.
 const OPTION_NAMES: &[(&str, Field)] = &[
+    ("icon", Field::Icon),
     ("opacity", Field::Opacity),
     ("op", Field::Opacity),
     ("backdrop", Field::Backdrop),

@@ -56,3 +56,6 @@ __pycache__/
 *.jpg
 *.jpeg
 *.webp
+# …except the app icon, which is a shipped asset (the GUI embeds one size with include_bytes!,
+# so leaving it out breaks the build). Curated, small, and changed by hand, never by a render.
+!assets/icons/**/*.png

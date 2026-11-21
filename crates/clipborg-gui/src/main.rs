@@ -3,6 +3,7 @@
 //! to dismiss it. Talks to the daemon only over `clipborg.sock`.
 
 mod command;
+mod icons;
 mod instance;
 mod keymap;
 mod model;

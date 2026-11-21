@@ -20,6 +20,7 @@ use crate::theme::{Backdrop, GuiConfig, Tokens};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
+    Icon,
     Opacity,
     Backdrop,
     FontSize,
@@ -39,7 +40,8 @@ pub enum Field {
     PinAccent,
 }
 
-pub const FIELDS: [Field; 17] = [
+pub const FIELDS: [Field; 18] = [
+    Field::Icon,
     Field::Opacity,
     Field::Backdrop,
     Field::FontSize,
@@ -73,6 +75,7 @@ pub enum Kind {
 impl Field {
     pub fn label(self) -> &'static str {
         match self {
+            Field::Icon => "icon",
             Field::Opacity => "opacity",
             Field::Backdrop => "backdrop",
             Field::FontSize => "font size",
@@ -145,6 +148,7 @@ impl Field {
     pub fn is_set(self, cfg: &GuiConfig) -> bool {
         let (t, w) = (&cfg.theme, &cfg.wallust);
         match self {
+            Field::Icon => t.icon.is_some(),
             Field::Opacity => t.surface_opacity.is_some(),
             Field::Backdrop => t.backdrop.is_some(),
             Field::FontSize => t.font_size.is_some(),
@@ -174,6 +178,7 @@ impl Field {
         };
         let wallust_on = cfg.wallust_source().is_some();
         match self {
+            Field::Icon => tokens.icon.clone(),
             Field::Opacity => format!("{:.2}", tokens.surface_opacity),
             Field::Backdrop => {
                 let b = tokens.backdrop.name();
@@ -229,6 +234,7 @@ impl Field {
             None => String::new(),
         };
         match self {
+            Field::Icon => tokens.icon.clone(),
             Field::Opacity => format!("{:.2}", tokens.surface_opacity),
             Field::Backdrop => tokens.backdrop.name().to_string(),
             Field::FontSize => format!("{}", tokens.font_size),
@@ -276,6 +282,14 @@ impl Field {
             }
         };
         match self {
+            Field::Icon => {
+                let v = text.to_ascii_lowercase();
+                if !crate::icons::is_known(&v) {
+                    let all: Vec<&str> = crate::icons::names().collect();
+                    return Err(format!("icon: one of {}", all.join(", ")));
+                }
+                cfg.theme.icon = Some(v);
+            }
             Field::Opacity => cfg.theme.surface_opacity = Some(num(OPACITY.0, OPACITY.1)?),
             Field::FontSize => cfg.theme.font_size = Some(num(8.0, 32.0)?),
             Field::Radius => cfg.theme.radius = Some(num(0.0, 32.0)?),
@@ -308,6 +322,11 @@ impl Field {
         let d = dir as f32;
         let (t, w) = (&mut cfg.theme, &mut cfg.wallust);
         match self {
+            Field::Icon => {
+                let all: Vec<&str> = crate::icons::names().collect();
+                let i = all.iter().position(|n| *n == tokens.icon).unwrap_or(0) as i32;
+                t.icon = Some(all[(i + dir).rem_euclid(all.len() as i32) as usize].to_string());
+            }
             Field::Opacity => {
                 let v = ((tokens.surface_opacity + 0.02 * d).clamp(OPACITY.0, OPACITY.1) * 100.0)
                     .round()
@@ -335,6 +354,7 @@ impl Field {
     pub fn reset(self, cfg: &mut GuiConfig) {
         let (t, w) = (&mut cfg.theme, &mut cfg.wallust);
         match self {
+            Field::Icon => t.icon = None,
             Field::Opacity => t.surface_opacity = None,
             Field::Backdrop => t.backdrop = None,
             Field::FontSize => t.font_size = None,
@@ -424,6 +444,7 @@ pub fn write(cfg: &GuiConfig, existing: &str) -> Result<String> {
         .context("gui.toml doesn't parse; not overwriting it")?;
     let o = &cfg.theme;
     let t = table(&mut doc, "theme");
+    put_str(t, "icon", o.icon.as_deref());
     put_f32(t, "surface_opacity", o.surface_opacity);
     put_str(t, "backdrop", o.backdrop.map(Backdrop::name));
     put_f32(t, "font_size", o.font_size);
