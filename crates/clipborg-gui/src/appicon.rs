@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The size the rows draw at (16 px) doubled, for HiDPI. Scalable icons beat any fixed size.
 const WANT_SIZE: u32 = 32;
@@ -243,11 +244,9 @@ fn current_themes() -> Vec<String> {
     let kde = || ini_value("kdeglobals", "[Icons]", "Theme");
     let gtk = || ini_value("gtk-3.0/settings.ini", "[Settings]", "gtk-icon-theme-name");
     let gsettings = || {
-        std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "icon-theme"])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
+        let mut cmd = std::process::Command::new("gsettings");
+        cmd.args(["get", "org.gnome.desktop.interface", "icon-theme"]);
+        output_within(cmd, GSETTINGS_TIMEOUT)
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .map(|s| s.trim().trim_matches('\'').to_string())
@@ -266,6 +265,37 @@ fn current_themes() -> Vec<String> {
         }
     }
     out
+}
+
+/// How long `gsettings` may take. It runs inside the icon cache's `OnceLock` init, so a
+/// hung D-Bus would otherwise block every icon lookup forever.
+const GSETTINGS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Run `cmd` (stdout piped, stdin and stderr null) and collect its output, or kill it and
+/// return `None` if it has not exited within `timeout`.
+fn output_within(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// `$XDG_DATA_HOME`, then `$XDG_DATA_DIRS` (default `/usr/local/share:/usr/share`).
@@ -461,6 +491,24 @@ mod tests {
             icon: Some(icon.into()),
             wm_class: wm.map(String::from),
         }
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_the_timeout() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("5");
+        let start = Instant::now();
+        assert!(output_within(cmd, Duration::from_millis(100)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_quick_command_returns_its_output() {
+        let mut cmd = std::process::Command::new("echo");
+        cmd.arg("Papirus");
+        let out = output_within(cmd, Duration::from_secs(5)).expect("echo runs");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Papirus");
     }
 
     #[test]
