@@ -161,7 +161,7 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 | `Ctrl+T` | — | flat ⇄ tree (by app, or by site on the urls tab) |
 | `Alt+H`/`Alt+L`, `Alt+R`/`Alt+M` | tree | fold at cursor / unfold; all / none |
 | `Ctrl+A` | — | actions (open in browser, edit, tmux, curl, …) |
-| `Ctrl+I` | anywhere | load the previewed clip's remote images (`[remote] preview_images = "ask"`) |
+| `Ctrl+I` | anywhere | load the previewed clip's remote images, or a URL clip's page card (`[remote]` `ask`) |
 | `Ctrl+L` | — | LLM prompts: `Enter` run (streams), `t` background tmux, `h` pick the backend; result: `c`/`y` copy, `i` store, `j`/`k` scroll, `Enter` copy + close, `Esc` discard |
 | `Alt+P` | — | pin: none / session / until (then a duration, `24h`) / forever |
 | `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every entry from its app |
@@ -235,6 +235,22 @@ address`). The image set is `Clipborg/preview.js`'s `imageUrls` — inline `![](
 `<img src>` tags outside fenced code, at most 16 — and matches the daemon's own
 (`clipborg-ipc`'s `remote::image_spans`), so the images fetched and the images swapped in
 are the same ones. Reference-style images stay links. Images show at their natural size.
+
+### URL cards (opt-in)
+
+A `url` clip (one http(s) URL) gets a card instead: a screenshot of the page's first screen
+(at most half the pane), then its title, `site · host` and description, over the URL itself.
+`[remote] page_thumbnails` (`off`/`ask`/`on`, same keys: `Ctrl+I` / `:fetch`) governs it.
+**There is no embedded web view** — QtWebEngine crashes QuickShell (and the GPUI popup's
+`gpui-webview` refuses native Wayland) — so the card is an image in both GUIs. The daemon
+makes it: it reads the page's `og:` / `twitter:` / `<title>` metadata under the fetch rules,
+then runs a headless Chromium-family browser (`[remote] screenshot_browser`, or the first of
+chromium / google-chrome / brave on `PATH`) with a throwaway profile and the sandbox on,
+pinned to the address the rules checked, at `screenshot_width` CSS pixels by the pane's
+shape. Without a browser the card uses the page's `og:image`. The page's own subresources
+are loaded by that browser as any browser would; the rules cover the page URL and its
+redirects. The card's text is shown as plain text, never rich text, so a page title can't
+smuggle in markup. Open the page with `Ctrl+A`.
 
 ## Command line
 
@@ -402,5 +418,6 @@ they differ, it is on purpose and listed here; keep this table identical in
 | `Ctrl+D` delete | ✅ | ✅ |
 | Preview never loads remote images itself (Markdown images shown as `🖼` links) | ✅ | ✅ |
 | Opt-in remote images: `[remote] preview_images = off\|ask\|on`; `Ctrl+I` / `:fetch`; the daemon downloads (`fetch` op), the preview shows its cached files | ✅ | ✅ |
+| URL card: page screenshot (headless Chromium, run by the daemon) + title / site / description; `[remote] page_thumbnails`, `Ctrl+I` / `:fetch`; `og:image` without a browser; no embedded web view | ✅ | ✅ |
 | Animated GIF / WebP image previews | ✅ `AnimatedImage` | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

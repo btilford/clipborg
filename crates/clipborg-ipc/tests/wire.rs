@@ -293,6 +293,7 @@ fn fetch_request() {
             id: Some(4),
             kind: FetchKind::Image,
             urls: vec!["https://h/a.png".into()],
+            viewport: None,
         })),
         json!({"op": "fetch", "id": 4, "kind": "image", "urls": ["https://h/a.png"]})
     );
@@ -335,4 +336,32 @@ fn config_serves_remote_modes() {
     assert_eq!(c.remote_mode("media"), RemoteMode::Off);
     let old: ConfigResp = serde_json::from_value(json!({"features": {}})).unwrap();
     assert_eq!(old.remote_mode("preview_images"), RemoteMode::Off);
+}
+
+#[test]
+fn page_thumb_fetch() {
+    assert_eq!(
+        wire(&Request::Fetch(FetchReq {
+            id: Some(2),
+            kind: FetchKind::PageThumb,
+            viewport: Some(Viewport {
+                width: 600,
+                height: 450
+            }),
+            ..Default::default()
+        })),
+        json!({"op": "fetch", "id": 2, "kind": "page_thumb", "viewport": {"width": 600, "height": 450}})
+    );
+    let r: FetchResp = serde_json::from_value(json!({
+        "items": [{"url": "https://h/", "path": "/c/1/ab.png"}],
+        "page": {"title": "Hi", "site": "H", "description": "d"}
+    }))
+    .unwrap();
+    let page = r.page.unwrap();
+    assert_eq!(page.title.as_deref(), Some("Hi"));
+    assert_eq!(page.site.as_deref(), Some("H"));
+    // an image fetch's answer carries no `page`
+    let r: FetchResp = serde_json::from_value(json!({"items": []})).unwrap();
+    assert_eq!(r.page, None);
+    assert_eq!(serde_json::to_value(&r).unwrap(), json!({"items": []}));
 }

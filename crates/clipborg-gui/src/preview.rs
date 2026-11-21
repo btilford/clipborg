@@ -310,6 +310,61 @@ pub fn remote_hint(
     }
 }
 
+/// The line over a URL clip's card while there is no card: what `[remote] page_thumbnails`
+/// will do, or why it didn't. `None` once the card has its thumbnail. Same words as the QML
+/// dialog's `pageHint` (`preview.js`).
+pub fn page_hint(
+    mode: clipborg_ipc::RemoteMode,
+    fetched: Option<&clipborg_ipc::FetchResp>,
+    fetching: bool,
+) -> Option<String> {
+    use clipborg_ipc::RemoteMode;
+    if mode == RemoteMode::Off {
+        return None;
+    }
+    if fetching || (mode == RemoteMode::On && fetched.is_none()) {
+        return Some("\u{1F310} loading page preview…".into());
+    }
+    let Some(r) = fetched else {
+        return Some("\u{1F310} page preview · Ctrl+I or :fetch to load".into());
+    };
+    match r.items.first() {
+        None => Some("\u{1F310} no page preview: nothing came back".into()),
+        Some(i) if i.path.is_some() => None,
+        Some(i) => Some(format!(
+            "\u{1F310} no page preview: {}",
+            i.refused.as_deref().unwrap_or("nothing came back")
+        )),
+    }
+}
+
+/// The card's source line: `Site name · host`, or the host alone.
+pub fn site_line(site: Option<&str>, url: &str) -> String {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    match site.filter(|s| !s.trim().is_empty()) {
+        Some(s) if !s.eq_ignore_ascii_case(host) => format!("{s} · {host}"),
+        _ => host.to_string(),
+    }
+}
+
+/// The status line after a page card's `fetch`.
+pub fn page_summary(r: &clipborg_ipc::FetchResp) -> String {
+    match r.items.first() {
+        Some(i) if i.path.is_some() => "fetched the page preview".into(),
+        Some(i) => format!(
+            "no page preview: {}",
+            i.refused.as_deref().unwrap_or("nothing came back")
+        ),
+        None => "no page preview".into(),
+    }
+}
+
 /// The status line after a `fetch`: `fetched 2 images · 1 refused: private address`.
 pub fn fetch_summary(loaded: usize, refused: &[&str]) -> String {
     let what = if loaded == 1 { "image" } else { "images" };
@@ -827,10 +882,12 @@ mod tests {
         };
         let all = FetchResp {
             items: vec![item(Some("/a"), None), item(Some("/b"), None)],
+            page: None,
         };
         assert_eq!(remote_hint(Ask, 2, Some(&all), false), None);
         let some = FetchResp {
             items: vec![item(Some("/a"), None), item(None, Some("private address"))],
+            page: None,
         };
         assert_eq!(
             remote_hint(On, 2, Some(&some), false).unwrap(),
@@ -841,6 +898,62 @@ mod tests {
             "fetched 1 image · 2 refused: timed out"
         );
         assert_eq!(fetch_summary(2, &[]), "fetched 2 images");
+    }
+
+    #[test]
+    fn page_cards() {
+        use clipborg_ipc::{FetchItem, FetchResp, RemoteMode::*};
+        let resp = |path: Option<&str>, refused: Option<&str>| FetchResp {
+            items: vec![FetchItem {
+                url: "https://h/".into(),
+                path: path.map(String::from),
+                refused: refused.map(String::from),
+            }],
+            page: None,
+        };
+        assert_eq!(page_hint(Off, None, false), None);
+        assert_eq!(
+            page_hint(Ask, None, false).unwrap(),
+            "\u{1F310} page preview · Ctrl+I or :fetch to load"
+        );
+        assert_eq!(
+            page_hint(On, None, false).unwrap(),
+            "\u{1F310} loading page preview…"
+        );
+        assert_eq!(
+            page_hint(Ask, None, true).unwrap(),
+            "\u{1F310} loading page preview…"
+        );
+        assert_eq!(
+            page_hint(Ask, Some(&resp(Some("/t.png"), None)), false),
+            None
+        );
+        assert_eq!(
+            page_hint(Ask, Some(&resp(None, Some("private address"))), false).unwrap(),
+            "\u{1F310} no page preview: private address"
+        );
+        assert_eq!(
+            page_summary(&resp(Some("/t.png"), None)),
+            "fetched the page preview"
+        );
+        assert_eq!(
+            page_summary(&resp(None, Some("timed out"))),
+            "no page preview: timed out"
+        );
+
+        assert_eq!(
+            site_line(Some("Lab"), "https://x.example.com/a?b"),
+            "Lab · x.example.com"
+        );
+        assert_eq!(site_line(None, "http://127.0.0.1:8765/p"), "127.0.0.1:8765");
+        assert_eq!(
+            site_line(Some("GitHub"), "https://github.com/x"),
+            "GitHub · github.com"
+        );
+        assert_eq!(
+            site_line(Some("github.com"), "https://github.com/x"),
+            "github.com"
+        );
     }
 
     #[test]

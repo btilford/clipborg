@@ -137,6 +137,22 @@ max_bytes = 8388608          # largest body one URL may return (8 MiB)
 cache_max_bytes = 134217728  # bound on <image_dir>/remote/ (128 MiB); oldest go first.
                              # A clip's cached files are deleted with the clip.
 
+# URL clips: a card with a screenshot of the page's first screen plus its title, site and
+# description. The screenshot is taken by a headless browser the daemon runs: argv built as a
+# list (never a shell), a fresh throwaway profile each time (no cookies or logins), sandbox
+# on, pinned to the address the rules above checked, killed at screenshot_timeout_secs. The
+# rules cover the page URL and its redirects; the page's own images, scripts and styles are
+# loaded by the browser as any browser would. No browser = the page's og:image instead.
+page_thumbnails = "off"      # off | ask | on
+# screenshot_browser = "chromium"   # a name on PATH or an absolute path; unset = the first of
+                                    # chromium, google-chrome, brave on PATH
+screenshot_args = []         # replaces the built-in Chromium flags, one argv element each;
+                             # placeholders {url} {out} {width} {height} {profile}, e.g.
+                             # ["--headless", "--screenshot={out}", "--window-size={width},{height}",
+                             #  "--user-data-dir={profile}", "{url}"]
+screenshot_width = 1280      # CSS width: 1280, 1366, 1440 or 1920; height follows the pane
+screenshot_timeout_secs = 20
+
 [theme]
 # Mirror the quickshell Theme.qml switches: keep the warm ghostty base and the brand
 # orange accent regardless of the wallust palette.

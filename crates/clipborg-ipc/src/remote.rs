@@ -45,6 +45,24 @@ impl RemoteMode {
     }
 }
 
+/// The page a `url` clip holds — one http(s) URL, nothing else — which is what `fetch
+/// kind=page_thumb` makes a card of. `None` for every other clip.
+pub fn page_url(entry: &crate::Entry) -> Option<String> {
+    let t = entry.content.as_deref()?.trim();
+    (entry.category == "url" && is_http(t) && !t.contains(char::is_whitespace))
+        .then(|| t.to_string())
+}
+
+/// Which `[remote]` mode governs a clip's `fetch`: the page card for a URL clip, its
+/// Markdown images otherwise.
+pub fn mode_key(entry: &crate::Entry) -> &'static str {
+    if page_url(entry).is_some() {
+        "page_thumbnails"
+    } else {
+        "preview_images"
+    }
+}
+
 /// Most image URLs one `fetch` will consider; the rest of a clip's images stay placeholders.
 pub const MAX_IMAGES: usize = 16;
 
@@ -245,6 +263,27 @@ mod tests {
             ("dog", "http://h/d.png")
         );
         assert_eq!(&md[s[1].range.clone()], "![dog](http://h/d.png)");
+    }
+
+    #[test]
+    fn url_clips_get_a_page_card() {
+        let e = |cat: &str, c: &str| crate::Entry {
+            category: cat.into(),
+            content: Some(c.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            page_url(&e("url", " https://example.com/a \n")).as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(page_url(&e("text", "https://example.com/a")), None);
+        assert_eq!(page_url(&e("url", "ftp://example.com/a")), None);
+        assert_eq!(page_url(&e("url", "https://a.com b")), None);
+        assert_eq!(mode_key(&e("url", "https://a.com")), "page_thumbnails");
+        assert_eq!(
+            mode_key(&e("text", "![x](https://a.com/x.png)")),
+            "preview_images"
+        );
     }
 
     #[test]

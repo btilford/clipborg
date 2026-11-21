@@ -199,8 +199,30 @@ pub enum FetchKind {
     /// The clip's Markdown / `<img>` images (`[remote] preview_images`).
     #[default]
     Image,
+    /// A URL clip's page card: a viewport screenshot plus title / site / description
+    /// (`[remote] page_thumbnails`).
+    PageThumb,
     #[serde(other)]
     Unknown,
+}
+
+/// The preview pane's size in pixels, so a page thumbnail has the pane's shape.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a page says about itself (`og:` / `twitter:` / `<title>` / `description`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct PageMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// `fetch`: have the daemon download a clip's remote content under the `[remote]` policy and
@@ -216,6 +238,9 @@ pub struct FetchReq {
     pub kind: FetchKind,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub urls: Vec<String>,
+    /// `page_thumb` only: the pane size the thumbnail should match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Viewport>,
 }
 
 /// One URL's outcome: a local `path`, or the reason it was `refused` (policy, size, timeout,
@@ -233,6 +258,10 @@ pub struct FetchItem {
 pub struct FetchResp {
     #[serde(default)]
     pub items: Vec<FetchItem>,
+    /// `page_thumb`: the page's metadata, when its HTML could be read. The thumbnail is the
+    /// one item (the page URL's screenshot, or its `og:image` without a browser).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageMeta>,
 }
 
 impl FetchResp {
