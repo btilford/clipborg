@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
 // Request shapes live in `clipborg-ipc` so clients serialize exactly what this decodes.
-use clipborg_ipc::{DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq, MetaEditReq};
+use clipborg_ipc::{
+    DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq, MetaEditReq, MetaRefetchReq,
+    MetaRefetchResp, MetaRefetchResult,
+};
 
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, ListFilter};
@@ -708,6 +711,32 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(()) => (json!({"ok": true}), true),
                 Err(e) => (json!({"error": e.to_string()}), false),
             }
+        }
+        // URL metadata read now, here: the CLI and TUI ask the daemon rather than fetch
+        // themselves. Without `queue` this answers after every page was read (seconds each),
+        // so a client sends it on a connection of its own.
+        "meta_refetch" => {
+            let r: MetaRefetchReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            if r.queue {
+                for id in r.ids {
+                    crate::remote::metadata::enqueue(config, id);
+                }
+                return (json!({"ok": true}), false);
+            }
+            let mut results = Vec::with_capacity(r.ids.len());
+            for id in r.ids {
+                let (changed, error) =
+                    match crate::remote::metadata::refetch(&conn, config, id, true) {
+                        Ok(c) => (c, None),
+                        Err(e) => (false, Some(e)),
+                    };
+                results.push(MetaRefetchResult { id, changed, error });
+            }
+            let changed = results.iter().any(|r| r.changed);
+            (json!(MetaRefetchResp { results }), changed)
         }
         other => {
             warn!(op = other, "ipc: unknown op");

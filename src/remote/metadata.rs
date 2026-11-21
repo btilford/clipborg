@@ -6,13 +6,17 @@
 //!
 //! - **the card** (`fetch kind=page_thumb`, Ctrl+I / `:fetch`) saves what it read, unless the
 //!   mode is `off`;
-//! - **`clipborg meta refetch`** reads it now (`ask` or `on`), bypassing the cache;
-//! - **capture** (`on` only): a new URL clip is queued for the daemon's one background
-//!   worker, off the capture path. One page at a time; a full queue drops the request rather
-//!   than block capture.
+//! - **`clipborg meta refetch`** asks the daemon (`meta_refetch`) to read it now (`ask` or
+//!   `on`), bypassing the cache;
+//! - **capture or a content edit** (`on` only): the entry is queued for the daemon's one
+//!   background worker, off the capture path. One page at a time; a full queue drops the
+//!   request rather than block capture.
+//!
+//! Every page read happens in the daemon: the CLI and TUI never touch the network.
 //!
 //! Separately, and with no network at all, every new URL clip gets its `subcategory`
-//! (`video/youtube`, …) from [`crate::sites`].
+//! (`video/youtube`, …) from [`crate::sites`], and the daemon classifies older URL clips
+//! once at startup.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -86,8 +90,11 @@ fn store(
     Ok(old != new)
 }
 
-/// A clip was just stored: classify it if it is a URL, and with `metadata = "on"` queue it for
-/// the background worker (a no-op outside the daemon, which owns the worker).
+/// A clip was just stored, or its content edited: classify it if it is a URL, and with
+/// `metadata = "on"` have its page read in the background. Inside the daemon that is its own
+/// queue; from the CLI or TUI (another process) the daemon is asked to queue it, since only
+/// the daemon touches the network. No daemon running: nothing is fetched (`clipborg meta
+/// refetch` does it later).
 pub fn on_inserted(conn: &Connection, config: &Config, id: i64) {
     let Ok(entry) = db::get(conn, id) else {
         return;
@@ -101,12 +108,71 @@ pub fn on_inserted(conn: &Connection, config: &Config, id: i64) {
     {
         warn!(id, "metadata: classifying failed: {e}");
     }
+    if config.remote.metadata != RemoteMode::On {
+        return;
+    }
+    if QUEUE.get().is_some() {
+        enqueue(config, id);
+    } else {
+        ask_daemon_to_queue(id);
+    }
+}
+
+/// Hand `id` to the daemon's background worker (`metadata = "on"` only). A full queue drops
+/// it rather than block the caller.
+pub fn enqueue(config: &Config, id: i64) {
     if config.remote.metadata == RemoteMode::On
         && let Some(tx) = QUEUE.get()
         && tx.try_send(id).is_err()
     {
         debug!(id, "metadata: queue full, skipped");
     }
+}
+
+/// Best effort: a CLI / TUI edit is not held up by, or failed for, a daemon that is down.
+fn ask_daemon_to_queue(id: i64) {
+    // a test's entry ids belong to its own scratch database, never to a running daemon's
+    if cfg!(test) {
+        return;
+    }
+    let req = clipborg_ipc::Request::MetaRefetch(clipborg_ipc::MetaRefetchReq {
+        ids: vec![id],
+        queue: true,
+    });
+    let sent = clipborg_ipc::client::Client::connect().and_then(|mut c| {
+        c.set_timeout(Some(std::time::Duration::from_secs(2)))?;
+        c.call_raw(&req)
+    });
+    if let Err(e) = sent {
+        debug!(id, "metadata: not queued: {e:#}");
+    }
+}
+
+/// Classify the URL clips stored before classification existed (or before a `[[remote.sites]]`
+/// rule was added): every URL entry with no fetched metadata at all, so nothing fetched is
+/// replaced. No network. The number of entries that gained a subcategory.
+pub fn classify_unclassified(conn: &Connection, config: &Config) -> usize {
+    let ids = match db::url_ids_without_fetched(conn) {
+        Ok(ids) => ids,
+        Err(e) => {
+            warn!("metadata: listing unclassified URL clips failed: {e:#}");
+            return 0;
+        }
+    };
+    let mut classified = 0;
+    for id in ids {
+        let Ok(entry) = db::get(conn, id) else {
+            continue;
+        };
+        let Some(url) = clipborg_ipc::remote::page_url(&entry) else {
+            continue;
+        };
+        let vals = values(config, &url, None);
+        if !vals.is_empty() && store(conn, id, &entry.hash, &vals).unwrap_or(false) {
+            classified += 1;
+        }
+    }
+    classified
 }
 
 /// The card was loaded (`fetch kind=page_thumb`): save what the page said, unless the mode is
@@ -180,6 +246,10 @@ pub fn start(db_path: PathBuf, config: Config, subs: crate::ipc::Subscribers) {
                 return;
             }
         };
+        // off the capture path, before any page is read: pure, so whatever the mode
+        if classify_unclassified(&conn, &config) > 0 {
+            subs.notify_all();
+        }
         for id in rx {
             match refetch(&conn, &config, id, false) {
                 Ok(true) => subs.notify_all(),

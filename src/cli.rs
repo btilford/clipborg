@@ -274,7 +274,7 @@ enum MetaCmd {
         #[arg(required = true)]
         keys: Vec<String>,
     },
-    /// Read URL clips' page metadata now ([remote] metadata = "ask" or "on")
+    /// Have the daemon read URL clips' page metadata now ([remote] metadata = "ask" or "on")
     Refetch {
         ids: Vec<i64>,
         /// Every URL clip
@@ -755,14 +755,27 @@ pub fn run() -> Result<()> {
                 if ids.is_empty() {
                     bail!("nothing to refetch: give entry ids, or --all");
                 }
+                // the daemon reads the pages: it is the one process that touches the network,
+                // and it tells the front-ends to requery. One id per call, so each prints as it
+                // finishes; no read timeout, the daemon applies `[remote] timeout_secs`.
+                let mut client = clipborg_ipc::client::Client::connect()?;
+                client.set_timeout(None)?;
                 let mut failed = 0;
                 for id in ids {
-                    match crate::remote::metadata::refetch(&conn, &config, id, true) {
-                        Ok(true) => println!("{id}: updated"),
-                        Ok(false) => println!("{id}: unchanged"),
-                        Err(why) => {
-                            failed += 1;
-                            eprintln!("{id}: {why}");
+                    let resp: clipborg_ipc::MetaRefetchResp = client.call(
+                        &clipborg_ipc::Request::MetaRefetch(clipborg_ipc::MetaRefetchReq {
+                            ids: vec![id],
+                            queue: false,
+                        }),
+                    )?;
+                    for r in resp.results {
+                        match (r.error, r.changed) {
+                            (Some(why), _) => {
+                                failed += 1;
+                                eprintln!("{}: {}", r.id, printable(&why));
+                            }
+                            (None, true) => println!("{}: updated", r.id),
+                            (None, false) => println!("{}: unchanged", r.id),
                         }
                     }
                 }

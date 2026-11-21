@@ -743,6 +743,20 @@ pub fn set_fetched(conn: &Connection, id: i64, values: &[(&str, String)]) -> Res
 /// takes seconds: in that time the entry can be edited, or deleted and its id reused by a new
 /// clip (no AUTOINCREMENT), and a page's title must not land on whatever is there now.
 /// `Ok(false)` = not written.
+/// URL entries with no fetched metadata at all: the ones a startup classification may write
+/// to without replacing anything a page said.
+pub fn url_ids_without_fetched(conn: &Connection) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM entries WHERE category = 'url' AND NOT EXISTS \
+         (SELECT 1 FROM entry_meta m WHERE m.entry_id = entries.id AND m.source = 'fetched') \
+         ORDER BY id",
+    )?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
 pub fn set_fetched_if(
     conn: &Connection,
     id: i64,

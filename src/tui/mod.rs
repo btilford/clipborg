@@ -1695,7 +1695,8 @@ fn edit_entry_content(
     match edit_result {
         Ok(new_content) => {
             db::edit_content(conn, id, &new_content)?;
-            // classify the new content (and with `metadata = "on"`, read its page)
+            // classify the new content (and with `metadata = "on"`, have the daemon read its
+            // page)
             crate::remote::metadata::on_inserted(conn, config, id);
             app.status = format!("edited #{id}");
             app.reload(conn)?;
@@ -2661,6 +2662,13 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     // A title of the entry's own (or a fetched page title) reads better than
                     // the head of a URL.
                     Span::styled(row_title, Style::default().fg(theme.fg)),
+                    // `video/youtube`, as the GUIs' rows show it
+                    Span::styled(
+                        e.meta("subcategory")
+                            .map(|s| format!("  {s}"))
+                            .unwrap_or_default(),
+                        Style::default().fg(theme.subtext),
+                    ),
                     Span::styled(row_tags, Style::default().fg(theme.accent)),
                     Span::styled(
                         format!("  (x{})", e.use_count),

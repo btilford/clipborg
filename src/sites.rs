@@ -111,12 +111,23 @@ fn youtube_id(uri: &Uri, host: &str) -> Option<String> {
     }
 }
 
-/// Rumble's video pages are `/v4abcd-some-title.html`: the id is the part before the first `-`.
+/// Rumble's video pages are `/v4abcd-some-title.html` (the id is the part before the first
+/// `-`) and its player `/embed/v4abcd/`. An id is `v` plus letters and digits, with at least
+/// one digit, so Rumble's own pages (`/videos`, `/vod`) are not taken for one.
 fn rumble_id(path: &str) -> Option<String> {
-    let slug = path.trim_start_matches('/').split('/').next()?;
-    let id = slug.split('-').next()?.trim_end_matches(".html");
-    (id.len() > 1 && id.starts_with('v') && id.chars().all(|c| c.is_ascii_alphanumeric()))
-        .then(|| id.to_string())
+    let mut parts = path.trim_start_matches('/').split('/');
+    let first = parts.next()?;
+    let id = if first == "embed" {
+        parts.next()?
+    } else {
+        // a video page always carries its title after the id
+        first.split_once('-')?.0
+    };
+    (id.len() > 1
+        && id.starts_with('v')
+        && id.chars().any(|c| c.is_ascii_digit())
+        && id.chars().all(|c| c.is_ascii_alphanumeric()))
+    .then(|| id.to_string())
 }
 
 #[cfg(test)]
@@ -188,6 +199,20 @@ mod tests {
             Some("v4abcd")
         );
         assert_eq!(id("https://rumble.com/c/SomeChannel"), None);
+        assert_eq!(
+            id("https://rumble.com/embed/v5xyz9/").as_deref(),
+            Some("v5xyz9")
+        );
+        // Rumble's own pages, not videos: no id
+        for page in [
+            "https://rumble.com/videos",
+            "https://rumble.com/videos?sort=views",
+            "https://rumble.com/vod",
+            "https://rumble.com/very-popular-list",
+            "https://rumble.com/",
+        ] {
+            assert_eq!(id(page), None, "{page}");
+        }
     }
 
     #[test]

@@ -1543,6 +1543,26 @@ mod tests {
     }
 
     #[test]
+    fn older_url_clips_are_classified_once() {
+        let (dir, config, conn, id) = setup(
+            Remote::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        // as stored before classification existed
+        conn.execute("DELETE FROM entry_meta WHERE entry_id = ?1", [id])
+            .unwrap();
+        assert_eq!(db::get(&conn, id).unwrap().meta("subcategory"), None);
+        assert_eq!(metadata::classify_unclassified(&conn, &config), 1);
+        assert_eq!(
+            db::get(&conn, id).unwrap().meta("subcategory"),
+            Some("video/youtube")
+        );
+        // classified now: a second start leaves it alone
+        assert_eq!(metadata::classify_unclassified(&conn, &config), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn an_invalid_subcategory_filter_matches_nothing() {
         let (dir, _config, conn, _id) = setup(
             Remote::default(),

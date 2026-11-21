@@ -616,7 +616,7 @@ function mediaHint(mode, fetched, fetching) {
 var LOCAL_MEDIA_HINT = "\u25B6 media · Space in the preview or :play to play";
 
 // ---- entry metadata ------------------------------------------------------------------------
-// Ports of `clipborg_ipc::Entry::title` and the GPUI popup's `model::split_tag` /
+// Ports of `clipborg_ipc::Entry::title` and the GPUI popup's `model::split_search` /
 // `preview::tag_line`, so a clip is named and searched the same way in both front-ends.
 
 // The clip's own title (or a fetched page title), trimmed; "" when it has none.

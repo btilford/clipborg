@@ -418,6 +418,30 @@ fn meta_ops() {
 }
 
 #[test]
+fn meta_refetch() {
+    assert_eq!(
+        wire(&Request::MetaRefetch(MetaRefetchReq {
+            ids: vec![1, 2],
+            queue: false,
+        })),
+        json!({"op": "meta_refetch", "ids": [1, 2]})
+    );
+    assert_eq!(
+        wire(&Request::MetaRefetch(MetaRefetchReq {
+            ids: vec![4],
+            queue: true,
+        })),
+        json!({"op": "meta_refetch", "ids": [4], "queue": true})
+    );
+    let resp: MetaRefetchResp = serde_json::from_value(json!({
+        "results": [{"id": 1, "changed": true}, {"id": 2, "changed": false, "error": "HTTP 404"}]
+    }))
+    .unwrap();
+    assert!(resp.results[0].changed && resp.results[0].error.is_none());
+    assert_eq!(resp.results[1].error.as_deref(), Some("HTTP 404"));
+}
+
+#[test]
 fn entry_meta_and_tags_are_optional() {
     // An older daemon sends neither; an entry without any omits both.
     let e: Entry = serde_json::from_value(json!({
