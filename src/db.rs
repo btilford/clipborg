@@ -597,10 +597,17 @@ pub fn meta_rows(conn: &Connection, id: i64) -> Result<MetaResp> {
             Ok(MetaRow {
                 key: r.get(0)?,
                 value: r.get(1)?,
-                source: if source == "user" {
-                    MetaSource::User
-                } else {
-                    MetaSource::Fetched
+                source: match source.as_str() {
+                    "user" => MetaSource::User,
+                    "fetched" => MetaSource::Fetched,
+                    // never mislabel a row of unknown provenance as fetched
+                    other => {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            format!("unknown metadata source {other:?}").into(),
+                        ));
+                    }
                 },
                 updated_at: r.get(3)?,
             })
@@ -770,11 +777,12 @@ pub fn refresh_meta_fts(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Rows that have something the user wrote on them (a metadata value or a tag). `prune`
-/// keeps these: annotating an entry says it is worth keeping. An explicit delete still
-/// removes them.
+/// Rows that have something the user wrote on them (a non-empty metadata value, a category
+/// override included, or a tag). `prune` keeps these: annotating an entry says it is worth
+/// keeping. An empty user value only hides a fetched one (or is a no-op `category`), so it is
+/// not an annotation. An explicit delete still removes annotated rows.
 const ANNOTATED_SQL: &str = "(EXISTS (SELECT 1 FROM entry_meta m WHERE m.entry_id = entries.id \
-     AND m.source = 'user') OR EXISTS (SELECT 1 FROM entry_tags t WHERE t.entry_id = entries.id))";
+     AND m.source = 'user' AND m.value != '') OR EXISTS (SELECT 1 FROM entry_tags t WHERE t.entry_id = entries.id))";
 
 pub fn touch(conn: &Connection, id: i64) -> Result<()> {
     conn.execute(
@@ -1442,8 +1450,10 @@ mod tests {
             ..Default::default()
         };
         edit_meta(&conn, ids[1], &tag).unwrap();
-        // a fetched value alone is not an annotation
+        // a fetched value alone is not an annotation, and neither is a user row that only
+        // hides one
         set_fetched(&conn, ids[2], &[("title", "t".into())]).unwrap();
+        edit_meta(&conn, ids[2], &set(&[("title", "")])).unwrap();
         let r = crate::config::Retention {
             max_text_entries: 1,
             ..Default::default()
@@ -1456,6 +1466,74 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, vec![ids[0], ids[1], ids[3]]);
+    }
+
+    #[test]
+    fn unknown_meta_source_is_an_error() {
+        let conn = mem();
+        let id = id_of(insert_or_merge(&conn, &text_entry("u"), 5).unwrap());
+        // the CHECK constraint normally forbids this; bypass it to prove the reader refuses
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON").unwrap();
+        conn.execute(
+            "INSERT INTO entry_meta (entry_id, key, value, source, updated_at)
+             VALUES (?1, 'title', 'x', 'bogus', 0)",
+            [id],
+        )
+        .unwrap();
+        assert!(meta_rows(&conn, id).is_err());
+    }
+
+    #[test]
+    fn fts_operator_words_are_literal_in_both_indexes() {
+        let conn = mem();
+        let a = id_of(insert_or_merge(&conn, &text_entry("salt AND pepper"), 5).unwrap());
+        let b = id_of(insert_or_merge(&conn, &text_entry("plain words"), 5).unwrap());
+        edit_meta(&conn, b, &set(&[("note", "this OR that NEAR star")])).unwrap();
+        let hits = |q: &str| -> Vec<i64> {
+            list(
+                &conn,
+                &ListFilter {
+                    query: Some(q.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect()
+        };
+        assert_eq!(hits("AND"), vec![a]);
+        assert_eq!(hits("OR"), vec![b]);
+        assert_eq!(hits("NEAR"), vec![b]);
+        assert!(hits("NOT").is_empty());
+        assert!(hits("*").is_empty());
+        // quotes and `*` are punctuation to the tokenizer, never FTS syntax: no error, and
+        // the word is matched as a plain prefix
+        assert_eq!(hits("\"th*"), vec![b]);
+    }
+
+    #[test]
+    fn delete_filter_uses_the_category_override() {
+        let conn = mem();
+        let a = id_of(insert_or_merge(&conn, &text_entry("alpha"), 5).unwrap());
+        let b = id_of(insert_or_merge(&conn, &text_entry("beta"), 5).unwrap());
+        edit_meta(&conn, a, &set(&[("category", "code")])).unwrap();
+        let f = |cat: &str| DeleteFilter {
+            list: ListFilter {
+                category: Some(cat.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ids = |cat: &str| -> Vec<i64> {
+            delete_candidates(&conn, &f(cat))
+                .unwrap()
+                .iter()
+                .map(|e| e.id)
+                .collect()
+        };
+        assert_eq!(ids("code"), vec![a]);
+        assert_eq!(ids("text"), vec![b]);
     }
 
     #[test]

@@ -21,7 +21,8 @@ pub const CATEGORIES: [&str; 8] = [
 pub const MAX_KEY_LEN: usize = 32;
 pub const MAX_VALUE_LEN: usize = 4096;
 pub const MAX_TAG_LEN: usize = 64;
-/// Per entry, user rows plus fetched rows.
+/// Per entry, how many values of the user's own it may hold. Fetched values are counted
+/// separately: a refetch stores at most `MAX_KEYS / 2` of them, so they can never block an edit.
 pub const MAX_KEYS: usize = 32;
 pub const MAX_TAGS: usize = 32;
 

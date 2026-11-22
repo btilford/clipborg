@@ -20,7 +20,8 @@ CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag);
 
 -- Search text from metadata and tags, one row per entry (rowid = entry id). Kept by the
 -- daemon (`db::refresh_meta_fts`) rather than triggers: what it holds is the *effective* value
--- of each key, which a trigger on one row can't see.
+-- of each key, which a trigger on one row can't see. No backfill is needed: this schema
+-- arrives together with the first metadata, so no entry has any when it is created.
 CREATE VIRTUAL TABLE IF NOT EXISTS meta_fts USING fts5(
   text,
   tokenize="unicode61 tokenchars '_-./#'"

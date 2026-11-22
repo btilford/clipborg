@@ -154,8 +154,10 @@ clipborg unpin <id>
 Annotate entries with a title, a note, a category override and tags. Values you
 set are your own: fetched metadata (a URL's page title) never overwrites them,
 and `unset` brings the fetched value back. Search matches titles, notes,
-descriptions and tags as well as content. An entry you annotated is kept by
-`prune` (`delete` still removes it):
+descriptions and tags as well as content. An entry you annotated (a non-empty
+value, a category override or a tag) is kept by `prune`; hiding a fetched value
+with an empty one is not an annotation. `delete` still removes annotated entries.
+`list --tag a,b` matches entries with any of the tags:
 
 ```sh
 clipborg meta get <id>
