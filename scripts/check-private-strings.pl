@@ -12,8 +12,8 @@
 #
 # Two kinds of rule:
 #
-# 1. SHAPES — private IPv4 ranges and home-directory paths. These are generic, so the
-#    regexes can live here in the clear.
+# 1. SHAPES — private IPv4 ranges and home-directory paths (Linux, macOS, Windows).
+#    These are generic, so the regexes can live here in the clear.
 #
 # 2. IDENTITIES — the private forge hostname and the mail provider of the personal
 #    address. Writing those strings down here would publish exactly what this script
@@ -40,6 +40,12 @@ my @SHAPES = (
     [ 'private IPv4 (172.16/12)',   qr/(?<![0-9.])172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9])/ ],
     [ 'private IPv4 (192.168/16)',  qr/(?<![0-9.])192\.168\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9])/ ],
     [ 'home directory path',        qr{/home/[A-Za-z_][A-Za-z0-9_.-]*} ],
+    # macOS. Case-sensitive on purpose: lowercase /users/<id> is an everyday URL path.
+    # Also catches WSL's view of a Windows profile, /mnt/c/Users/<name>.
+    [ 'home directory path (macOS)', qr{/Users/[A-Za-z0-9_][A-Za-z0-9_.-]*} ],
+    # Windows: any drive letter, either separator, and a doubled backslash (the escaped
+    # form inside a JSON, Rust or C string). Case-insensitive, as Windows paths are.
+    [ 'home directory path (Windows)', qr{(?i)(?<![a-z])[a-z]:[\\/]+users[\\/]+[a-z0-9_][a-z0-9_.-]*} ],
 );
 
 # Exact matched values that are placeholders, not anyone's real network or account.
@@ -50,7 +56,21 @@ my %PLACEHOLDER = map { $_ => 1 } qw(
     192.168.1.1
     /home/u
     /home/me
+    /Users/u
+    /Users/me
 );
+
+# Profile directories that belong to the OS, not a person (macOS /Users/Shared, Windows
+# C:\Users\Public, Default, "All Users"). Compared lowercased against the last path part.
+my %SYSTEM_PROFILE = map { $_ => 1 } qw(shared public default all);
+
+sub exempt {
+    my ($label, $value) = @_;
+    return 1 if $PLACEHOLDER{$value};
+    return 0 unless $label =~ /^home directory path/;
+    my ($name) = $value =~ m{([^\\/]+)\z};
+    return $SYSTEM_PROFILE{ lc $name } ? 1 : 0;
+}
 
 my %token_hit;    # token -> identity label or '' (cache: most tokens repeat)
 my $findings = 0;
@@ -61,7 +81,7 @@ sub check_line {
     for my $s (@SHAPES) {
         my ($label, $re) = @$s;
         while ($text =~ /($re)/g) {
-            $rules{$label} = 1 unless $PLACEHOLDER{$1};
+            $rules{$label} = 1 unless exempt($label, $1);
         }
     }
     for my $tok ($text =~ /[A-Za-z0-9]+/g) {
