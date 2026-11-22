@@ -43,6 +43,26 @@ fn tests_png() -> Vec<u8> {
     tests::PNG.to_vec()
 }
 
+/// Write an executable `#!/bin/sh` stand-in (fake yt-dlp, fake browser) for a test to run.
+///
+/// Not `fs::write` + `chmod`: the test harness runs tests on parallel threads, and if any
+/// of them forks while this thread holds the file open for writing, the child inherits
+/// that fd until it execs. Executing the script inside that window fails with ETXTBSY
+/// ("Text file busy") — seen as ~1 in 13 runs of the suite. `install` writes the file in
+/// its own process, so this process never holds a write fd to the inode that runs.
+#[cfg(test)]
+fn write_test_script(path: &std::path::Path, body: &str) {
+    let src = path.with_extension("src");
+    std::fs::write(&src, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let st = std::process::Command::new("install")
+        .args(["-m", "755"])
+        .arg(&src)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "install {}", path.display());
+}
+
 /// Redirect hops followed before giving up; each one is re-checked.
 const MAX_REDIRECTS: usize = 5;
 const USER_AGENT: &str = concat!("clipborg/", env!("CARGO_PKG_VERSION"));

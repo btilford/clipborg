@@ -267,10 +267,8 @@ mod tests {
     /// A stand-in yt-dlp: a shell script that writes a file next to `-o`'s template, or prints
     /// a stream URL, or hangs.
     fn fake(dir: &Path, body: &str) -> Remote {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("fake-ytdlp");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::remote::write_test_script(&script, body);
         Remote {
             ytdlp: script.to_string_lossy().into_owned(),
             ..remote()
