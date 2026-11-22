@@ -116,6 +116,8 @@ pub struct State {
     pub cmdline: bool,
     /// The search field is empty — `:` there opens the command line instead of typing.
     pub query_empty: bool,
+    /// The preview shows a media clip: Space / ←/→ / m drive its player in preview focus.
+    pub media: bool,
 }
 
 /// Where keys go inside the settings panel — vim's normal / insert / command-line split.
@@ -192,6 +194,12 @@ pub enum Cmd {
     OpenLlm,
     /// Ctrl-I: load the selected clip's remote images (`[remote] preview_images = "ask"`).
     FetchRemote,
+    /// Preview, on a media clip: Space — play / pause (fetching remote media first).
+    MediaToggle,
+    /// ←/→: seek by this many milliseconds.
+    MediaSeek(i64),
+    /// m: mute / unmute.
+    MediaMute,
     /// `t` on a prompt: run it in a background tmux session.
     LlmTmux,
     /// `h` on a prompt: pick the backend for this run.
@@ -455,6 +463,22 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     // Ctrl-I loads remote images from any focus: it is the preview it acts on.
     if k.ctrl("i") {
         return Some(FetchRemote);
+    }
+
+    // A media clip in the preview: the QML dialog's player keys.
+    if s.focus == Focus::Preview && s.media && !k.ctrl && !k.alt {
+        if k.bare("space") {
+            return Some(MediaToggle);
+        }
+        if k.plain("left") {
+            return Some(MediaSeek(-5000));
+        }
+        if k.plain("right") {
+            return Some(MediaSeek(5000));
+        }
+        if k.bare("m") {
+            return Some(MediaMute);
+        }
     }
 
     if s.focus == Focus::Preview {
@@ -871,5 +895,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(map(&colon, &e), None, "a colon, not the command line");
+    }
+
+    #[test]
+    fn media_keys_only_on_a_media_clip_in_the_preview() {
+        let media = State {
+            media: true,
+            ..st(Focus::Preview)
+        };
+        assert_eq!(m("space", media), Some(MediaToggle));
+        assert_eq!(m("left", media), Some(MediaSeek(-5000)));
+        assert_eq!(m("right", media), Some(MediaSeek(5000)));
+        assert_eq!(m("m", media), Some(MediaMute));
+        // j/k still scroll
+        assert_eq!(m("j", media), Some(PreviewScroll(1.0)));
+        // not a media clip, or not the preview: unchanged
+        assert_eq!(m("space", st(Focus::Preview)), Some(Swallow));
+        let list = State {
+            media: true,
+            ..st(Focus::List)
+        };
+        assert_ne!(m("m", list), Some(MediaMute));
+        assert_eq!(
+            m(
+                "space",
+                State {
+                    media: true,
+                    ..st(Focus::Filter)
+                }
+            ),
+            None
+        );
     }
 }

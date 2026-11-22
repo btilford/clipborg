@@ -456,5 +456,5 @@ they differ, it is on purpose and listed here; keep this table identical in
 | URL card: page screenshot (headless Chromium, run by the daemon) + title / site / description; `[remote] page_thumbnails`, `Ctrl+I` / `:fetch`; `og:image` without a browser; no embedded web view | ✅ | ✅ |
 | Video-site cards: YouTube / Rumble / Vimeo from oEmbed, other video hosts from `og:` / JSON-LD / microdata; the site's image, not a screenshot | ✅ | ✅ |
 | Animated GIF / WebP previews: image clips, fetched remote images (from the daemon's cache) and card thumbnails | ✅ `AnimatedImage` (laid over each remote image in the text layout) | ✅ `img()` frames |
-| Media player for local media files and `[remote] media = "ask"` URL clips (yt-dlp via the daemon; never autoplays): Space play/pause, ←/→ seek, m mute, `:play` | ✅ QtMultimedia, optional | 🚧 the next MR in this stack |
+| Media player for local media files and `[remote] media = "ask"` URL clips (yt-dlp via the daemon; never autoplays): Space play/pause, ←/→ seek, m mute, `:play` | ✅ QtMultimedia, optional | ✅ GStreamer, the `media` feature (default on) |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

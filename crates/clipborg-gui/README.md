@@ -184,6 +184,7 @@ name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`
 | `:edit [editor\|builtin]` / `:gedit [editor]` | edit the clip in your terminal editor (or the popup's own) / your graphical editor; saved as a new clip |
 | `:llm [PROMPT [?\|BACKEND]]` | LLM prompt list, or run a prompt (on a backend, or pick one with `?`); see LLM panel |
 | `:fetch`, `:fe` | load the clip's remote images now (Ctrl-I); see Remote images |
+| `:play`, `:pl` | play / pause the clip's media (Space in the preview); see Media |
 | `:help` | one-line summary |
 
 Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
@@ -381,6 +382,33 @@ back to its per-video thumbnail. Twitch, Dailymotion, Odysee and other video hos
 page metadata — OpenGraph, Twitter cards, JSON-LD (`VideoObject`) or schema.org microdata —
 and every video card shows the site's own image, with the screenshot as the fallback.
 
+### Media
+
+A clip that is a path to a local media file (`.mp4`, `.webm`, `.mkv`, `.mov`, `.mp3`, `.ogg`,
+`.opus`, `.flac`, `.wav`, `.m4a`, …) gets a player in the preview (`player.rs`): GStreamer's
+`playbin` plays it with its own audio sink, and its video goes through `videoconvert` into an
+`appsink` that asks for BGRA — the byte order gpui uploads — so each frame is painted as a
+`RenderImage` with no conversion in Rust; the texture a new frame replaces is dropped from the
+atlas right away, and the last one when the player closes. **Nothing is opened until you
+press Space** — opening a stream is already a network request, and a file is opened only if
+its first bytes are a media container (a playlist saved as `.mp4` would make GStreamer fetch
+its segments) — and nothing autoplays: in preview focus the first Space opens and starts it,
+then Space plays / pauses, ←/→ seek 5 s and m mutes; `:play` does what Space does. Moving to
+another clip closes it, and a Space pressed while a preview was loading is forgotten if you
+move on.
+
+A URL clip plays too when `[remote] media = "ask"`: Space asks the daemon (`fetch kind=media`,
+yt-dlp under the fetch rules), which downloads into the clip's cache, and the player opens the
+local file; with `media_delivery = "stream"` it opens the stream URL instead. A stream is only
+ever opened on that key press, because even a paused stream fetches. The rules cover the page
+URL; yt-dlp follows redirects and embedded media URLs itself.
+
+The player is the `media` feature, on by default. It needs GStreamer 1.x at build time
+(`gstreamer`, `gst-plugins-base` development files) and at run time, plus decoders for what
+you play (`gst-plugins-good`, `gst-libav` for H.264 / AAC). `cargo build --no-default-features`
+builds the popup without it; Space then says so. It is written for clipborg rather than taken
+from `gpui-video-player`, which pins a different `gpui-pre` than this crate.
+
 ## App icons
 
 Each row carries the icon of the app it was copied from, found the freedesktop way, as the
@@ -456,6 +484,7 @@ are logical, because of its exclusive keyboard grab).
 | click an action or pin mode | run it / set it | ✅ | QML's pin picker only selects on click; here it sets, like Enter |
 | click a tab / ⚙ | switch tab / settings | ✅ | |
 | Ctrl-I | load the previewed clip's remote images, or a URL clip's page card (`fetch`) | ✅ | any focus; `[remote]` ask/on; also `:fetch` |
+| Space, ←/→, m (preview, media clip) | play / pause (fetching remote media first), seek 5 s, mute | ✅ | only on a media clip in preview focus; also `:play`; never autoplays |
 | Ctrl-L | LLM prompt list (`llm_prompts`) | ✅ | gated on `features.llm.enabled`; greyed rows show their reason; also `:llm` |
 | Enter / click (LLM list) | run, streamed into the result view (`llm_stream`) | ✅ | a greyed prompt shows its reason instead of running |
 | t (LLM list) | run in a background tmux session (`llm` op, `mode: tmux`) | ✅ | gated on `features.llm.tmux`; notify-send, then the popup closes |
@@ -528,5 +557,5 @@ they differ, it is on purpose and listed here; keep this table identical in
 | URL card: page screenshot (headless Chromium, run by the daemon) + title / site / description; `[remote] page_thumbnails`, `Ctrl+I` / `:fetch`; `og:image` without a browser; no embedded web view | ✅ | ✅ |
 | Video-site cards: YouTube / Rumble / Vimeo from oEmbed, other video hosts from `og:` / JSON-LD / microdata; the site's image, not a screenshot | ✅ | ✅ |
 | Animated GIF / WebP previews: image clips, fetched remote images (from the daemon's cache) and card thumbnails | ✅ `AnimatedImage` (laid over each remote image in the text layout) | ✅ `img()` frames |
-| Media player for local media files and `[remote] media = "ask"` URL clips (yt-dlp via the daemon; never autoplays): Space play/pause, ←/→ seek, m mute, `:play` | ✅ QtMultimedia, optional | 🚧 the next MR in this stack |
+| Media player for local media files and `[remote] media = "ask"` URL clips (yt-dlp via the daemon; never autoplays): Space play/pause, ←/→ seek, m mute, `:play` | ✅ QtMultimedia, optional | ✅ GStreamer, the `media` feature (default on) |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

@@ -258,6 +258,17 @@ pub struct Popup {
     /// Bumped by every `fetch` answer: the preview's TextView id, so a re-fetch that changes
     /// which images loaded is re-parsed even when the item count is the same.
     fetch_seq: u64,
+    /// The media `fetch` answer for a URL clip (`[remote] media`), by entry id.
+    media_fetch: Option<(i64, FetchResp)>,
+    media_fetching: Option<i64>,
+    /// Space / `:play` before the clip's preview loaded: play when it lands.
+    play_pending: Option<i64>,
+    /// Space / `:play` on a clip while another clip's media fetch was running (one at a
+    /// time): fetch and play this one when the slot frees, if it is still the clip shown.
+    media_queued: Option<i64>,
+    /// The previewed clip's player, when it has one open.
+    #[cfg(feature = "media")]
+    player: Option<MediaSlot>,
     /// The entry a `fetch` is running for, so the preview can say so.
     fetching: Option<i64>,
     /// Ctrl-I / `:fetch` pressed before this entry's preview loaded: fetch when it lands.
@@ -386,6 +397,12 @@ impl Popup {
             preview_task: None,
             remote_images: None,
             fetch_seq: 0,
+            media_fetch: None,
+            media_fetching: None,
+            play_pending: None,
+            media_queued: None,
+            #[cfg(feature = "media")]
+            player: None,
             fetching: None,
             fetch_pending: None,
             query_task: None,
@@ -978,6 +995,7 @@ impl Popup {
             }
             Command::Help => self.say(command::help()),
             Command::Fetch => self.fetch_remote(true, cx),
+            Command::Play => self.play_media(cx),
             Command::Shell(cmd) => self.shell_command(cmd, cx),
             Command::Yank => self.yank_output(cx),
             Command::SaveOutput => self.save_output(cx),
@@ -1542,6 +1560,19 @@ impl Popup {
 
     /// Debounced `get` for the selected clip. Register rows already carry their content.
     fn load_preview(&mut self, cx: &mut Context<Self>) {
+        // a player belongs to the clip it was opened for, and a pending Space to the clip it
+        // was pressed on: moving away forgets it, so coming back later never plays by itself
+        self.sync_player(cx);
+        if self.play_pending.is_some()
+            && self.play_pending != self.model.current_clip().map(|c| c.id)
+        {
+            self.play_pending = None;
+        }
+        if self.media_queued.is_some()
+            && self.media_queued != self.model.current_clip().map(|c| c.id)
+        {
+            self.media_queued = None;
+        }
         let Some(row) = self.model.current().cloned() else {
             self.preview = None;
             self.preview_task = None;
@@ -1572,6 +1603,10 @@ impl Popup {
                 if this.model.current_clip().map(|e| e.id) == Some(id) {
                     if let Ok(r) = res {
                         this.preview = Some(r.entry);
+                        this.sync_player(cx);
+                        if this.play_pending.take() == Some(id) {
+                            this.play_media(cx);
+                        }
                         this.preview_scroll.set_offset(point(px(0.), px(0.)));
                         // `on`: load the clip's remote images as soon as it is previewed
                         // (`ask` waits for Ctrl-I / `:fetch`).
@@ -1691,6 +1726,231 @@ impl Popup {
         cx.notify();
     }
 
+    // ---- media --------------------------------------------------------------------------
+
+    /// The previewed clip, if it is something the player can play: a local media file, or a
+    /// URL clip with `[remote] media = "ask"`.
+    fn media_entry(&self) -> Option<&Entry> {
+        let current = self.model.current_clip().map(|c| c.id);
+        self.preview.as_ref().filter(|p| {
+            current == Some(p.id)
+                && (preview::local_media(p).is_some()
+                    || (clipborg_ipc::remote::page_url(p).is_some()
+                        && self.config.remote_mode("media") == RemoteMode::Ask))
+        })
+    }
+
+    fn player_open_for(&self, id: i64) -> bool {
+        #[cfg(feature = "media")]
+        return self.player.as_ref().is_some_and(|s| s.id == id);
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    fn media_fetch_for(&self, id: i64) -> Option<&FetchResp> {
+        self.media_fetch
+            .as_ref()
+            .filter(|(for_id, _)| *for_id == id)
+            .map(|(_, r)| r)
+    }
+
+    /// What the player opens for `e` — a local file, the daemon's download, or a stream — and
+    /// whether it is a stream (never opened before it is asked for: opening prerolls, and a
+    /// stream's preroll is a network request).
+    fn media_uri(&self, e: &Entry) -> Option<(String, bool)> {
+        if let Some(p) = preview::local_media(e) {
+            return Some((preview::file_uri_of(&p), false));
+        }
+        let item = self.media_fetch_for(e.id)?.items.first()?;
+        if let Some(p) = &item.path {
+            return Some((preview::file_uri_of(p), false));
+        }
+        item.stream.clone().map(|s| (s, true))
+    }
+
+    /// After the preview changes: close a player that belongs to another clip. Nothing is
+    /// opened here — not even paused for a first frame: opening a stream is a network
+    /// request, and a file's container is checked first. Space opens it.
+    #[cfg(feature = "media")]
+    fn sync_player(&mut self, cx: &mut Context<Self>) {
+        let keep = self.media_entry().map(|e| e.id);
+        if self.player.as_ref().is_some_and(|s| Some(s.id) != keep)
+            && let Some(slot) = self.player.take()
+        {
+            // its last frame's texture: out of the atlas once this update has finished
+            if let Some((_, img)) = slot.image.borrow_mut().take() {
+                cx.defer(move |cx| cx.drop_image(img, None));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "media"))]
+    fn sync_player(&mut self, _cx: &mut Context<Self>) {}
+
+    /// Space / `:play`: play or pause; for a URL clip with nothing fetched yet, fetch it from
+    /// the daemon first (yt-dlp) and start it when it lands. Never runs on its own.
+    fn play_media(&mut self, cx: &mut Context<Self>) {
+        // no player in this build: say so before anything is fetched for it
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = cx;
+            self.say("E: this clipborg-gui was built without the media player (feature `media`)");
+            return;
+        }
+        #[cfg(feature = "media")]
+        self.play_media_inner(cx);
+    }
+
+    #[cfg(feature = "media")]
+    fn play_media_inner(&mut self, cx: &mut Context<Self>) {
+        let current = self.model.current_clip().map(|c| c.id);
+        if current.is_some() && self.preview.as_ref().map(|p| p.id) != current {
+            // its preview is still loading: play once it lands
+            self.play_pending = current;
+            return;
+        }
+        let Some(e) = self.media_entry().cloned() else {
+            self.say(
+                "E: not a media clip (a media file path, or a URL with [remote] media = \"ask\")",
+            );
+            return;
+        };
+        if self.media_uri(&e).is_some() {
+            self.toggle_player(&e, cx);
+            return;
+        }
+        match preview::fetch_slot(self.media_fetching, e.id) {
+            preview::FetchSlot::Free => {}
+            preview::FetchSlot::Same => {
+                self.say("still fetching this clip's media…");
+                return;
+            }
+            preview::FetchSlot::Queue => {
+                // not lost: it plays when the running fetch finishes
+                self.media_queued = Some(e.id);
+                self.say("another clip's media is being fetched — this one plays right after");
+                return;
+            }
+        }
+        let id = e.id;
+        self.media_fetching = Some(id);
+        let req = Request::Fetch(FetchReq {
+            id: Some(id),
+            kind: FetchKind::Media,
+            urls: Vec::new(),
+            viewport: None,
+        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { call::<FetchResp>(&req) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.media_fetching = None;
+                match res {
+                    Ok(resp) => {
+                        let ok = resp
+                            .items
+                            .first()
+                            .is_some_and(|i| i.path.is_some() || i.stream.is_some());
+                        if !ok {
+                            this.say(format!(
+                                "no media: {}",
+                                resp.items
+                                    .first()
+                                    .and_then(|i| i.refused.as_deref())
+                                    .unwrap_or("nothing came back")
+                            ));
+                        }
+                        this.media_fetch = Some((id, resp));
+                        // Space asked for it: start it, if it is still the clip shown
+                        if ok && let Some(e) = this.media_entry().filter(|p| p.id == id).cloned() {
+                            this.toggle_player(&e, cx);
+                        }
+                    }
+                    Err(e) => this.say(format!("media: {e:#}")),
+                }
+                // a Space pressed on another clip meanwhile: its turn now
+                if let Some(q) = this.media_queued.take()
+                    && this.model.current_clip().map(|c| c.id) == Some(q)
+                {
+                    this.play_media(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(feature = "media")]
+    fn toggle_player(&mut self, e: &Entry, cx: &mut Context<Self>) {
+        let Some((uri, _)) = self.media_uri(e) else {
+            return;
+        };
+        if self
+            .player
+            .as_ref()
+            .is_none_or(|s| s.id != e.id || s.uri != uri)
+        {
+            match MediaSlot::open(e.id, uri) {
+                Ok(s) => {
+                    self.player = Some(s);
+                    self.tick_player(e.id, cx);
+                }
+                Err(msg) => return self.say(msg),
+            }
+        }
+        if let Some(s) = &self.player {
+            s.player.borrow_mut().toggle();
+        }
+    }
+
+    /// While a clip's player is open, drain its bus a few times a second and repaint: paint
+    /// only polls (and animates) while playing, so an end of media or an error that lands
+    /// while paused would otherwise sit unseen. Ends when the player is closed or replaced.
+    #[cfg(feature = "media")]
+    fn tick_player(&mut self, id: i64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let Some(s) = this.player.as_ref().filter(|s| s.id == id) else {
+                            return false;
+                        };
+                        s.player.borrow_mut().poll();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn media_key(&mut self, cmd: &Cmd) {
+        #[cfg(feature = "media")]
+        if let Some(s) = &self.player {
+            let mut p = s.player.borrow_mut();
+            match cmd {
+                Cmd::MediaSeek(ms) => p.seek(*ms),
+                Cmd::MediaMute => p.toggle_mute(),
+                _ => {}
+            }
+        }
+        #[cfg(not(feature = "media"))]
+        let _ = cmd;
+    }
+
     fn remote_images_for(&self, id: i64) -> Option<&FetchResp> {
         self.remote_images
             .as_ref()
@@ -1738,6 +1998,7 @@ impl Popup {
             settings: self.settings_mode,
             cmdline: self.cmdline,
             query_empty: self.input.read(cx).value().is_empty(),
+            media: self.media_entry().is_some(),
         };
         let Some(cmd) = keymap::map(&key, &state) else {
             self.pending_g = false;
@@ -1892,6 +2153,8 @@ impl Popup {
             }
             Cmd::OpenLlm => self.open_llm(cx),
             Cmd::FetchRemote => self.fetch_remote(true, cx),
+            Cmd::MediaToggle => self.play_media(cx),
+            Cmd::MediaSeek(_) | Cmd::MediaMute => self.media_key(&cmd),
             Cmd::LlmTmux => self.llm_tmux(cx),
             Cmd::LlmBackendPicker => self.llm_backend_picker(cx),
             Cmd::LlmCopy => self.llm_copy(cx),
@@ -2618,6 +2881,43 @@ impl Popup {
                     );
                 let fetched = self.remote_images_for(e.id);
                 let page_url = clipborg_ipc::remote::page_url(e);
+                // media: what there is to play and how, then the player itself
+                let media_hint = page_url
+                    .as_ref()
+                    .filter(|_| self.media_uri(e).is_none())
+                    .and_then(|_| {
+                        preview::media_hint(
+                            self.config.remote_mode("media"),
+                            self.media_fetch_for(e.id),
+                            self.media_fetching == Some(e.id),
+                        )
+                    })
+                    .or_else(|| {
+                        // there to play (a local file, or fetched) but not opened yet
+                        let ready = self.media_entry().is_some_and(|m| m.id == e.id)
+                            && self.media_uri(e).is_some()
+                            && !self.player_open_for(e.id);
+                        ready.then(|| preview::READY_MEDIA_HINT.to_string())
+                    })
+                    .map(|h| div().text_size(small).text_color(sub).mb(px(6.)).child(h));
+                #[cfg(feature = "media")]
+                let media_view = self.player.as_ref().filter(|s| s.id == e.id).map(|s| {
+                    let pane = self.preview_scroll.bounds().size;
+                    let w = if pane.width > px(0.) {
+                        pane.width - px(t.pad * 2.)
+                    } else {
+                        px(480.)
+                    };
+                    s.view(
+                        w,
+                        (pane.height * 0.6).max(px(160.)),
+                        small,
+                        sub,
+                        hsla(t.accent),
+                    )
+                });
+                #[cfg(not(feature = "media"))]
+                let media_view: Option<AnyElement> = None;
                 // A URL clip's card: the page's first screen (taken by the daemon's headless
                 // browser), then what the page says about itself. Opening it is Ctrl-A.
                 let thumb_h = (self.preview_scroll.bounds().size.height * 0.5).max(px(120.));
@@ -2724,6 +3024,8 @@ impl Popup {
                     .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(8.)))
                     .children(remote_hint)
                     .children(card)
+                    .children(media_hint)
+                    .children(media_view)
                     .child(body)
             }
             _ => div().text_color(sub).child("nothing selected"),
@@ -3229,4 +3531,143 @@ fn clip_text(s: &str) -> String {
         end -= 1;
     }
     format!("{}\n\n… ({} more bytes)", &s[..end], s.len() - end)
+}
+
+/// A frame on screen: its sequence number and its texture.
+#[cfg(feature = "media")]
+type PaintedFrame = (u64, Arc<RenderImage>);
+
+/// The previewed clip's open player, and the frame it last painted.
+#[cfg(feature = "media")]
+struct MediaSlot {
+    id: i64,
+    uri: String,
+    player: std::rc::Rc<std::cell::RefCell<crate::player::Player>>,
+    /// The frame on screen (its sequence number and texture), dropped from the atlas when the
+    /// next one replaces it.
+    image: std::rc::Rc<std::cell::RefCell<Option<PaintedFrame>>>,
+}
+
+#[cfg(feature = "media")]
+impl MediaSlot {
+    fn open(id: i64, uri: String) -> Result<Self, String> {
+        // A file is opened only if it is a media container by its bytes: GStreamer picks its
+        // demuxer from the content, so a playlist saved as `.mp4` would fetch its segments.
+        if let Some(path) = preview::local_image_path(&uri) {
+            let mut head = [0u8; 16];
+            let n = std::fs::File::open(&path)
+                .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+                .map_err(|e| format!("player: {}: {e}", path.display()))?;
+            if !clipborg_ipc::remote::is_media_container(&head[..n]) {
+                return Err(format!(
+                    "player: {} is not a media file (by its contents)",
+                    path.display()
+                ));
+            }
+        }
+        let player = crate::player::Player::open(&uri).map_err(|e| format!("player: {e:#}"))?;
+        Ok(Self {
+            id,
+            uri,
+            player: std::rc::Rc::new(std::cell::RefCell::new(player)),
+            image: Default::default(),
+        })
+    }
+
+    /// The video, fitted to `width` (and at most `max_h` tall), and the progress line under it.
+    fn view(
+        &self,
+        width: Pixels,
+        max_h: Pixels,
+        small: Pixels,
+        sub: Hsla,
+        accent: Hsla,
+    ) -> AnyElement {
+        let p = self.player.borrow();
+        let frame = p.frame();
+        let (fw, fh) = frame
+            .lock()
+            .ok()
+            .and_then(|f| f.as_ref().map(|f| (f.width, f.height)))
+            .unwrap_or((0, 0));
+        let h = if fw > 0 {
+            (width * (fh as f32 / fw as f32)).min(max_h)
+        } else {
+            px(0.)
+        };
+        let pos = p.position();
+        let dur = p.duration();
+        let frac = dur
+            .filter(|d| !d.is_zero())
+            .map_or(0., |d| (pos.as_secs_f32() / d.as_secs_f32()).clamp(0., 1.));
+        let label = format!(
+            "{}{} {} / {}{}  ·  Space play/pause · ←/→ seek · m mute",
+            p.error().map(|e| format!("⚠ {e}  ·  ")).unwrap_or_default(),
+            if p.playing() { "⏸" } else { "▶" },
+            crate::player::fmt_time(pos),
+            dur.map_or("?".into(), crate::player::fmt_time),
+            if p.muted() { "  ·  muted" } else { "" },
+        );
+        drop(p);
+        let (player, image) = (self.player.clone(), self.image.clone());
+        let video = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let mut p = player.borrow_mut();
+                p.poll();
+                let next = p.frame().lock().ok().and_then(|f| {
+                    f.as_ref().and_then(|f| {
+                        let painted = image.borrow().as_ref().map(|(seq, _)| *seq);
+                        (painted != Some(f.seq)).then(|| {
+                            let buf = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+                                f.width,
+                                f.height,
+                                f.data.clone(),
+                            );
+                            (f.seq, buf)
+                        })
+                    })
+                });
+                let mut old = None;
+                if let Some((seq, Some(buf))) = next {
+                    let fresh = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                    old = image.borrow_mut().replace((seq, fresh)).map(|(_, i)| i);
+                }
+                if let Some((_, img)) = image.borrow().as_ref() {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        Corners::default(),
+                        img.clone(),
+                        0,
+                        false,
+                    );
+                }
+                // the texture the new frame replaced: out of the atlas, or it grows per frame
+                if let Some(old) = old {
+                    cx.drop_image(old, Some(window));
+                }
+                if p.playing() {
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .w(width)
+        .h(h);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .mb(px(8.))
+            .child(video)
+            .child(
+                div()
+                    .h(px(3.))
+                    .w(width)
+                    .bg(sub.opacity(0.35))
+                    .child(div().h_full().w(width * frac).bg(accent)),
+            )
+            .child(div().text_size(small).text_color(sub).child(label))
+            .into_any_element()
+    }
 }
