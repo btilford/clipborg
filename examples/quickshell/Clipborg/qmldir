@@ -2,3 +2,6 @@ module Clipborg
 singleton Theme 1.0 Theme.qml
 ClipboardDialog 1.0 ClipboardDialog.qml
 internal DialogSettings DialogSettings.qml
+internal DimMono DimMono.qml
+internal SmallMono SmallMono.qml
+internal BodyText BodyText.qml
