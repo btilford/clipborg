@@ -7,6 +7,7 @@ mod command;
 mod icons;
 mod instance;
 mod keymap;
+mod media_slot;
 mod model;
 #[cfg(feature = "media")]
 mod player;
