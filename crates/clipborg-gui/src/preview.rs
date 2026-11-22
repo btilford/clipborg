@@ -338,6 +338,14 @@ pub fn page_hint(
     }
 }
 
+/// A clip's tags as the preview shows them: `#work  #to-read`.
+pub fn tag_line(tags: &[String]) -> String {
+    tags.iter()
+        .map(|t| format!("#{t}"))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
 /// The card's source line: `Site name · host`, or the host alone.
 pub fn site_line(site: Option<&str>, url: &str) -> String {
     let host = url

@@ -129,7 +129,8 @@ function parseDurationSecs(s) {
 
 // Commands, for completion and :help.
 var COMMANDS = ["set", "w", "wq", "x", "q", "q!", "settings", "tab", "tree", "pin", "delete",
-                "help", "yank", "save", "term", "edit", "gedit", "fetch", "play"];
+                "help", "yank", "save", "term", "edit", "gedit", "fetch", "play", "title", "note",
+                "category", "tag", "untag"];
 
 // `line` (without or with its leading ':') -> a command object, or { error }.
 // An empty line is { error: "" }: nothing to run, nothing to report.
@@ -176,6 +177,14 @@ function parse(line) {
         return { cmd: "play" };
     case "fe": case "fetch":
         return { cmd: "fetch" };
+    case "ti": case "title":
+        return metaValue("title", rest);
+    case "note":
+        return metaValue("note", rest);
+    case "cat": case "category":
+        return metaValue("category", rest);
+    case "tag": case "untag":
+        return metaTags(cmd === "tag", rest);
     case "te": case "ter": case "term": case "terminal":
         return rest.length ? { cmd: "term", arg: rest }
                            : { error: "E471: Argument required: :term command  (e.g. :term nvim %)" };
@@ -188,6 +197,115 @@ function parse(line) {
     }
 }
 
+
+// ---- entry metadata: :title :note :category :tag :untag ------------------------------------
+// The same rules as `clipborg_ipc::meta` in crates/clipborg-ipc/src/meta.rs, which is the
+// source of truth (the daemon checks them again). Keep every constant and rule below in
+// step with it: the GPUI popup calls that code directly, so both GUIs must reject the same
+// input. Lengths count characters (code points), as Rust's `chars().count()` does.
+
+var CATEGORIES = ["url", "color", "file-path", "email", "code", "text", "image", "files"];
+var MAX_KEY_LEN = 32;
+var MAX_VALUE_LEN = 4096;
+var MAX_TAG_LEN = 64;
+
+// Rust's `char::is_whitespace` (Unicode White_Space; U+0085 is also a control character).
+var WS = "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+var WS_ANY = new RegExp("[" + WS + "]");
+var WS_SPLIT = new RegExp("[" + WS + "]+");
+var WS_TRIM =new RegExp("^[" + WS + "]+|[" + WS + "]+$", "g");
+// Rust's `char::is_control` (Cc): C0, DEL and C1.
+var CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+function charCount(s) {
+    return Array.from(s).length;
+}
+
+// `meta::valid_key`: lowercase ASCII, starting with a letter, then letters, digits and `_`;
+// `tags` is reserved.
+function validKey(key) {
+    return /^[a-z][a-z0-9_]*$/.test(key) && key !== "tags" && key.length <= MAX_KEY_LEN;
+}
+
+// `meta::check_value`: the reason `value` can't be stored under `key`, or null.
+function checkValue(key, value) {
+    if (!validKey(key))
+        return "invalid key \"" + key + "\": lowercase letters, digits and _, starting with a letter, at most " + MAX_KEY_LEN;
+    if (charCount(value) > MAX_VALUE_LEN)
+        return key + ": longer than " + MAX_VALUE_LEN + " characters";
+    if (value.indexOf("\u0000") >= 0)
+        return key + ": contains a NUL byte";
+    if (key === "category" && value.length && CATEGORIES.indexOf(value) < 0)
+        return "category must be one of " + CATEGORIES.join(", ");
+    return null;
+}
+
+// `meta::normalize_tag`: "#Work" -> "work"; null when empty, longer than 64 characters, or
+// holding whitespace, a comma or a control character.
+function normalizeTag(tag) {
+    var t = String(tag === undefined || tag === null ? "" : tag).replace(WS_TRIM, "");
+    if (t[0] === "#")
+        t = t.slice(1);
+    t = t.toLowerCase();
+    if (!t.length || charCount(t) > MAX_TAG_LEN || WS_ANY.test(t) || t.indexOf(",") >= 0 || CONTROL.test(t))
+        return null;
+    return t;
+}
+
+// "tag:#Work rust docs" -> { query: "rust docs", tag: "work" }. Mirrors `split_tag` in
+// crates/clipborg-gui/src/model.rs and the TUI's `tag:` filter: tags are normalised, several
+// `tag:` words accumulate, `tag:a,b` matches either, and when none is valid (a bare `tag:`)
+// `tag` is the invalid text so the daemon matches nothing. `tag` is null for no filter.
+function splitTag(text) {
+    var tags = [];
+    var bad = null;
+    var words = [];
+    String(text || "").split(WS_SPLIT).forEach(function (w) {
+        if (!w.length)
+            return;
+        if (w.indexOf("tag:") !== 0) {
+            words.push(w);
+            return;
+        }
+        w.slice(4).split(",").forEach(function (part) {
+            var t = normalizeTag(part);
+            if (t === null)
+                bad = part;
+            else if (tags.indexOf(t) < 0)
+                tags.push(t);
+        });
+    });
+    return { query: words.join(" "), tag: tags.length ? tags.join(",") : bad };
+}
+
+// `:title Some text` sets the clip's own title; `:title` alone unsets it.
+function metaValue(key, rest) {
+    if (!rest.length)
+        return { cmd: "meta", edit: { unset: [key] } };
+    // Rust lowercases the category with `to_ascii_lowercase`
+    var v = key === "category" ? rest.replace(/[A-Z]/g, function (c) { return c.toLowerCase(); }) : rest;
+    var bad = checkValue(key, v);
+    if (bad !== null)
+        return { error: "E474: " + bad };
+    var set = {};
+    set[key] = v;
+    return { cmd: "meta", edit: { set: set } };
+}
+
+// `:tag a b` / `:untag a b`
+function metaTags(add, rest) {
+    var words = rest.split(/\s+/).filter(function (w) { return w.length; });
+    if (!words.length)
+        return { error: "E471: Argument required: :" + (add ? "tag" : "untag") + " TAG…" };
+    var tags = [];
+    for (var i = 0; i < words.length; i++) {
+        var t = normalizeTag(words[i]);
+        if (t === null)
+            return { error: "E474: invalid tag \"" + words[i] + "\"" };
+        tags.push(t);
+    }
+    return { cmd: "meta", edit: add ? { tag_add: tags } : { tag_remove: tags } };
+}
 function parsePin(arg) {
     if (!arg.length)
         return { error: "E471: Argument required: forever, session, none, or a duration like 24h" };
@@ -297,6 +415,7 @@ function extend(line, word, candidates) {
 function help() {
     return ":set opt=v|opt?|opt&|noopt  ·  :w  :q  :q!  :wq  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  " +
            ":pin forever|session|none|24h  ·  :delete  ·  :!cmd (% = the clip as a file)  :yank  :save  ·  " +
-           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  :fetch (remote images)  :play (media)  ·  options: " +
+           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  :fetch (remote images)  :play (media)  ·  " +
+           ":title :note :category [v]  :tag :untag TAG…  ·  options: " +
            OPTIONS.map(function (o) { return o.name; }).join(" ");
 }

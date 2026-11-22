@@ -996,6 +996,15 @@ impl Popup {
             Command::Help => self.say(command::help()),
             Command::Fetch => self.fetch_remote(true, cx),
             Command::Play => self.play_media(cx),
+            Command::Meta(mut edit) => {
+                let Some(id) = self.model.current_clip().map(|e| e.id) else {
+                    return self.say("E35: no clip selected");
+                };
+                edit.id = Some(id);
+                self.request(Request::MetaEdit(edit), cx, |this, _: OkResp, cx| {
+                    this.requery(cx)
+                });
+            }
             Command::Shell(cmd) => self.shell_command(cmd, cx),
             Command::Yank => self.yank_output(cx),
             Command::SaveOutput => self.save_output(cx),
@@ -1585,7 +1594,14 @@ impl Popup {
         if self
             .preview
             .as_ref()
-            .is_some_and(|p| p.id == e.id && p.modified_at == e.modified_at)
+            // metadata edits leave `modified_at` alone (it dates the content)
+            .is_some_and(|p| {
+                p.id == e.id
+                    && p.modified_at == e.modified_at
+                    && p.meta == e.meta
+                    && p.tags == e.tags
+                    && p.category == e.category
+            })
         {
             return;
         }
@@ -2841,6 +2857,30 @@ impl Popup {
                 } else {
                     e.pin_mode.clone()
                 };
+                // What the clip is called and what was said about it: its own title, note and
+                // tags (`:title`, `:note`, `:tag`), or a fetched page title.
+                let note = e.meta("note").map(String::from);
+                let annotations = (e.title().is_some() || note.is_some() || !e.tags.is_empty())
+                    .then(|| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .mb(px(6.))
+                            .children(e.title().map(|title| {
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .whitespace_normal()
+                                    .child(title.to_string())
+                            }))
+                            .children(note.map(|n| div().whitespace_normal().child(n)))
+                            .children((!e.tags.is_empty()).then(|| {
+                                div()
+                                    .text_size(small)
+                                    .text_color(hsla(t.accent))
+                                    .child(preview::tag_line(&e.tags))
+                            }))
+                    });
                 let meta = div()
                     .flex()
                     .flex_col()
@@ -2855,7 +2895,7 @@ impl Popup {
                     )
                     .child(meta_line("app", e.app_class.clone()))
                     .child(meta_line(
-                        "title",
+                        "window",
                         if e.window_title.is_empty() {
                             "(none)".into()
                         } else {
@@ -3020,6 +3060,7 @@ impl Popup {
                 div()
                     .flex()
                     .flex_col()
+                    .children(annotations)
                     .child(meta)
                     .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(8.)))
                     .children(remote_hint)

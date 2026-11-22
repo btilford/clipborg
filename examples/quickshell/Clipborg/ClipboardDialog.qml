@@ -864,6 +864,27 @@ PanelWindow {
         case "fetch":
             root.fetchRemote(true);
             break;
+        case "meta": {
+            const item = root.selectedClip();
+            if (!item) {
+                root.setStatus("E35: No clip selected", true);
+                break;
+            }
+            const req = Object.assign({ op: "meta_edit", id: item.id }, c.edit);
+            const id = item.id;
+            root.sendReq({
+                kind: "meta_edit",
+                cb: function (msg) {
+                    if (msg.error) {
+                        root.setStatus("E: " + msg.error, true);
+                    } else if (root.selectedId === id) {
+                        // the list requeries on the daemon's change event; the pane re-gets
+                        previewDebounce.restart();
+                    }
+                }
+            }, req);
+            break;
+        }
         case "play":
             if (!root.isMediaClip(root.previewEntry))
                 root.setStatus("E: not a media clip (a media file path, or a URL with [remote] media = \"ask\")", true);
@@ -1149,12 +1170,15 @@ PanelWindow {
             });
             return;
         }
-        const q = root.query.trim();
+        // a `tag:` word filters by tag; the rest is the text search
+        const st = Cmd.splitTag(root.query);
+        const q = st.query;
         sendReq({
             kind: "list"
         }, {
             op: "list",
             query: q.length ? q : undefined,
+            tag: st.tag !== null ? st.tag : undefined,
             category: root.tab.categories.length ? root.tab.categories : undefined,
             limit: root.settings.values.limit,
             group_by: root.treeMode ? (root.tab.byHost ? "host" : "app") : undefined
@@ -1790,8 +1814,10 @@ PanelWindow {
         return {
             kind: "clip",
             id: c.id,
-            label: c.preview,
-            sub: (badge.length ? badge + "  " : "") + c.category + (c.use_count > 1 ? "  ·  x" + c.use_count : ""),
+            label: Preview.entryTitle(c) || c.preview,
+            preview: c.preview, // the URL head, for grouping by site (label may be a title)
+            sub: (badge.length ? badge + "  " : "") + c.category + (c.use_count > 1 ? "  ·  x" + c.use_count : "")
+                + (c.tags && c.tags.length ? "  ·  " + Preview.tagLine(c.tags) : ""),
             category: c.category,
             pin_mode: pinMode,
             app_class: c.app_class || "",
@@ -1955,7 +1981,7 @@ PanelWindow {
         } else if (item.kind === "clip") {
             // jump to the header this row sits under, whichever kind that is
             const wKey = root.tab.byHost
-                ? "host:" + (root.hostOf(item.label) || root.noHost)
+                ? "host:" + (root.hostOf(item.preview || item.label) || root.noHost)
                 : item.app_class + "|||" + item.window_title;
             const idx = root.results.findIndex(r => root.isHeader(r) && r.key === wKey);
             if (idx >= 0)
@@ -2792,6 +2818,7 @@ PanelWindow {
                                 anchors.verticalCenter: parent.verticalCenter
                                 Text {
                                     text: modelData.label
+                                    textFormat: Text.PlainText // a fetched title is not markup
                                     color: theme.fg
                                     font.family: theme.fontUi
                                     font.pixelSize: theme.fontSize
@@ -2800,6 +2827,7 @@ PanelWindow {
                                 }
                                 Text {
                                     text: modelData.sub || ""
+                                    textFormat: Text.PlainText
                                     visible: !!modelData.sub
                                     color: theme.subtext
                                     font.family: theme.fontUi
@@ -2864,6 +2892,49 @@ PanelWindow {
                         anchors.margins: theme.pad
                         spacing: theme.pad
 
+                        // what the clip is called and what was said about it: its own title,
+                        // note and tags (:title :note :tag), or a fetched page title. Plain
+                        // text: a fetched title is the page's to choose, not markup.
+                        Column {
+                            readonly property string metaTitle: Preview.entryTitle(previewPane.entry)
+                            readonly property string metaNote: Preview.metaValue(previewPane.entry, "note")
+                            readonly property var metaTags: previewPane.entry && previewPane.entry.tags ? previewPane.entry.tags : []
+                            visible: metaTitle.length > 0 || metaNote.length > 0 || metaTags.length > 0
+                            width: parent.width
+                            spacing: 2
+                            Text {
+                                visible: text.length > 0
+                                width: parent.width
+                                text: parent.metaTitle
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: theme.fg
+                                font.family: theme.fontUi
+                                font.pixelSize: theme.fontSize
+                                font.bold: true
+                            }
+                            Text {
+                                visible: text.length > 0
+                                width: parent.width
+                                text: parent.metaNote
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: theme.fg
+                                font.family: theme.fontUi
+                                font.pixelSize: theme.fontSize - 1
+                            }
+                            Text {
+                                visible: text.length > 0
+                                width: parent.width
+                                text: Preview.tagLine(parent.metaTags)
+                                textFormat: Text.PlainText
+                                color: theme.accent
+                                font.family: theme.fontMono
+                                font.pixelSize: theme.fontSize - 2
+                                elide: Text.ElideRight
+                            }
+                        }
+
                         // header block: same fields as the TUI's draw_detail
                         Column {
                             width: parent.width
@@ -2887,7 +2958,7 @@ PanelWindow {
                             }
                             Text {
                                 width: parent.width
-                                text: previewPane.entry ? ("title: " + (previewPane.entry.window_title || "(none)")) : ""
+                                text: previewPane.entry ? ("window: " + (previewPane.entry.window_title || "(none)")) : ""
                                 color: theme.subtext
                                 font.family: theme.fontMono
                                 font.pixelSize: theme.fontSize - 2
