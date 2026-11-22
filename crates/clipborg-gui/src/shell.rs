@@ -419,7 +419,13 @@ pub fn run(
         status: Status::Failed(msg),
         truncated: false,
     };
+    use std::os::unix::process::CommandExt;
+    // Own process group, so cancel/timeout can kill the whole command. Killing only `sh`
+    // is not enough: dash (Debian's /bin/sh) forks the last command instead of exec'ing
+    // it, so the real work outlives its shell, keeps the stdout/stderr pipes open, and
+    // the readers below block until it exits on its own.
     let mut child = match Command::new("sh")
+        .process_group(0)
         .arg("-c")
         .arg(cmdline)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -444,6 +450,19 @@ pub fn run(
     let out = read_capped(child.stdout.take().expect("piped"));
     let err = read_capped(child.stderr.take().expect("piped"));
 
+    let kill_group = |child: &mut std::process::Child| {
+        // The group id is the child's pid (process_group(0)). It cannot have been reused:
+        // the child is not reaped until the wait() right after this.
+        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: kill(2) with a negative pid signals that process group; no memory
+            // is touched.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -457,13 +476,11 @@ pub fn run(
             Err(e) => break Status::Failed(e.to_string()),
         }
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(&mut child);
             break Status::Killed;
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(&mut child);
             break Status::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(15));
@@ -586,6 +603,23 @@ mod tests {
         let out = run("sleep 5", &[], None, cancel, TIMEOUT);
         assert_eq!(out.status, Status::Killed);
         assert!(started.elapsed() < Duration::from_secs(2));
+
+        // `sleep 5; :` makes every shell fork `sleep` rather than exec it (dash does that
+        // even for a lone `sleep 5`), so the work outlives `sh`. Killing only the shell
+        // left `sleep` holding the output pipes and run() blocked until it exited.
+        let started = Instant::now();
+        let out = run(
+            "sleep 5; :",
+            &[],
+            None,
+            Default::default(),
+            Duration::from_millis(100),
+        );
+        assert_eq!(out.status, Status::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "grandchild killed too"
+        );
 
         let out = run(
             &format!("head -c {} /dev/zero", OUTPUT_CAP * 2),
