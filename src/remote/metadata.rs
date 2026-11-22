@@ -114,7 +114,7 @@ fn store(
 /// queue; from the CLI or TUI (another process) the daemon is asked to queue it, since only
 /// the daemon touches the network. No daemon running: nothing is fetched (`clipborg meta
 /// refetch` does it later).
-pub fn on_inserted(conn: &Connection, config: &Config, id: i64) {
+pub(super) fn on_inserted(conn: &Connection, config: &Config, id: i64) {
     let Ok(entry) = db::get(conn, id) else {
         return;
     };

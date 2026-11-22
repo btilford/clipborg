@@ -61,15 +61,12 @@ pub fn insert_text(
         register: meta.register,
         ..Default::default()
     };
-    let id = match db::insert_or_merge(conn, &entry, config.capture.dedup_window_secs)? {
-        db::InsertOutcome::Inserted(id) => {
-            crate::remote::metadata::on_inserted(conn, config, id);
-            id
-        }
-        db::InsertOutcome::Merged(id) | db::InsertOutcome::Bumped(id) => id,
+    let id = match crate::remote::insert_or_merge(conn, config, &entry)? {
+        db::InsertOutcome::Inserted(id)
+        | db::InsertOutcome::Merged(id)
+        | db::InsertOutcome::Bumped(id) => id,
     };
-    unlink_images(&db::prune(conn, &config.retention)?);
-    crate::remote::clear_deleted(conn, config);
+    unlink_images(&crate::remote::prune(conn, config)?);
     Ok(Inserted::Stored(id))
 }
 

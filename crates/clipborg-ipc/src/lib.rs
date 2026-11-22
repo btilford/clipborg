@@ -368,8 +368,8 @@ pub struct FetchReq {
     pub viewport: Option<Viewport>,
 }
 
-/// One URL's outcome: a local `path`, or the reason it was `refused` (policy, size, timeout,
-/// HTTP status, not an image, …). Exactly one of the two is set.
+/// One URL's outcome: a local `path`, the reason it was `refused` (policy, size, timeout,
+/// HTTP status, not an image, …), or a `stream` URL. Exactly one of the three is set.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct FetchItem {
     pub url: String,
@@ -380,6 +380,38 @@ pub struct FetchItem {
     /// `media` with `media_delivery = "stream"`: the URL the player streams (instead of `path`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
+}
+
+// The ways to build a `FetchItem`, one per outcome, so a producer can't set two at once. Not an
+// enum: the item is a wire type whose flat JSON (`url` plus whichever optional key is set) the
+// QML dialog and the GUI read, and an enum would need custom serde to keep that byte-identical.
+impl FetchItem {
+    /// `url` was fetched to the local file `path`.
+    pub fn fetched(url: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            path: Some(path.into()),
+            ..Self::default()
+        }
+    }
+
+    /// `url` was not fetched, for `why`.
+    pub fn refused(url: impl Into<String>, why: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            refused: Some(why.into()),
+            ..Self::default()
+        }
+    }
+
+    /// `url` is not downloaded: the player streams `stream` instead.
+    pub fn streaming(url: impl Into<String>, stream: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            stream: Some(stream.into()),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

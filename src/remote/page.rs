@@ -133,12 +133,7 @@ pub(super) fn fetch_page(
         }),
     };
     let item = match shot {
-        Ok(p) => FetchItem {
-            url: url.into(),
-            path: Some(p.to_string_lossy().into_owned()),
-            refused: None,
-            stream: None,
-        },
+        Ok(p) => FetchItem::fetched(url, p.to_string_lossy()),
         // No browser, or it failed: the page's own preview image, under the same rules.
         Err(why) => match meta.as_ref().and_then(|m| m.image.as_deref()) {
             Some(img) => {

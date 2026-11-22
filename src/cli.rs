@@ -436,8 +436,7 @@ pub fn run() -> Result<()> {
                 let e = db::get(&conn, id)?;
                 crate::editing::edit_in_editor(e.content.as_deref().unwrap_or_default())?
             };
-            db::edit_content(&conn, id, &new_content)?;
-            crate::remote::metadata::on_inserted(&conn, &config, id);
+            crate::remote::edit_content(&conn, &config, id, &new_content)?;
         }
         Command::Actions { id, json } => {
             let e = db::get(&conn, id)?;
@@ -532,9 +531,8 @@ pub fn run() -> Result<()> {
             if !yes && !confirm(&format!("delete {} entries?", victims.len()))? {
                 return Ok(());
             }
-            let images = db::delete_ids(&conn, &victims)?;
+            let images = crate::remote::delete_ids(&conn, &config, &victims)?;
             unlink_images(&images);
-            crate::remote::clear_deleted(&conn, &config);
             eprintln!("deleted {} entries", victims.len());
         }
         Command::Insert {
@@ -806,8 +804,7 @@ pub fn run() -> Result<()> {
             db::edit_meta(&conn, edit.0, &edit.1)?;
         }
         Command::Prune => {
-            unlink_images(&db::prune(&conn, &config.retention)?);
-            crate::remote::clear_deleted(&conn, &config);
+            unlink_images(&crate::remote::prune(&conn, &config)?);
         }
         Command::Tui => {
             use std::io::IsTerminal;

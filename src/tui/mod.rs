@@ -1201,11 +1201,10 @@ fn run_app(
                         .filter_map(|id| db::get(conn, *id).ok())
                         .collect();
                     let n = victims.len();
-                    let images = db::delete_ids(conn, &victims)?;
+                    let images = crate::remote::delete_ids(conn, config, &victims)?;
                     for p in images {
                         let _ = std::fs::remove_file(p);
                     }
-                    crate::remote::clear_deleted(conn, config);
                     app.status = format!("deleted {n} entries");
                     app.mode = Mode::Normal;
                     app.reload(conn)?;
@@ -1221,11 +1220,10 @@ fn run_app(
                     if typed == &count.to_string() || typed.eq_ignore_ascii_case("yes") {
                         let victims = db::delete_candidates(conn, filter)?;
                         let n = victims.len();
-                        let images = db::delete_ids(conn, &victims)?;
+                        let images = crate::remote::delete_ids(conn, config, &victims)?;
                         for p in images {
                             let _ = std::fs::remove_file(p);
                         }
-                        crate::remote::clear_deleted(conn, config);
                         app.status = format!("deleted {n} entries");
                         app.bulk = BulkDeleteState::default();
                         app.mode = Mode::Normal;
@@ -1694,10 +1692,9 @@ fn edit_entry_content(
     terminal.clear()?;
     match edit_result {
         Ok(new_content) => {
-            db::edit_content(conn, id, &new_content)?;
-            // classify the new content (and with `metadata = "on"`, have the daemon read its
-            // page)
-            crate::remote::metadata::on_inserted(conn, config, id);
+            // (also classifies the new content, and with `metadata = "on"` has the daemon read
+            // its page)
+            crate::remote::edit_content(conn, config, id, &new_content)?;
             app.status = format!("edited #{id}");
             app.reload(conn)?;
         }
