@@ -245,34 +245,49 @@ function highlightFile(lang) {
 // (the `fetch` op). Those, and only those, stay images, of the cached file; see `disarm`.
 function colorLinks(md, hex, fetched) {
     var out = [];
-    var chunk = [];
+    // an unclosed fence runs to the end, as in CommonMark
+    forEachOutsideFence(String(md).split("\n"), function (run) {
+        disarm(run.join("\n"), fetched).split("\n").forEach(function (l) { out.push(l); });
+    }, function (l) { out.push(l); });
+    return recolor(out, hex);
+}
+
+// Walks `ls` (an array of lines) and splits it at CommonMark fences. `onText(run)` gets each
+// maximal run of lines outside a fence (never an empty run), in order, before the fence that
+// ends it; `onFence(line, isOpen)` (optional) gets every line of a fence — opener, body and
+// closer — with `isOpen` true for the opener. An unclosed fence runs to the end. `stripCR`
+// makes the fence tests ignore a trailing "\r"; the lines handed to the callbacks stay as is.
+function forEachOutsideFence(ls, onText, onFence, stripCR) {
+    var run = [];
     var fence = null; // the opening marker while inside a fenced block
     var flush = function () {
-        if (!chunk.length)
+        if (!run.length)
             return;
-        disarm(chunk.join("\n"), fetched).split("\n").forEach(function (l) { out.push(l); });
-        chunk = [];
+        var r = run;
+        run = [];
+        onText(r);
     };
-    var ls = String(md).split("\n");
     for (var i = 0; i < ls.length; i++) {
         var l = ls[i];
+        var t = stripCR ? l.replace(/\r$/, "") : l;
         if (fence) {
-            out.push(l);
-            if (isFenceClose(l, fence))
+            if (onFence)
+                onFence(l, false);
+            if (isFenceClose(t, fence))
                 fence = null;
             continue;
         }
-        var open = fenceOpen(l);
+        var open = fenceOpen(t);
         if (open) {
             flush();
             fence = open;
-            out.push(l);
+            if (onFence)
+                onFence(l, true);
             continue;
         }
-        chunk.push(l);
+        run.push(l);
     }
-    flush(); // an unclosed fence runs to the end, as in CommonMark
-    return recolor(out, hex);
+    flush();
 }
 
 // A fence opener's marker (``` / ~~~ …), or null. CommonMark: up to 3 spaces of indent, three
@@ -358,33 +373,12 @@ function imageSpans(s) {
 // The distinct http(s) image URLs outside fenced code, first-seen order, at most MAX_IMAGES.
 function imageUrls(md) {
     var urls = [];
-    var chunk = [];
-    var fence = null;
-    var take = function () {
-        imageSpans(chunk.join("\n")).forEach(function (sp) {
+    forEachOutsideFence(String(md || "").split("\n"), function (run) {
+        imageSpans(run.join("\n")).forEach(function (sp) {
             if (/^https?:\/\//i.test(sp.url) && urls.indexOf(sp.url) < 0 && urls.length < MAX_IMAGES)
                 urls.push(sp.url);
         });
-        chunk = [];
-    };
-    var ls = String(md || "").split("\n");
-    for (var i = 0; i < ls.length; i++) {
-        var l = ls[i].replace(/\r$/, "");
-        if (fence) {
-            if (isFenceClose(l, fence))
-                fence = null;
-            continue;
-        }
-        var open = fenceOpen(l);
-        if (open) {
-            take();
-            fence = open;
-            continue;
-        }
-        chunk.push(ls[i]);
-    }
-    if (!fence)
-        take();
+    }, null, true);
     return urls;
 }
 
@@ -428,36 +422,31 @@ function fetchSummary(loaded, refused) {
 
 function recolor(lines, hex) {
     var out = [];
-    var fence = null;
     // Indented code (4 spaces / a tab) can't interrupt a paragraph, so it starts after a blank
     // line; HTML inserted there would show literally.
     var prevBlank = true, indented = false;
-    for (var i = 0; i < lines.length; i++) {
-        var l = lines[i];
-        if (fence) {
-            if (isFenceClose(l, fence))
-                fence = null;
-            out.push(l);
-            continue;
+    forEachOutsideFence(lines, function (run) {
+        run.forEach(function (l) {
+            var blank = !l.trim().length;
+            indented = !blank && /^( {4}|\t)/.test(l) && (prevBlank || indented);
+            prevBlank = blank;
+            if (indented) {
+                out.push(l);
+                return;
+            }
+            // odd segments are code spans: leave them as they are
+            out.push(l.split(/(`+[^`]*`+)/).map(function (seg, k) {
+                return k % 2 ? seg : linkSegment(seg, hex);
+            }).join(""));
+        });
+    }, function (l, isOpen) {
+        out.push(l);
+        // an opener is a non-blank, non-indented line to the state that follows
+        if (isOpen) {
+            prevBlank = false;
+            indented = false;
         }
-        var open = fenceOpen(l);
-        var blank = !l.trim().length;
-        indented = !blank && /^( {4}|\t)/.test(l) && (prevBlank || indented);
-        prevBlank = blank;
-        if (open) {
-            fence = open;
-            out.push(l);
-            continue;
-        }
-        if (indented) {
-            out.push(l);
-            continue;
-        }
-        // odd segments are code spans: leave them as they are
-        out.push(l.split(/(`+[^`]*`+)/).map(function (seg, k) {
-            return k % 2 ? seg : linkSegment(seg, hex);
-        }).join(""));
-    }
+    });
     return out.join("\n");
 }
 
@@ -490,33 +479,13 @@ function swappedPaths(md, fetched) {
     var out = [];
     if (!fetched)
         return out;
-    var chunk = [];
-    var fence = null;
-    var take = function () {
-        var s = chunk.join("\n").replace(/[]/g, "");
+    forEachOutsideFence(String(md || "").split("\n"), function (run) {
+        var s = run.join("\n").replace(/[]/g, "");
         imageSpans(s).forEach(function (sp) {
             if (Object.prototype.hasOwnProperty.call(fetched, sp.url) && typeof fetched[sp.url] === "string" && fetched[sp.url])
                 out.push(fetched[sp.url]);
         });
-        chunk = [];
-    };
-    var ls = String(md || "").split("\n");
-    for (var i = 0; i < ls.length; i++) {
-        var l = ls[i];
-        if (fence) {
-            if (isFenceClose(l, fence))
-                fence = null;
-            continue;
-        }
-        var open = fenceOpen(l);
-        if (open) {
-            take();
-            fence = open;
-            continue;
-        }
-        chunk.push(l);
-    }
-    take();
+    });
     return out;
 }
 
@@ -578,6 +547,7 @@ function pageSummary(items) {
 // ---- media ([remote] media, and local media files) ------------------------------------------
 // Ports of the GPUI popup's `preview::local_media` / `media_hint`.
 
+// Copy of the Rust list; `clipborg_ipc` is the source of truth.
 var MEDIA_EXTS = ["mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "ogg", "oga", "opus", "flac", "wav", "aac"];
 
 function isMediaPath(p) {
