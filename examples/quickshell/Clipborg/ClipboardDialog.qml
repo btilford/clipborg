@@ -2804,7 +2804,7 @@ PanelWindow {
                             fillMode: Image.PreserveAspectFit
                             asynchronous: true
                             cache: false // a movie's frames aren't worth pinning in the pixmap cache
-                            playing: visible && root.visible
+                            playing: root.visible
                             source: previewPane.animated ? ("file://" + previewPane.entry.image_path) : ""
                         }
                         Text {
@@ -2859,7 +2859,10 @@ PanelWindow {
                                 horizontalAlignment: Image.AlignLeft
                                 asynchronous: true
                                 cache: false
-                                playing: visible && root.visible
+                                // decode cap, as the still Image had: a full-size screenshot
+                                // would otherwise be decoded whole
+                                sourceSize.width: 1024
+                                playing: root.visible
                                 source: pageCard.thumb ? Preview.fileUri(pageCard.thumb) : ""
                             }
                             Text {
@@ -2955,6 +2958,20 @@ PanelWindow {
                                         return;
                                     }
                                     const plain = getText(0, length);
+                                    // The mapping only holds if every image character is a swapped
+                                    // file. An image that is not swapped (still remote, blocked,
+                                    // not fetched) also yields U+FFFC and would shift every later
+                                    // one: when the counts disagree, show no overlay rather than
+                                    // one in the wrong place.
+                                    let chars = 0;
+                                    for (let i = 0; i < plain.length; i++) {
+                                        if (plain.charCodeAt(i) === 0xFFFC)
+                                            chars++;
+                                    }
+                                    if (chars !== paths.length) {
+                                        animatedRects = [];
+                                        return;
+                                    }
                                     const out = [];
                                     let k = 0;
                                     for (let i = 0; i < plain.length && k < paths.length; i++) {
@@ -2969,11 +2986,19 @@ PanelWindow {
                                         // bottom less the font's descent
                                         out.push({ x: r.x, w: next.y === r.y ? next.x - r.x : 0, bottom: r.y + r.height - previewMetrics.descent, src: Preview.fileUri(p) });
                                     }
-                                    animatedRects = out;
+                                    // only on a real change: a new array rebuilds the Repeater and
+                                    // would restart every animation
+                                    if (JSON.stringify(out) !== JSON.stringify(animatedRects))
+                                        animatedRects = out;
                                 }
                                 onTextChanged: Qt.callLater(placeAnimated)
                                 onWidthChanged: Qt.callLater(placeAnimated)
+                                // An image loading changes its line's height / the text's extent,
+                                // which is what moves the overlay. The overlays are siblings, not
+                                // part of the layout, so this cannot feed back into itself.
                                 onContentHeightChanged: Qt.callLater(placeAnimated)
+                                onContentWidthChanged: Qt.callLater(placeAnimated)
+                                onLineCountChanged: Qt.callLater(placeAnimated)
                                 FontMetrics {
                                     id: previewMetrics
                                     font: previewText.font
