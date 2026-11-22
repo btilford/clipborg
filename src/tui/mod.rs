@@ -1036,12 +1036,9 @@ fn run_app(
                     });
                     match src {
                         Some(path) => {
-                            disable_raw_mode()?;
-                            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                            let res = editing::open_in_editor(&path);
-                            enable_raw_mode()?;
-                            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-                            terminal.clear()?;
+                            let res = with_terminal_suspended(terminal, || {
+                                editing::open_in_editor(&path)
+                            })?;
                             match res {
                                 Ok(()) => app.status = format!("edited {path}"),
                                 Err(err) => app.status = format!("edit failed: {err:#}"),
@@ -1668,6 +1665,22 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
     }
 }
 
+/// Hand the terminal to a foreground program (an editor): leave raw mode and the alternate
+/// screen, run `f`, then take both back and clear. The terminal is restored on every path
+/// out of `f`, its `Err` included, because `f`'s result is returned only after re-entering.
+fn with_terminal_suspended<T>(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    f: impl FnOnce() -> T,
+) -> Result<T> {
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let out = f();
+    enable_raw_mode()?;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    Ok(out)
+}
+
 /// Edit an entry's stored content in `$EDITOR` (temp file + write-back to the
 /// db). The `E` binding, and the fallback for `e` when an entry has no on-disk
 /// source file.
@@ -1686,12 +1699,7 @@ fn edit_entry_content(
     }
     let id = e.id;
     let current = e.content.clone().unwrap_or_default();
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    let edit_result = editing::edit_in_editor(&current);
-    enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    terminal.clear()?;
+    let edit_result = with_terminal_suspended(terminal, || editing::edit_in_editor(&current))?;
     match edit_result {
         Ok(new_content) => {
             db::edit_content(conn, id, &new_content)?;
@@ -1719,12 +1727,7 @@ fn edit_entry_meta(
     let before = db::meta_rows(conn, id)?;
     let detected = db::detected_category(conn, id)?;
     let form = crate::metaedit::buffer(id, &before, &detected);
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    let edited = editing::edit_in_editor(&form);
-    enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    terminal.clear()?;
+    let edited = with_terminal_suspended(terminal, || editing::edit_in_editor(&form))?;
     let result = edited.and_then(|text| {
         let edit = crate::metaedit::diff(&before, &text)?;
         if edit.is_empty() {
@@ -1831,12 +1834,7 @@ fn start_llm_run(
         }
     };
     if force_edit || app.llm.effective_edit_before_send(&prompt) {
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        let edited = editing::edit_in_editor(&composed);
-        enable_raw_mode()?;
-        execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-        terminal.clear()?;
+        let edited = with_terminal_suspended(terminal, || editing::edit_in_editor(&composed))?;
         match edited {
             Ok(c) => composed = c,
             Err(e) => {
