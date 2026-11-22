@@ -168,6 +168,9 @@ deny:
   # published; a shallow clone would scan a few commits and report clean.
   variables:
     GIT_DEPTH: "0"
+    # Fresh clone: a reused workspace keeps refs to branches since deleted (it kept
+    # the negative-control commit), so `--all` would scan history no remote has.
+    GIT_STRATEGY: clone
   cache: []
 
 # Every commit on every ref this clone has. `--not --glob=refs/spice/*` drops
@@ -212,6 +215,7 @@ private-content:
   image: $RUST_IMAGE
   variables:
     GIT_DEPTH: "0"
+    GIT_STRATEGY: clone
   cache: []
   script:
     - perl scripts/check-private-strings.pl
