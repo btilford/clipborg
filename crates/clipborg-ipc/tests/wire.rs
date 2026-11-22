@@ -482,3 +482,28 @@ fn list_filters_by_tag_and_subcategory() {
     let c: ConfigResp = serde_json::from_value(json!({"remote": {"metadata": "on"}})).unwrap();
     assert_eq!(c.remote_mode("metadata"), RemoteMode::On);
 }
+
+/// `FetchItem` is flat JSON the QML dialog reads: `url` plus whichever one outcome key is set,
+/// the others absent. The constructors must produce exactly these shapes.
+#[test]
+fn fetch_item_wire_shape() {
+    let cases = [
+        (
+            FetchItem::fetched("https://h/a.png", "/c/a.png"),
+            json!({"url": "https://h/a.png", "path": "/c/a.png"}),
+        ),
+        (
+            FetchItem::refused("https://h/a.png", "private address"),
+            json!({"url": "https://h/a.png", "refused": "private address"}),
+        ),
+        (
+            FetchItem::streaming("https://h/v", "https://cdn/v.mp4"),
+            json!({"url": "https://h/v", "stream": "https://cdn/v.mp4"}),
+        ),
+    ];
+    for (item, want) in cases {
+        assert_eq!(serde_json::to_value(&item).unwrap(), want);
+        let back: FetchItem = serde_json::from_value(want).unwrap();
+        assert_eq!(back, item);
+    }
+}

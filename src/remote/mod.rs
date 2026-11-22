@@ -240,12 +240,7 @@ pub fn prune(conn: &Connection, config: &Config) -> anyhow::Result<Vec<String>> 
 }
 
 fn refused(url: String, why: impl Into<String>) -> FetchItem {
-    FetchItem {
-        url,
-        path: None,
-        refused: Some(why.into()),
-        stream: None,
-    }
+    FetchItem::refused(url, why)
 }
 
 /// One image: from the cache if it's there, else downloaded, checked to really be an image
@@ -257,12 +252,7 @@ fn fetch_image(remote: &Remote, cache: &Cache, entry_id: i64, url: &str) -> Fetc
         return refused(url.into(), why);
     }
     if let Some(p) = cache.lookup(entry_id, &key) {
-        return FetchItem {
-            url: url.into(),
-            path: Some(p.to_string_lossy().into_owned()),
-            refused: None,
-            stream: None,
-        };
+        return FetchItem::fetched(url, p.to_string_lossy());
     }
     let outcome = download(remote, url, "image/*").and_then(|bytes| {
         let ext = image_ext(&bytes).ok_or("not an image (or not PNG/JPEG/GIF/WebP/BMP)")?;
@@ -271,12 +261,7 @@ fn fetch_image(remote: &Remote, cache: &Cache, entry_id: i64, url: &str) -> Fetc
             .map_err(|e| format!("cache: {e:#}"))
     });
     match outcome {
-        Ok(p) => FetchItem {
-            url: url.into(),
-            path: Some(p.to_string_lossy().into_owned()),
-            refused: None,
-            stream: None,
-        },
+        Ok(p) => FetchItem::fetched(url, p.to_string_lossy()),
         Err(why) => {
             tracing::debug!(why, "remote: fetch refused"); // never the URL: it is clip content
             refused(url.into(), why)
