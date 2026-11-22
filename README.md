@@ -217,6 +217,10 @@ In the TUI, `e` edits an entry's *source* — the file a file-path/files entry
 points at, or the originating file recorded by the nvim yank hook — while `E`
 edits the stored clipboard content itself (temp file, written back to the
 db). Entries with no on-disk source fall back to content editing on `e`.
+`m` edits the entry's title, note, category override and tags in `$EDITOR` (the
+same form as `clipborg meta edit`); a title replaces the raw preview in the list,
+tags show after it, and the filter prompt (`f`) takes `tag:X` (a leading `#` and case are ignored; repeat it or use `tag:a,b` to
+match any of several tags). `m` works from either pane.
 
 `i` opens the LLM prompt picker for the selected entry; a spinner
 runs in the status line while the harness works and `Esc` cancels it. `t` in
