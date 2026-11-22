@@ -559,7 +559,8 @@ fn attach_meta(conn: &Connection, entries: &mut [Entry]) -> Result<()> {
     let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
     for chunk in ids.chunks(500) {
         let marks = vec!["?"; chunk.len()].join(",");
-        // 'fetched' sorts before 'user', so a user row overwrites the fetched one.
+        // `MetaSource::Fetched` sorts before `User` as text, so a user row overwrites the
+        // fetched one (`source_sort_order_user_after_fetched` pins this).
         let mut stmt = conn.prepare(&format!(
             "SELECT entry_id, key, value FROM entry_meta WHERE entry_id IN ({marks})
              ORDER BY entry_id, key, source"
@@ -625,18 +626,14 @@ pub fn meta_rows(conn: &Connection, id: i64) -> Result<MetaResp> {
             Ok(MetaRow {
                 key: r.get(0)?,
                 value: r.get(1)?,
-                source: match source.as_str() {
-                    "user" => MetaSource::User,
-                    "fetched" => MetaSource::Fetched,
-                    // never mislabel a row of unknown provenance as fetched
-                    other => {
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            format!("unknown metadata source {other:?}").into(),
-                        ));
-                    }
-                },
+                // never mislabel a row of unknown provenance as fetched
+                source: MetaSource::parse(&source).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        format!("unknown metadata source {source:?}").into(),
+                    )
+                })?,
                 updated_at: r.get(3)?,
             })
         })?
@@ -646,6 +643,24 @@ pub fn meta_rows(conn: &Connection, id: i64) -> Result<MetaResp> {
         .query_map([id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(MetaResp { rows, tags })
+}
+
+/// Insert or update one `(entry, key, source)` metadata value.
+fn upsert_meta(
+    conn: &Connection,
+    entry_id: i64,
+    key: &str,
+    value: &str,
+    source: MetaSource,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO entry_meta (entry_id, key, value, source, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (entry_id, key, source) DO UPDATE SET value = ?3, updated_at = ?5",
+        params![entry_id, key, value, source.as_str(), now],
+    )?;
+    Ok(())
 }
 
 /// Apply a `meta_edit` to the user's rows, atomically: everything is validated first, so a
@@ -679,17 +694,12 @@ pub fn edit_meta(conn: &Connection, id: i64, edit: &MetaEditReq) -> Result<()> {
     let ts = now();
     for k in &edit.unset {
         tx.execute(
-            "DELETE FROM entry_meta WHERE entry_id = ?1 AND key = ?2 AND source = 'user'",
-            params![id, k],
+            "DELETE FROM entry_meta WHERE entry_id = ?1 AND key = ?2 AND source = ?3",
+            params![id, k, MetaSource::User.as_str()],
         )?;
     }
     for (k, v) in &edit.set {
-        tx.execute(
-            "INSERT INTO entry_meta (entry_id, key, value, source, updated_at)
-             VALUES (?1, ?2, ?3, 'user', ?4)
-             ON CONFLICT (entry_id, key, source) DO UPDATE SET value = ?3, updated_at = ?4",
-            params![id, k, v, ts],
-        )?;
+        upsert_meta(&tx, id, k, v, MetaSource::User, ts)?;
     }
     for t in &tag_remove {
         tx.execute(
@@ -713,8 +723,8 @@ fn check_limits(conn: &Connection, id: i64) -> Result<()> {
     let keys: i64 = conn.query_row(
         // the user's own only: fetched rows are capped by `set_fetched`, and must never be what
         // blocks an edit
-        "SELECT COUNT(*) FROM entry_meta WHERE entry_id = ?1 AND source = 'user'",
-        [id],
+        "SELECT COUNT(*) FROM entry_meta WHERE entry_id = ?1 AND source = ?2",
+        params![id, MetaSource::User.as_str()],
         |r| r.get(0),
     )?;
     if keys as usize > rules::MAX_KEYS {
@@ -751,11 +761,11 @@ pub fn set_fetched(conn: &Connection, id: i64, values: &[(&str, String)]) -> Res
 pub fn url_ids_without_fetched(conn: &Connection) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
         "SELECT id FROM entries WHERE category = 'url' AND NOT EXISTS \
-         (SELECT 1 FROM entry_meta m WHERE m.entry_id = entries.id AND m.source = 'fetched') \
+         (SELECT 1 FROM entry_meta m WHERE m.entry_id = entries.id AND m.source = ?1) \
          ORDER BY id",
     )?;
     let ids = stmt
-        .query_map([], |r| r.get(0))?
+        .query_map([MetaSource::Fetched.as_str()], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     Ok(ids)
 }
@@ -776,8 +786,8 @@ pub fn set_fetched_if(
         }
     }
     tx.execute(
-        "DELETE FROM entry_meta WHERE entry_id = ?1 AND source = 'fetched'",
-        [id],
+        "DELETE FROM entry_meta WHERE entry_id = ?1 AND source = ?2",
+        params![id, MetaSource::Fetched.as_str()],
     )?;
     let ts = now();
     let mut stored = 0;
@@ -800,12 +810,7 @@ pub fn set_fetched_if(
         if stored >= rules::MAX_KEYS / 2 {
             break;
         }
-        tx.execute(
-            "INSERT INTO entry_meta (entry_id, key, value, source, updated_at)
-             VALUES (?1, ?2, ?3, 'fetched', ?4)
-             ON CONFLICT (entry_id, key, source) DO UPDATE SET value = ?3, updated_at = ?4",
-            params![id, k, v, ts],
-        )?;
+        upsert_meta(&tx, id, k, &v, MetaSource::Fetched, ts)?;
         stored += 1;
     }
     refresh_meta_fts(&tx, id)?;
@@ -842,6 +847,7 @@ pub fn refresh_meta_fts(conn: &Connection, id: i64) -> Result<()> {
 /// override included, or a tag). `prune` keeps these: annotating an entry says it is worth
 /// keeping. An empty user value only hides a fetched one (or is a no-op `category`), so it is
 /// not an annotation. An explicit delete still removes annotated rows.
+// Static SQL cannot bind: `'user'` is `MetaSource::User.as_str()`, pinned by a test.
 const ANNOTATED_SQL: &str = "(EXISTS (SELECT 1 FROM entry_meta m WHERE m.entry_id = entries.id \
      AND m.source = 'user' AND m.value != '') OR EXISTS (SELECT 1 FROM entry_tags t WHERE t.entry_id = entries.id))";
 
@@ -899,8 +905,8 @@ pub fn edit_content(conn: &Connection, id: i64, content: &str) -> Result<()> {
     // What was fetched described the old content (a page title for the old URL); the user's
     // own values are about the entry and stay.
     tx.execute(
-        "DELETE FROM entry_meta WHERE entry_id = ?1 AND source = 'fetched'",
-        [id],
+        "DELETE FROM entry_meta WHERE entry_id = ?1 AND source = ?2",
+        params![id, MetaSource::Fetched.as_str()],
     )?;
     refresh_meta_fts(&tx, id)?;
     tx.commit()?;
@@ -1033,6 +1039,23 @@ pub fn prune(conn: &Connection, retention: &crate::config::Retention) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meta_source_stored_form_is_stable() {
+        // stored values and the static SQL literals (`'user'`, `'fetched'`) depend on these
+        assert_eq!(MetaSource::User.as_str(), "user");
+        assert_eq!(MetaSource::Fetched.as_str(), "fetched");
+        for s in [MetaSource::User, MetaSource::Fetched] {
+            assert_eq!(MetaSource::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(MetaSource::parse("other"), None);
+    }
+
+    #[test]
+    fn source_sort_order_user_after_fetched() {
+        // `attach_meta` relies on it: later rows (user) overwrite earlier ones (fetched)
+        assert!(MetaSource::Fetched.as_str() < MetaSource::User.as_str());
+    }
 
     fn mem() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
