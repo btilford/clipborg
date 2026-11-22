@@ -8,6 +8,7 @@
 //! otherwise from a deliberately small content sniffer. A wrong guess costs wrong colours, so
 //! the sniffer only answers when a signal is strong, and plain text is the fallback.
 
+use clipborg_ipc::remote::MEDIA_EXTS;
 use clipborg_ipc::{Entry, PageMeta};
 
 /// Past this, highlighting and Markdown layout cost more than a preview is worth. Plain text
@@ -387,11 +388,7 @@ pub fn site_line(site: Option<&str>, url: &str) -> String {
     }
 }
 
-/// What the player opens: the daemon's `MEDIA_EXTS`.
-const MEDIA_EXTS: &[&str] = &[
-    "mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "ogg", "oga", "opus", "flac", "wav", "aac",
-];
-
+/// What the player opens: [`MEDIA_EXTS`], shared with the daemon.
 pub fn is_media_path(p: &str) -> bool {
     p.rsplit_once('.')
         .is_some_and(|(_, ext)| MEDIA_EXTS.contains(&ext.to_ascii_lowercase().as_str()))

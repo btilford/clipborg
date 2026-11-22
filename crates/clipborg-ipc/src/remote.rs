@@ -212,6 +212,13 @@ fn prose_runs(md: &str) -> Vec<Range<usize>> {
     runs
 }
 
+/// What a downloaded or copied file may be: what both GUIs' players open. The daemon gates
+/// downloads on it and the GUI gates the player on it. The QuickShell dialog can't link this;
+/// `examples/quickshell/Clipborg/preview.js` carries the same list.
+pub const MEDIA_EXTS: &[&str] = &[
+    "mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "ogg", "oga", "opus", "flac", "wav", "aac",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -27,16 +27,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use clipborg_ipc::remote::MEDIA_EXTS;
 use clipborg_ipc::{FetchItem, FetchResp};
 
 use super::page::{is_executable, on_path, resolve_checked, run_bounded_in};
 use super::{Cache, check_url, refused};
 use crate::config::{MediaDelivery, Remote};
-
-/// What a downloaded file may be: what both GUIs' players open.
-pub(crate) const MEDIA_EXTS: &[&str] = &[
-    "mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "ogg", "oga", "opus", "flac", "wav", "aac",
-];
 
 /// The one wording for "over `media_max_bytes`", whichever path noticed.
 pub(super) const TOO_BIG: &str = "larger than media_max_bytes";
