@@ -137,8 +137,7 @@ impl std::str::FromStr for PinMode {
 /// SQL predicate (bind `:now` as the last positional arg after it) selecting
 /// rows that are currently protected from prune/bulk-delete: favorites,
 /// session-pins, and not-yet-expired `until`-pins.
-const PROTECTED_SQL: &str =
-    "(pin_mode = 'forever' OR pin_mode = 'session' OR (pin_mode = 'until' AND (expires_at IS NULL OR expires_at > ?)))";
+const PROTECTED_SQL: &str = "(pin_mode = 'forever' OR pin_mode = 'session' OR (pin_mode = 'until' AND (expires_at IS NULL OR expires_at > ?)))";
 
 /// The row type is the wire type: defined in `clipborg-ipc` so the daemon's storage shape and
 /// what a front-end decodes off the socket cannot drift apart.
@@ -497,8 +496,12 @@ pub fn list(conn: &Connection, f: &ListFilter) -> Result<Vec<Entry>> {
     };
     let tie = sort_key(f.sort.as_deref());
     let order = match f.group_by.as_deref() {
-        Some("app") => format!("ORDER BY app_class COLLATE NOCASE, window_title COLLATE NOCASE, {tie}"),
-        Some("title") => format!("ORDER BY window_title COLLATE NOCASE, app_class COLLATE NOCASE, {tie}"),
+        Some("app") => {
+            format!("ORDER BY app_class COLLATE NOCASE, window_title COLLATE NOCASE, {tie}")
+        }
+        Some("title") => {
+            format!("ORDER BY window_title COLLATE NOCASE, app_class COLLATE NOCASE, {tie}")
+        }
         _ => format!("ORDER BY {tie}"),
     };
     let limit_sql = f.limit.map(|n| format!("LIMIT {n}")).unwrap_or_default();
@@ -860,7 +863,11 @@ pub fn set_pin_mode(
     if mode == PinMode::Until && expires_at.is_none() {
         bail!("pin mode 'until' requires an expires_at timestamp");
     }
-    let expires_at = if mode == PinMode::Until { expires_at } else { None };
+    let expires_at = if mode == PinMode::Until {
+        expires_at
+    } else {
+        None
+    };
     let n = conn.execute(
         "UPDATE entries SET pin_mode=?2, expires_at=?3 WHERE id=?1",
         params![id, mode.as_str(), expires_at],
@@ -1533,7 +1540,8 @@ mod tests {
         let conn = mem();
         let id = id_of(insert_or_merge(&conn, &text_entry("u"), 5).unwrap());
         // the CHECK constraint normally forbids this; bypass it to prove the reader refuses
-        conn.execute_batch("PRAGMA ignore_check_constraints = ON").unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
         conn.execute(
             "INSERT INTO entry_meta (entry_id, key, value, source, updated_at)
              VALUES (?1, 'title', 'x', 'bogus', 0)",

@@ -708,9 +708,11 @@ impl Cache {
                 continue;
             };
             for w in inner.flatten() {
-                let stale = w.file_name().to_str().is_some_and(|n| n.starts_with(".work-"))
-                    && w
-                        .metadata()
+                let stale = w
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".work-"))
+                    && w.metadata()
                         .is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|t| t < hour));
                 if stale {
                     let _ = std::fs::remove_dir_all(w.path());

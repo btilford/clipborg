@@ -206,7 +206,10 @@ impl Selection for MacSelection {
         // next poll tick captures it properly.
         let now = self.pasteboard.changeCount();
         if now != self.change {
-            bail!("pasteboard changed while reading (was {}, now {now})", self.change);
+            bail!(
+                "pasteboard changed while reading (was {}, now {now})",
+                self.change
+            );
         }
 
         // The access the OS may prompt for. Everything skipped upstream — a password, a blocked
