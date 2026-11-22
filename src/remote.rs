@@ -134,6 +134,10 @@ fn refused(url: String, why: impl Into<String>) -> FetchItem {
 /// (by its bytes, not its `Content-Type`), and cached.
 fn fetch_image(remote: &Remote, cache: &Cache, entry_id: i64, url: &str) -> FetchItem {
     let key = Cache::key(url);
+    // The policy applies to a cached file too: a tightened deny_hosts must stop serving it.
+    if let Err(why) = check_url(remote, url) {
+        return refused(url.into(), why);
+    }
     if let Some(p) = cache.lookup(entry_id, &key) {
         return FetchItem {
             url: url.into(),
@@ -272,22 +276,18 @@ fn token_in_query(query: &str) -> Option<&'static str> {
         "idtoken",
         "refreshtoken",
         "apikey",
-        "key",
         "secret",
         "clientsecret",
         "password",
         "passwd",
         "pwd",
-        "pass",
         "auth",
         "authorization",
         "sig",
         "signature",
         "session",
         "sessionid",
-        "sid",
         "jwt",
-        "code",
         "xamzsignature",
         "xamzcredential",
         "xamzsecuritytoken",
@@ -678,6 +678,37 @@ mod tests {
         // a cache-buster or size is not a credential
         assert!(check_url(&r, "https://example.com/a.png?v=1700000000&w=640").is_ok());
         assert!(check_url(&r, "https://example.com/a.png?key").is_ok());
+        // ordinary names that only look secret-ish are fine
+        for u in [
+            "https://example.com/a.png?code=en",
+            "https://example.com/a.png?key=logo",
+            "https://example.com/a.png?sid=12&pass=2",
+        ] {
+            assert!(check_url(&r, u).is_ok(), "{u}");
+        }
+    }
+
+    #[test]
+    fn a_cached_file_is_not_served_once_the_host_is_denied() {
+        let s = serve(routes);
+        let a = format!("http://127.0.0.1:{}/a.png", s.port);
+        let (dir, mut config, conn, id) = setup(allowing(&["127.0.0.1"]), &format!("![a]({a})"));
+        let first = handle_fetch(&conn, &config, req(id, &[])).unwrap();
+        assert!(first.path_for(&a).is_some());
+        let before = s.seen.lock().unwrap().len();
+
+        config.remote.deny_hosts = vec!["127.0.0.1".into()];
+        let again = handle_fetch(&conn, &config, req(id, &[])).unwrap();
+        assert!(again.path_for(&a).is_none());
+        assert!(
+            again.items[0]
+                .refused
+                .as_deref()
+                .unwrap()
+                .contains("deny_hosts")
+        );
+        assert_eq!(s.seen.lock().unwrap().len(), before);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
