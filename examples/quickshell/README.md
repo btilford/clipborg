@@ -235,6 +235,10 @@ address`). The image set is `Clipborg/preview.js`'s `imageUrls` — inline `![](
 `<img src>` tags outside fenced code, at most 16 — and matches the daemon's own
 (`clipborg-ipc`'s `remote::image_spans`), so the images fetched and the images swapped in
 are the same ones. Reference-style images stay links. Images show at their natural size.
+Qt's rich text only draws the first frame of an animation, so each fetched GIF or WebP gets
+an `AnimatedImage` laid exactly over it: the n-th image character in the laid-out text is the
+n-th swapped file (`preview.js` `swappedPaths`), and its rectangle comes from the layout
+(`positionToRectangle`).
 
 ### URL cards (opt-in)
 
@@ -419,5 +423,5 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Preview never loads remote images itself (Markdown images shown as `🖼` links) | ✅ | ✅ |
 | Opt-in remote images: `[remote] preview_images = off\|ask\|on`; `Ctrl+I` / `:fetch`; the daemon downloads (`fetch` op), the preview shows its cached files | ✅ | ✅ |
 | URL card: page screenshot (headless Chromium, run by the daemon) + title / site / description; `[remote] page_thumbnails`, `Ctrl+I` / `:fetch`; `og:image` without a browser; no embedded web view | ✅ | ✅ |
-| Animated GIF / WebP image previews | ✅ `AnimatedImage` | ✅ `img()` frames |
+| Animated GIF / WebP previews: image clips, fetched remote images (from the daemon's cache) and card thumbnails | ✅ `AnimatedImage` (laid over each remote image in the text layout) | ✅ `img()` frames |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

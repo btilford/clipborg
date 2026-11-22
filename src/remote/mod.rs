@@ -884,6 +884,24 @@ mod tests {
         assert!(!p("::"));
     }
 
+    /// The cache keeps a format's own extension: both GUIs pick their animated renderer
+    /// (AnimatedImage, GPUI's frame player) from it, so a GIF/WebP must stay `.gif`/`.webp`.
+    #[test]
+    fn cached_files_keep_their_format() {
+        assert_eq!(
+            image_ext(b"GIF89a\x01\x00\x01\x00\x00\x00\x00"),
+            Some("gif")
+        );
+        assert_eq!(image_ext(b"RIFF\x1a\x00\x00\x00WEBPVP8X"), Some("webp"));
+        assert_eq!(image_ext(PNG), Some("png"));
+        assert_eq!(image_ext(b"\xff\xd8\xff\xe0"), Some("jpg"));
+        assert_eq!(
+            image_ext(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            None
+        );
+        assert_eq!(image_ext(b"<html>"), None);
+    }
+
     #[test]
     fn redirect_locations_join() {
         let base: Uri = "https://h.example/a/b.png?x=1".parse().unwrap();

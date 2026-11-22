@@ -2804,7 +2804,7 @@ PanelWindow {
                             fillMode: Image.PreserveAspectFit
                             asynchronous: true
                             cache: false // a movie's frames aren't worth pinning in the pixmap cache
-                            playing: visible && root.visible
+                            playing: root.visible
                             source: previewPane.animated ? ("file://" + previewPane.entry.image_path) : ""
                         }
                         Text {
@@ -2848,7 +2848,9 @@ PanelWindow {
                             visible: !!pageCard.fetched
                             width: parent.width
                             spacing: 4
-                            Image {
+                            // AnimatedImage: an `og:image` fallback may be an animated GIF/WebP
+                            // (a screenshot is a still PNG, which it shows as one frame)
+                            AnimatedImage {
                                 visible: pageCard.thumb !== "" && status === Image.Ready
                                 width: parent.width
                                 // the thumbnail's own shape, but never more than half the pane
@@ -2856,7 +2858,11 @@ PanelWindow {
                                 fillMode: Image.PreserveAspectFit
                                 horizontalAlignment: Image.AlignLeft
                                 asynchronous: true
+                                cache: false
+                                // decode cap, as the still Image had: a full-size screenshot
+                                // would otherwise be decoded whole
                                 sourceSize.width: 1024
+                                playing: root.visible
                                 source: pageCard.thumb ? Preview.fileUri(pageCard.thumb) : ""
                             }
                             Text {
@@ -2924,16 +2930,91 @@ PanelWindow {
                                 color: theme.fg
                                 font.family: markdown ? theme.fontUi : theme.fontMono
                                 font.pixelSize: theme.fontSize - 1
-                                text: {
+                                readonly property string body: {
                                     const e = previewPane.entry;
                                     if (!e || !e.content)
                                         return "";
                                     const cap = 100000;
-                                    const body = e.content.length > cap ? e.content.slice(0, cap) + "\n… (truncated)" : e.content;
-                                    // links in the accent, not Qt's palette blue (see colorLinks);
-                                    // images the daemon fetched shown from its cache
-                                    const f = root.remoteFetchFor(e.id);
-                                    return markdown ? Preview.colorLinks(body, root.hexColor(theme.accent), f ? f.map : null) : body;
+                                    return e.content.length > cap ? e.content.slice(0, cap) + "\n… (truncated)" : e.content;
+                                }
+                                readonly property var fetchedMap: {
+                                    const f = previewPane.entry ? root.remoteFetchFor(previewPane.entry.id) : null;
+                                    return f ? f.map : null;
+                                }
+                                // links in the accent, not Qt's palette blue (see colorLinks);
+                                // images the daemon fetched shown from its cache
+                                text: markdown ? Preview.colorLinks(body, root.hexColor(theme.accent), fetchedMap) : body
+
+                                // Qt's rich text draws a GIF/WebP as its first frame only. Each
+                                // fetched animated image gets an AnimatedImage laid exactly over
+                                // it: the n-th image character (U+FFFC) in the laid-out text is
+                                // the n-th swapped file (`Preview.swappedPaths`), and its
+                                // rectangle comes from the layout itself.
+                                property var animatedRects: []
+                                function placeAnimated() {
+                                    const paths = markdown ? Preview.swappedPaths(body, fetchedMap) : [];
+                                    if (!paths.some(Preview.isAnimatable)) {
+                                        animatedRects = [];
+                                        return;
+                                    }
+                                    const plain = getText(0, length);
+                                    // The mapping only holds if every image character is a swapped
+                                    // file. An image that is not swapped (still remote, blocked,
+                                    // not fetched) also yields U+FFFC and would shift every later
+                                    // one: when the counts disagree, show no overlay rather than
+                                    // one in the wrong place.
+                                    let chars = 0;
+                                    for (let i = 0; i < plain.length; i++) {
+                                        if (plain.charCodeAt(i) === 0xFFFC)
+                                            chars++;
+                                    }
+                                    if (chars !== paths.length) {
+                                        animatedRects = [];
+                                        return;
+                                    }
+                                    const out = [];
+                                    let k = 0;
+                                    for (let i = 0; i < plain.length && k < paths.length; i++) {
+                                        if (plain.charCodeAt(i) !== 0xFFFC)
+                                            continue;
+                                        const p = paths[k++];
+                                        if (!Preview.isAnimatable(p))
+                                            continue;
+                                        const r = positionToRectangle(i);
+                                        const next = positionToRectangle(i + 1);
+                                        // an image sits on the baseline: its bottom is the line's
+                                        // bottom less the font's descent
+                                        out.push({ x: r.x, w: next.y === r.y ? next.x - r.x : 0, bottom: r.y + r.height - previewMetrics.descent, src: Preview.fileUri(p) });
+                                    }
+                                    // only on a real change: a new array rebuilds the Repeater and
+                                    // would restart every animation
+                                    if (JSON.stringify(out) !== JSON.stringify(animatedRects))
+                                        animatedRects = out;
+                                }
+                                onTextChanged: Qt.callLater(placeAnimated)
+                                onWidthChanged: Qt.callLater(placeAnimated)
+                                // An image loading changes its line's height / the text's extent,
+                                // which is what moves the overlay. The overlays are siblings, not
+                                // part of the layout, so this cannot feed back into itself.
+                                onContentHeightChanged: Qt.callLater(placeAnimated)
+                                onContentWidthChanged: Qt.callLater(placeAnimated)
+                                onLineCountChanged: Qt.callLater(placeAnimated)
+                                FontMetrics {
+                                    id: previewMetrics
+                                    font: previewText.font
+                                }
+                                Repeater {
+                                    model: previewText.animatedRects
+                                    delegate: AnimatedImage {
+                                        required property var modelData
+                                        x: modelData.x
+                                        width: modelData.w > 0 ? modelData.w : implicitWidth
+                                        height: implicitWidth > 0 ? width * implicitHeight / implicitWidth : 0
+                                        y: modelData.bottom - height
+                                        source: modelData.src
+                                        cache: false
+                                        playing: root.visible
+                                    }
                                 }
                             }
                             // Through a Loader on purpose: see CodeHighlighter.qml. A missing KDE
