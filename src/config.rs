@@ -70,6 +70,33 @@ pub struct Remote {
     pub screenshot_width: u32,
     /// Kill the browser after this long.
     pub screenshot_timeout_secs: u64,
+    /// Remote video / audio for URL clips, resolved by `yt-dlp`. `off` or `ask` only: media is
+    /// fetched when you press Space (or `:play`) in the preview, never on selection, and it
+    /// never autoplays.
+    pub media: RemoteMode,
+    /// `download` (default): the daemon downloads the media into the cache and the GUI plays
+    /// the local file, so no GUI touches the network. `stream`: the daemon only resolves a
+    /// stream URL (`yt-dlp -g`) and the GUI's player fetches it — quicker to start, but the
+    /// player's own requests are outside the address rules. In both, the rules cover the page
+    /// URL only: yt-dlp follows redirects and embedded media URLs on its own.
+    pub media_delivery: MediaDelivery,
+    /// The `yt-dlp` to run: a name on `PATH` or an absolute path.
+    pub ytdlp: String,
+    /// Largest media file downloaded (and cached); at most `cache_max_bytes`.
+    pub media_max_bytes: u64,
+    /// Tallest video format allowed (a hard limit; with none that short, audio only).
+    pub media_height: u32,
+    /// Kill `yt-dlp` after this long.
+    pub media_timeout_secs: u64,
+}
+
+/// How remote media reaches the GUI's player.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaDelivery {
+    #[default]
+    Download,
+    Stream,
 }
 
 impl Default for Remote {
@@ -86,6 +113,12 @@ impl Default for Remote {
             screenshot_args: Vec::new(),
             screenshot_width: 1280,
             screenshot_timeout_secs: 20,
+            media: RemoteMode::Off,
+            media_delivery: MediaDelivery::Download,
+            ytdlp: "yt-dlp".into(),
+            media_max_bytes: 100 * 1024 * 1024,
+            media_height: 720,
+            media_timeout_secs: 120,
         }
     }
 }
@@ -140,6 +173,29 @@ impl Remote {
             && b.trim().is_empty()
         {
             anyhow::bail!("remote.screenshot_browser is empty (leave it out to auto-detect)");
+        }
+        if self.media == RemoteMode::On {
+            anyhow::bail!(
+                "remote.media = \"on\" is not a mode: media is only ever fetched when you ask (Space or :play in the preview), so use \"ask\""
+            );
+        }
+        if self.ytdlp.trim().is_empty() {
+            anyhow::bail!("remote.ytdlp is empty (the default is \"yt-dlp\")");
+        }
+        if self.media_max_bytes == 0 || self.media_max_bytes > self.cache_max_bytes {
+            anyhow::bail!(
+                "remote.media_max_bytes must be more than 0 and at most remote.cache_max_bytes ({})",
+                self.cache_max_bytes
+            );
+        }
+        if !(144..=4320).contains(&self.media_height) {
+            anyhow::bail!("remote.media_height must be 144..=4320, got {}", self.media_height);
+        }
+        if !(5..=1800).contains(&self.media_timeout_secs) {
+            anyhow::bail!(
+                "remote.media_timeout_secs must be 5..=1800, got {}",
+                self.media_timeout_secs
+            );
         }
         if !self.screenshot_args.is_empty() {
             for a in &self.screenshot_args {

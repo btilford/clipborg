@@ -864,6 +864,12 @@ PanelWindow {
         case "fetch":
             root.fetchRemote(true);
             break;
+        case "play":
+            if (!root.isMediaClip(root.previewEntry))
+                root.setStatus("E: not a media clip (a media file path, or a URL with [remote] media = \"ask\")", true);
+            else
+                root.playMedia();
+            break;
         case "shell": {
             // A program that needs a terminal would sit on our pipes until the timeout.
             const prog = Shell.interactiveProgram(c.arg);
@@ -1166,7 +1172,10 @@ PanelWindow {
     readonly property int selectedId: (list.currentIndex >= 0 && root.results[list.currentIndex] && root.results[list.currentIndex].kind === "clip") ? root.results[list.currentIndex].id : -1
     property var previewEntry: null
     property int previewForId: -1
-    onSelectedIdChanged: previewDebounce.restart()
+    onSelectedIdChanged: {
+        root.mediaArmedId = -1; // a player is for the clip it was opened on
+        previewDebounce.restart();
+    }
     // Register rows all have selectedId === -1, so moving between them never changes it —
     // without this, the preview would stick on whichever register was selected first.
     Connections {
@@ -1377,6 +1386,119 @@ PanelWindow {
         id: fetchRespawn
         interval: root.socketRespawnMs
         onTriggered: root.respawn(fetchLoader)
+    }
+
+    // ---- media: a local media file, or a URL clip's video/audio (`[remote] media = "ask"`) ----
+    // Remote media is fetched only on Space / `:play` (the daemon runs yt-dlp and answers with a
+    // cached file, or a stream URL with `media_delivery = "stream"`), on a socket of its own: a
+    // download can take a while and must not hold up image fetches.
+    property var mediaFetch: null     // { id, items } for the clip last fetched
+    property int mediaFetchingId: -1
+    // the clip whose player Space has opened; nothing is opened before that
+    property int mediaArmedId: -1
+    readonly property string remoteMediaMode: root.remote.media || "off"
+    // the preview's player, when one is loaded (also what a `qs -p` probe drives)
+    readonly property var mediaPlayer: mediaLoader.item
+    function isMediaClip(e) {
+        return !!e && e.id >= 0 && (!!Preview.localMedia(e) || (!!Preview.pageUrl(e) && root.remoteMediaMode === "ask"));
+    }
+    function mediaFetchFor(id) {
+        return root.mediaFetch && root.mediaFetch.id === id ? root.mediaFetch : null;
+    }
+    // What the player plays for `e`: a local file, the cached download, or the stream; "" = none yet.
+    function mediaSource(e) {
+        if (!e)
+            return "";
+        const local = Preview.localMedia(e);
+        if (local)
+            return Preview.fileUri(local);
+        const f = root.mediaFetchFor(e.id);
+        const it = f && f.items.length ? f.items[0] : null;
+        if (it && it.path)
+            return Preview.fileUri(it.path);
+        return it && it.stream ? it.stream : "";
+    }
+    function playMedia() {
+        const e = root.previewEntry;
+        if (!root.isMediaClip(e))
+            return;
+        if (root.mediaSource(e)) {
+            if (root.mediaArmedId !== e.id) {
+                // the first press opens it (only now: opening a stream is a network request)
+                // and starts it once it has loaded
+                root.mediaArmedId = e.id;
+                if (mediaLoader.item)
+                    mediaLoader.item.playWhenReady = true;
+                else
+                    root.setStatus("E: no media player — the QtMultimedia QML module is not installed", true);
+                return;
+            }
+            if (mediaLoader.item)
+                mediaLoader.item.togglePlay();
+            return;
+        }
+        if (root.mediaFetchingId >= 0) {
+            root.setStatus(root.mediaFetchingId === e.id ? "still fetching this clip's media…" : "still fetching another clip's media — one at a time", false);
+            return;
+        }
+        if (!root.mediaSocket || !root.mediaSocket.connected) {
+            root.setStatus("fetch: the clipborg daemon is not reachable", true);
+            return;
+        }
+        root.mediaFetchingId = e.id;
+        root.mediaSocket.write(JSON.stringify({ op: "fetch", id: e.id, kind: "media" }) + "\n");
+        root.mediaSocket.flush();
+    }
+    readonly property var mediaSocket: mediaSockLoader.item
+    Loader {
+        id: mediaSockLoader
+        active: true
+        sourceComponent: Socket {
+            path: root.socketPath
+            connected: true
+            onError: error => {
+                console.log("clipborg: media socket error", error);
+                root.mediaFetchingId = -1;
+                mediaRespawn.restart();
+            }
+            parser: SplitParser {
+                splitMarker: "\n"
+                onRead: function (line) {
+                    let msg;
+                    try {
+                        msg = JSON.parse(line);
+                    } catch (err) {
+                        return;
+                    }
+                    // one request in flight on this socket at a time, so this is its answer
+                    const id = root.mediaFetchingId;
+                    root.mediaFetchingId = -1;
+                    if (msg.error) {
+                        root.setStatus("media: " + msg.error, true);
+                        return;
+                    }
+                    const items = msg.items || [];
+                    root.mediaFetch = { id: id, items: items };
+                    const it = items.length ? items[0] : null;
+                    if (!it || !(it.path || it.stream)) {
+                        root.setStatus("no media: " + (it && it.refused || "nothing came back"), true);
+                        return;
+                    }
+                    // Space asked to play it: open it and start once loaded, if it is still the
+                    // clip shown
+                    if (root.previewEntry && root.previewEntry.id === id) {
+                        root.mediaArmedId = id;
+                        if (mediaLoader.item)
+                            mediaLoader.item.playWhenReady = true;
+                    }
+                }
+            }
+        }
+    }
+    Timer {
+        id: mediaRespawn
+        interval: root.socketRespawnMs
+        onTriggered: root.respawn(mediaSockLoader)
     }
 
     // ---- action sub-list (open in browser, edit, tmux, curl, ...) ----
@@ -2100,6 +2222,26 @@ PanelWindow {
             root.fetchRemote(true);
             e.accepted = true;
             return;
+        }
+        // A media clip in the preview: Space play/pause (fetching remote media first, when
+        // `[remote] media = "ask"`), ←/→ seek 5 s, m mute — the GPUI popup's keys.
+        if (root.focusPane === "preview" && root.isMediaClip(root.previewEntry) && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
+            if (e.key === Qt.Key_Space) {
+                root.playMedia();
+                e.accepted = true;
+                return;
+            }
+            const p = mediaLoader.item;
+            if (p && (e.key === Qt.Key_Left || e.key === Qt.Key_Right)) {
+                p.seek(e.key === Qt.Key_Left ? -5000 : 5000);
+                e.accepted = true;
+                return;
+            }
+            if (p && e.key === Qt.Key_M) {
+                p.toggleMute();
+                e.accepted = true;
+                return;
+            }
         }
         if (root.focusPane === "preview") {
             // preview has focus: j/k/PgUp/PgDn/^d/^u/g/G scroll the flickable and nothing
@@ -2896,6 +3038,39 @@ PanelWindow {
                                 wrapMode: Text.Wrap
                                 maximumLineCount: 4
                                 elide: Text.ElideRight
+                            }
+                        }
+
+                        // media: what there is to play, and how
+                        Text {
+                            readonly property var entry: previewPane.entry
+                            text: entry && Preview.pageUrl(entry) && !root.mediaSource(entry)
+                                ? Preview.mediaHint(root.remoteMediaMode, root.mediaFetchFor(entry.id) ? root.mediaFetchFor(entry.id).items : null, root.mediaFetchingId === entry.id)
+                                : entry && root.mediaArmedId !== entry.id && (Preview.localMedia(entry) || root.mediaSource(entry)) ? Preview.LOCAL_MEDIA_HINT
+                                : ""
+                            visible: text.length > 0
+                            width: parent.width
+                            color: theme.subtext
+                            font.family: theme.fontUi
+                            font.pixelSize: theme.fontSize - 2
+                            elide: Text.ElideRight
+                        }
+                        // The player (MediaPreview.qml, through a Loader: without the
+                        // QtMultimedia module it is simply absent). Loads the media, never
+                        // starts it: Space does.
+                        Loader {
+                            id: mediaLoader
+                            // opened only once Space armed it for this clip: never on selection
+                            readonly property string src: previewPane.entry && root.mediaArmedId === previewPane.entry.id ? root.mediaSource(previewPane.entry) : ""
+                            active: src !== ""
+                            visible: active && status === Loader.Ready
+                            clip: true
+                            width: parent.width
+                            height: item ? Math.min(item.implicitHeight, previewPane.height * 0.6) : 0
+                            source: "MediaPreview.qml"
+                            onLoaded: {
+                                item.theme = Qt.binding(function () { return theme; });
+                                item.source = Qt.binding(function () { return mediaLoader.src; });
                             }
                         }
 

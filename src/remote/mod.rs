@@ -32,6 +32,7 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use crate::config::{Config, Remote};
 use crate::db;
 
+mod media;
 mod page;
 mod video;
 
@@ -66,6 +67,11 @@ pub fn handle_fetch(
                 return Err("page thumbnails are off ([remote] page_thumbnails = \"off\")".into());
             }
         }
+        FetchKind::Media => {
+            if config.remote.media == RemoteMode::Off {
+                return Err("remote media is off ([remote] media = \"off\")".into());
+            }
+        }
         FetchKind::Unknown => return Err("unknown fetch kind".into()),
     }
     let entry = db::get(conn, id).map_err(|e| e.to_string())?;
@@ -84,10 +90,20 @@ pub fn handle_fetch(
             let url = clipborg_ipc::remote::page_url(&entry).ok_or("not a URL clip")?;
             page::fetch_page(&config.remote, &cache, id, &url, req.viewport)
         }
+        FetchKind::Media => {
+            let url = clipborg_ipc::remote::page_url(&entry).ok_or("not a URL clip")?;
+            media::fetch_media(&config.remote, &cache, id, &url)
+        }
         _ => fetch_images(&config.remote, &cache, id, content, req.urls),
     };
     cache.sweep_orphans(|id| entry_exists(conn, id));
-    cache.enforce_cap(config.remote.cache_max_bytes);
+    cache.sweep_stale_work();
+    let fresh: Vec<PathBuf> = resp
+        .items
+        .iter()
+        .filter_map(|i| i.path.as_deref().map(PathBuf::from))
+        .collect();
+    cache.enforce_cap_keeping(config.remote.cache_max_bytes, &fresh);
     Ok(resp)
 }
 
@@ -157,6 +173,7 @@ fn refused(url: String, why: impl Into<String>) -> FetchItem {
         url,
         path: None,
         refused: Some(why.into()),
+        stream: None,
     }
 }
 
@@ -173,6 +190,7 @@ fn fetch_image(remote: &Remote, cache: &Cache, entry_id: i64, url: &str) -> Fetc
             url: url.into(),
             path: Some(p.to_string_lossy().into_owned()),
             refused: None,
+            stream: None,
         };
     }
     let outcome = download(remote, url, "image/*").and_then(|bytes| {
@@ -186,6 +204,7 @@ fn fetch_image(remote: &Remote, cache: &Cache, entry_id: i64, url: &str) -> Fetc
             url: url.into(),
             path: Some(p.to_string_lossy().into_owned()),
             refused: None,
+            stream: None,
         },
         Err(why) => {
             tracing::debug!(why, "remote: fetch refused"); // never the URL: it is clip content
@@ -650,6 +669,55 @@ impl Cache {
         Ok(path)
     }
 
+    /// A fresh `0700` working directory inside the clip's cache directory, for a tool that
+    /// writes its own files (`yt-dlp`): created exclusively, removed by the caller.
+    fn scratch_dir(&self, id: i64) -> anyhow::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        crate::secure_fs::create_dir_private(&self.root)?;
+        let dir = self.entry_dir(id);
+        crate::secure_fs::create_dir_private(&dir)?;
+        let work = dir.join(format!(
+            ".work-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&work)?;
+        Ok(work)
+    }
+
+    /// Move a finished file (from [`Cache::scratch_dir`], same filesystem) into the cache.
+    fn adopt(&self, id: i64, key: &str, ext: &str, file: &Path) -> anyhow::Result<PathBuf> {
+        let path = self.entry_dir(id).join(format!("{key}.{ext}"));
+        crate::secure_fs::tighten_file(file)?;
+        std::fs::rename(file, &path)?;
+        Ok(path)
+    }
+
+    /// Remove `.work-*` directories older than an hour (a download is killed long before):
+    /// what a crashed or killed daemon left mid-download. `enforce_cap` only counts files, so
+    /// these would otherwise never go.
+    fn sweep_stale_work(&self) {
+        let hour = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let Ok(dirs) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry_dir in dirs.flatten() {
+            let Ok(inner) = std::fs::read_dir(entry_dir.path()) else {
+                continue;
+            };
+            for w in inner.flatten() {
+                let stale = w.file_name().to_str().is_some_and(|n| n.starts_with(".work-"))
+                    && w
+                        .metadata()
+                        .is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|t| t < hour));
+                if stale {
+                    let _ = std::fs::remove_dir_all(w.path());
+                }
+            }
+        }
+    }
+
     /// Delete one clip's downloads.
     pub fn remove_entry(&self, id: i64) {
         let _ = std::fs::remove_dir_all(self.entry_dir(id));
@@ -670,7 +738,16 @@ impl Cache {
     }
 
     /// Evict the least recently used files until the cache fits in `cap` bytes.
+    // used by the metadata fetch, further up the stack
+    #[allow(dead_code)]
     pub fn enforce_cap(&self, cap: u64) {
+        self.enforce_cap_keeping(cap, &[]);
+    }
+
+    /// [`Cache::enforce_cap`], but never evicts `keep`: the files this very request just produced (a fetch must not delete
+    /// its own answer). `media_max_bytes` is validated to be at most the cap, so everything
+    /// else can always be evicted to make room.
+    pub fn enforce_cap_keeping(&self, cap: u64, keep: &[PathBuf]) {
         let Ok(dirs) = std::fs::read_dir(&self.root) else {
             return;
         };
@@ -688,6 +765,9 @@ impl Cache {
         for (_, len, path) in files {
             if total <= cap {
                 break;
+            }
+            if keep.contains(&path) {
+                continue;
             }
             if std::fs::remove_file(&path).is_ok() {
                 total -= len;
@@ -1216,11 +1296,20 @@ mod tests {
         f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
             .unwrap();
         let new = cache.store(2, "bbb", "png", &[0; 600]).unwrap();
-        cache.enforce_cap(1000);
+        cache.enforce_cap_keeping(1000, &[]);
         assert!(!old.exists());
         assert!(new.exists());
         cache.remove_entry(2);
         assert!(!new.exists());
+        // the file just produced survives even when it is the least recently used
+        let fresh = cache.store(3, "ccc", "png", &[0; 600]).unwrap();
+        let f = std::fs::File::options().append(true).open(&fresh).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+        let other = cache.store(4, "ddd", "png", &[0; 600]).unwrap();
+        cache.enforce_cap_keeping(1000, std::slice::from_ref(&fresh));
+        assert!(fresh.exists());
+        assert!(!other.exists());
         std::fs::remove_dir_all(dir).ok();
     }
 }

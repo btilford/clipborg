@@ -53,6 +53,26 @@ pub fn page_url(entry: &crate::Entry) -> Option<String> {
         .then(|| t.to_string())
 }
 
+/// Whether the first bytes of a file are a media container a player opens as itself: MP4 /
+/// MOV / M4A (ISO BMFF), Matroska / WebM, Ogg, FLAC, WAV, MP3 (ID3 or a frame sync) or ADTS
+/// AAC. Anything else is refused — above all a text playlist or manifest (HLS `#EXTM3U`, DASH
+/// `<MPD`) saved under a media name, which a player would follow out to the network.
+/// In this change the daemon uses it before it caches a download; the GPUI popup will use it
+/// too, before opening a local file.
+pub fn is_media_container(head: &[u8]) -> bool {
+    let at = |i: usize, sig: &[u8]| head.get(i..i + sig.len()) == Some(sig);
+    (head.len() >= 12
+        && [&b"ftyp"[..], b"moov", b"mdat", b"free", b"wide", b"skip"]
+            .iter()
+            .any(|box_| at(4, box_)))
+        || at(0, &[0x1A, 0x45, 0xDF, 0xA3])
+        || at(0, b"OggS")
+        || at(0, b"fLaC")
+        || (at(0, b"RIFF") && at(8, b"WAVE"))
+        || at(0, b"ID3")
+        || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0)
+}
+
 /// Which `[remote]` mode governs a clip's `fetch`: the page card for a URL clip, its
 /// Markdown images otherwise.
 pub fn mode_key(entry: &crate::Entry) -> &'static str {
@@ -284,6 +304,33 @@ mod tests {
             mode_key(&e("text", "![x](https://a.com/x.png)")),
             "preview_images"
         );
+    }
+
+    #[test]
+    fn media_containers_by_their_bytes() {
+        let ok: &[&[u8]] = &[
+            b"\x00\x00\x00\x20ftypisom\x00\x00",
+            b"\x1A\x45\xDF\xA3\x01\x00",
+            b"OggS\x00\x02",
+            b"fLaC\x00\x00",
+            b"RIFF\x24\x00\x00\x00WAVEfmt ",
+            b"ID3\x04\x00",
+            b"\xFF\xFB\x90\x00",
+            b"\xFF\xF1\x50\x80",
+        ];
+        for h in ok {
+            assert!(is_media_container(h), "{h:?}");
+        }
+        let refused: &[&[u8]] = &[
+            b"#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:9/a.ts\n",
+            b"<?xml version=\"1.0\"?><MPD",
+            b"<html>",
+            b"",
+            b"ftyp",
+        ];
+        for h in refused {
+            assert!(!is_media_container(h), "{h:?}");
+        }
     }
 
     #[test]

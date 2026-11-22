@@ -202,6 +202,9 @@ pub enum FetchKind {
     /// A URL clip's page card: a viewport screenshot plus title / site / description
     /// (`[remote] page_thumbnails`).
     PageThumb,
+    /// A URL clip's video or audio, resolved by `yt-dlp` (`[remote] media`): a cached file in
+    /// `path`, or with `media_delivery = "stream"` a URL in `stream`.
+    Media,
     #[serde(other)]
     Unknown,
 }
@@ -252,6 +255,9 @@ pub struct FetchItem {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// `media` with `media_delivery = "stream"`: the URL the player streams (instead of `path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

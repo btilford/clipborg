@@ -574,3 +574,43 @@ function pageSummary(items) {
     return items[0].path ? "fetched the page preview"
                          : "no page preview: " + (items[0].refused || "nothing came back");
 }
+
+// ---- media ([remote] media, and local media files) ------------------------------------------
+// Ports of the GPUI popup's `preview::local_media` / `media_hint`.
+
+var MEDIA_EXTS = ["mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "ogg", "oga", "opus", "flac", "wav", "aac"];
+
+function isMediaPath(p) {
+    var m = String(p || "").match(/\.([A-Za-z0-9]+)$/);
+    return !!m && MEDIA_EXTS.indexOf(m[1].toLowerCase()) >= 0;
+}
+
+// A copied path to a local media file (an absolute path or a file:// URI), or "". Judged by
+// extension alone: QML does not read the file, so the player (not clipborg) validates what
+// it is actually handed.
+function localMedia(e) {
+    if (!e || (e.category !== "file-path" && e.category !== "text"))
+        return "";
+    var t = String(e.content || "").trim();
+    if (/^file:\/\//i.test(t))
+        t = decodeURIComponent(t.replace(/^file:\/\/(localhost)?/i, ""));
+    return t[0] === "/" && t.indexOf("\n") < 0 && isMediaPath(t) ? t : "";
+}
+
+// The line about a URL clip's remote media. "" = nothing to say.
+//   fetched: the media `fetch` answer's items, or null.
+function mediaHint(mode, fetched, fetching) {
+    if (mode !== "ask")
+        return "";
+    if (fetching)
+        return "▶ fetching media…";
+    if (!fetched)
+        return "▶ media · Space in the preview or :play to fetch and play";
+    if (fetched.length && (fetched[0].path || fetched[0].stream))
+        return "";
+    return "▶ no media: " + (fetched.length && fetched[0].refused || "nothing came back");
+}
+
+// Media that is there to play (a local file, or already fetched) but not opened yet: opening
+// waits for Space.
+var LOCAL_MEDIA_HINT = "\u25B6 media · Space in the preview or :play to play";

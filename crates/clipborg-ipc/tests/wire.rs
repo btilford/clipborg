@@ -365,3 +365,23 @@ fn page_thumb_fetch() {
     assert_eq!(r.page, None);
     assert_eq!(serde_json::to_value(&r).unwrap(), json!({"items": []}));
 }
+
+#[test]
+fn media_fetch() {
+    assert_eq!(
+        wire(&Request::Fetch(FetchReq {
+            id: Some(5),
+            kind: FetchKind::Media,
+            ..Default::default()
+        })),
+        json!({"op": "fetch", "id": 5, "kind": "media"})
+    );
+    let r: FetchResp = serde_json::from_value(json!({"items": [
+        {"url": "https://h/v", "stream": "https://cdn.h/v.mp4"}
+    ]}))
+    .unwrap();
+    assert_eq!(r.items[0].stream.as_deref(), Some("https://cdn.h/v.mp4"));
+    assert_eq!(r.items[0].path, None);
+    let c: ConfigResp = serde_json::from_value(json!({"remote": {"media": "ask"}})).unwrap();
+    assert_eq!(c.remote_mode("media"), RemoteMode::Ask);
+}
