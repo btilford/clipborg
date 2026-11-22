@@ -249,19 +249,16 @@ pub fn run() -> Result<()> {
         return crate::daemon::run(&config);
     }
 
-    // Rust ignores SIGPIPE, so `println!` into a closed pipe (`clipborg list | head -1`) panics
-    // with exit 101. Restore the default for the commands that only print, so they die quietly
-    // like `ls` does. Deliberately not for the daemon (client sockets), the TUI, or commands
-    // that write to a child's stdin (copy, llm): there a broken pipe must stay an error, not a
-    // silent kill.
+    // Commands that only print to stdout and touch no other pipe. Keep this list in step with
+    // new print-only commands; see `restore_default_sigpipe`.
     if matches!(
         cli.command,
-        Command::List { .. } | Command::Get { .. } | Command::Actions { .. }
+        Command::List { .. }
+            | Command::Get { .. }
+            | Command::Actions { .. }
+            | Command::Delete { .. }
     ) {
-        // SAFETY: `signal` with SIG_DFL installs no handler; called before any threads start.
-        unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        }
+        restore_default_sigpipe();
     }
 
     let conn = db::open(&config.db_path()?)?;
@@ -631,6 +628,19 @@ pub fn run() -> Result<()> {
 
 /// Re-run this binary with `args` in a terminal window: `[terminal]` config, then `$TERMINAL`,
 /// then ghostty, as `TERMINAL -e …`. Detached in its own session; this process then exits.
+/// Rust ignores SIGPIPE, so `println!` into a closed pipe (`clipborg list | head -1`) panics
+/// with exit 101. Restoring the default makes print-only commands die quietly, like `ls`.
+///
+/// Deliberately not applied to the daemon (client sockets), the TUI, or commands that write
+/// to a child's stdin (copy, llm): there a broken pipe must stay an error, not a silent kill.
+/// `llm` stdout and `init` output are therefore still exposed to the panic.
+fn restore_default_sigpipe() {
+    // SAFETY: `signal` with SIG_DFL installs no handler and is idempotent.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn relaunch_in_terminal(config: &Config, args: &[&str]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let terminal = config

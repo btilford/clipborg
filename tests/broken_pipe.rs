@@ -4,7 +4,16 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
-fn clipborg(root: &std::path::Path) -> Command {
+/// Scratch XDG root, removed on drop so a failing assertion still cleans up.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn clipborg_cmd(root: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_clipborg"));
     cmd.env("XDG_RUNTIME_DIR", root.join("run"))
         .env("XDG_DATA_HOME", root.join("data"))
@@ -16,6 +25,9 @@ fn clipborg(root: &std::path::Path) -> Command {
 fn list_into_closed_pipe_does_not_panic() {
     // Short path: XDG_RUNTIME_DIR holds a unix socket path.
     let root = std::env::temp_dir().join(format!("cb-bp-{}", std::process::id()));
+    // A leftover dir from an earlier run with a reused pid would skew the row count.
+    let _ = std::fs::remove_dir_all(&root);
+    let _scratch = Scratch(root.clone());
     for d in ["run", "data", "config"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
     }
@@ -24,7 +36,7 @@ fn list_into_closed_pipe_does_not_panic() {
     // reader has gone.
     let blob = "x".repeat(2000);
     for i in 0..300 {
-        let mut child = clipborg(&root)
+        let mut child = clipborg_cmd(&root)
             .arg("insert")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -35,7 +47,7 @@ fn list_into_closed_pipe_does_not_panic() {
         assert!(child.wait().unwrap().success(), "insert {i} failed");
     }
 
-    let mut child = clipborg(&root)
+    let mut child = clipborg_cmd(&root)
         .args(["list", "--limit", "300"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -55,8 +67,12 @@ fn list_into_closed_pipe_does_not_panic() {
         .read_to_string(&mut err)
         .unwrap();
     let status = child.wait().unwrap();
-    let _ = std::fs::remove_dir_all(&root);
 
     assert!(!err.contains("panicked"), "panicked on closed pipe: {err}");
-    assert_ne!(status.code(), Some(101), "exit 101 (panic) on closed pipe");
+    // Quiet means: killed by SIGPIPE (the fix) or a clean exit. Never the panic's 101.
+    use std::os::unix::process::ExitStatusExt;
+    assert!(
+        status.signal() == Some(libc::SIGPIPE) || status.code() == Some(0),
+        "unexpected status on closed pipe: {status:?}"
+    );
 }
