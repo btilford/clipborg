@@ -170,7 +170,7 @@ clipborg tag rm <id> to-read
 clipborg list --tag work
 clipborg list --sub video                 # video/youtube, video/rumble, … (from the URL alone)
 clipborg meta refetch <id>                # the daemon reads the page's title now ([remote] metadata)
-clipborg meta refetch --all --missing     # backfill URL clips that have none yet
+clipborg meta refetch --all --missing     # backfill URL clips with no fetched title/site/description (pages with none are retried)
 ```
 
 Delete with filters:
@@ -448,10 +448,13 @@ Worth knowing before you run a clipboard manager at all:
   `media = "ask"` lets the daemon fetch a URL's video with yt-dlp — only when you press Space
   or `:play`, never on its own; the rules cover the page URL, after which yt-dlp follows
   redirects and embedded media URLs itself. `metadata` saves a URL clip's page title, site
-  and description on the entry: `"ask"` when you load its card or run `clipborg meta
-  refetch`, `"on"` also in the background on copy or edit (each copied URL then reaches its
-  site). The daemon reads every page: `clipborg meta refetch` asks it to, and needs it
-  running. Classifying URLs into `video/youtube` and the like needs no network and is always
+  and description on the entry (the canonical URL, thumbnail and duration are not saved on
+  it): `"ask"` when you load its card or run `clipborg meta refetch`, `"on"` also in the
+  background when a URL is copied, and when one is inserted or edited through the CLI or TUI
+  (each such URL then reaches its site). The daemon reads every page: `clipborg meta refetch`
+  asks it to, and needs it running; a refetch only waits on its own connection, other
+  clients are not held up. A page that carries none of the three leaves what was saved as it
+  is. Classifying URLs into `video/youtube` and the like needs no network and is always
   on; the daemon also classifies older URL clips when it starts.
 
 ## Integrations

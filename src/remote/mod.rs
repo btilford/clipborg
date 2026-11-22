@@ -1330,6 +1330,11 @@ mod tests {
                 "Content-Type: text/html\r\n",
                 b"<html><head><title>Second Title</title></head></html>",
             ),
+            "/untitled" => reply(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                b"<html><head></head><body>hi</body></html>",
+            ),
             _ => reply("404 Not Found", "", b""),
         }
     }
@@ -1411,6 +1416,30 @@ mod tests {
         assert!(!metadata::refetch(&conn, &config, id, true).unwrap());
         assert_eq!(db::get(&conn, id).unwrap().title(), Some("Earlier"));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_page_with_no_metadata_keeps_what_was_saved_and_counts_as_missing() {
+        let s = serve(html_routes);
+        let url = format!("http://127.0.0.1:{}/untitled", s.port);
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &["127.0.0.1"]), &url);
+        // nothing fetched yet: missing, and a page that says nothing leaves it missing
+        assert!(!metadata::has_page_metadata(&conn, id));
+        assert!(!metadata::refetch(&conn, &config, id, true).unwrap());
+        assert!(!metadata::has_page_metadata(&conn, id));
+        // a reachable page with no title / site / description wipes nothing
+        db::set_fetched(&conn, id, &[("title", "Earlier".into())]).unwrap();
+        assert!(metadata::has_page_metadata(&conn, id));
+        assert!(!metadata::refetch(&conn, &config, id, true).unwrap());
+        assert_eq!(db::get(&conn, id).unwrap().title(), Some("Earlier"));
+        // the site classification alone is not page metadata
+        let (dir2, _c, conn2, id2) = setup(
+            with_metadata(RemoteMode::Ask, &[]),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        assert!(!metadata::has_page_metadata(&conn2, id2));
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(dir2).ok();
     }
 
     #[test]

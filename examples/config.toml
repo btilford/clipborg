@@ -176,8 +176,11 @@ media_timeout_secs = 120
 # never overwritten). Searchable, shown as the list row's title and on the card.
 #   off  (default) never
 #   ask  when you load the card (Ctrl+I / :fetch) or run `clipborg meta refetch <id>|--all`
-#   on   also in the background when a URL is copied: one page at a time, off the capture
-#        path. Every copied URL then tells its site that you copied it — that is the cost.
+#   on   also in the background when a URL is copied, or inserted / edited through the CLI
+#        or TUI: one page at a time, off the capture path. Every such URL then tells its
+#        site that you did — that is the cost.
+# Only the title, site name and description are saved on the entry (plus the subcategory and
+# video id from the URL itself): not the canonical URL, thumbnail or duration.
 # Same rules as above (hosts, private addresses, credentials, timeout); HTML or a video
 # host's oEmbed only: no browser, no images, no cookies.
 metadata = "off"

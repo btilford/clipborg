@@ -59,6 +59,25 @@ fn values(config: &Config, url: &str, page: Option<&PageMeta>) -> Vec<(&'static 
     out
 }
 
+/// Whether a read page carried anything that is saved (title, site, description). A page that
+/// said none of those must not replace what an earlier read saved.
+fn says_something(p: &PageMeta) -> bool {
+    p.title.is_some() || p.site.is_some() || p.description.is_some()
+}
+
+/// Whether the entry has a fetched title, site or description: what `clipborg meta refetch
+/// --missing` looks for. The site classification (`subcategory`, `video_id`) does not count,
+/// it needs no fetch. A page that said nothing leaves no row, so it counts as missing and is
+/// tried again by the next `--missing` run.
+pub fn has_page_metadata(conn: &Connection, id: i64) -> bool {
+    db::meta_rows(conn, id).is_ok_and(|m| {
+        m.rows.iter().any(|r| {
+            r.source == MetaSource::Fetched
+                && matches!(r.key.as_str(), "title" | "site" | "description")
+        })
+    })
+}
+
 /// Replace the entry's fetched rows with `vals`, unless they already say that, and only while
 /// the entry still holds the content (`hash`) they were read for. True when something
 /// changed (so the front-ends are told to requery).
@@ -191,6 +210,9 @@ pub fn save_card(
     let (Some(page), Ok(entry)) = (resp.page.as_ref(), db::get(conn, id)) else {
         return false;
     };
+    if !says_something(page) {
+        return false;
+    }
     let Some(url) = clipborg_ipc::remote::page_url(&entry) else {
         return false;
     };
@@ -220,7 +242,7 @@ pub fn refetch(conn: &Connection, config: &Config, id: i64, fresh: bool) -> Resu
     }
     let cache = Cache::new(&config.image_dir().map_err(|e| e.to_string())?);
     let page = super::page::page_info(&config.remote, &cache, id, &url, fresh)?;
-    let Some(page) = page else {
+    let Some(page) = page.filter(says_something) else {
         // reachable, but nothing readable: keep whatever was saved before
         return Ok(false);
     };

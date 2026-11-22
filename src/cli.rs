@@ -739,13 +739,7 @@ pub fn run() -> Result<()> {
                     db::list(&conn, &f)?
                         .into_iter()
                         .filter(|e| {
-                            !missing
-                                || !db::meta_rows(&conn, e.id).is_ok_and(|m| {
-                                    m.rows.iter().any(|r| {
-                                        r.key == "title"
-                                            && r.source == clipborg_ipc::MetaSource::Fetched
-                                    })
-                                })
+                            !missing || !crate::remote::metadata::has_page_metadata(&conn, e.id)
                         })
                         .map(|e| e.id)
                         .collect()

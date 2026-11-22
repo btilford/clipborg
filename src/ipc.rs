@@ -713,8 +713,10 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             }
         }
         // URL metadata read now, here: the CLI and TUI ask the daemon rather than fetch
-        // themselves. Without `queue` this answers after every page was read (seconds each),
-        // so a client sends it on a connection of its own.
+        // themselves. Without `queue` this answers after every page was read (seconds each).
+        // Every connection has its own thread and database handle, so only the asking
+        // connection waits; other clients' requests are not held up. A client still sends it
+        // on a connection of its own so its other requests don't queue behind it.
         "meta_refetch" => {
             let r: MetaRefetchReq = match serde_json::from_value(req.clone()) {
                 Ok(r) => r,
