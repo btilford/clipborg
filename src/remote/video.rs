@@ -98,7 +98,21 @@ fn encode(s: &str) -> String {
 pub(super) fn canonical(host: &Host, url: &str) -> String {
     match host {
         Host::YouTube { id } => format!("https://www.youtube.com/watch?v={id}"),
-        _ => url.split(['?', '#']).next().unwrap_or(url).to_string(),
+        _ => {
+            let bare = url.split(['?', '#']).next().unwrap_or(url);
+            // an unlisted Vimeo link is `?h=HASH`; without it oEmbed cannot find the clip
+            let hash = (*host == Host::Vimeo)
+                .then(|| {
+                    let query = url.split('#').next()?.split_once('?')?.1;
+                    query.split('&').find_map(|kv| kv.strip_prefix("h="))
+                })
+                .flatten()
+                .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric()));
+            match hash {
+                Some(h) => format!("{bare}?h={h}"),
+                None => bare.to_string(),
+            }
+        }
     }
 }
 
@@ -203,6 +217,30 @@ mod tests {
             "https://rumble.com/api/Media/oembed.json?url=https%3A%2F%2Frumble.com%2Fv4abcd-title.html"
         );
         assert_eq!(oembed_url(&Host::Other, "https://twitch.tv/x"), None);
+    }
+
+    #[test]
+    fn vimeo_keeps_only_the_unlisted_hash() {
+        assert_eq!(
+            canonical(
+                &Host::Vimeo,
+                "https://vimeo.com/76979871?h=ab12cd34ef&utm=x#t=5"
+            ),
+            "https://vimeo.com/76979871?h=ab12cd34ef"
+        );
+        assert_eq!(
+            canonical(&Host::Vimeo, "https://vimeo.com/76979871?utm=x"),
+            "https://vimeo.com/76979871"
+        );
+        assert_eq!(
+            canonical(&Host::Rumble, "https://rumble.com/v1-t.html?h=abc"),
+            "https://rumble.com/v1-t.html"
+        );
+        assert!(
+            oembed_url(&Host::Vimeo, "https://vimeo.com/1?h=abc")
+                .unwrap()
+                .ends_with("%3Fh%3Dabc")
+        );
     }
 
     #[test]

@@ -95,6 +95,7 @@ pub(super) fn fetch_page(
         // `screenshot` re-runs the URL rules and the resolve check on this address.
         Some(m) => {
             let page = m.final_url.clone().unwrap_or_else(|| url.to_string());
+            let page = page_for(&video, url, page);
             (Some(m), page)
         }
         None => {
@@ -102,31 +103,49 @@ pub(super) fn fetch_page(
                 // oEmbed first for the hosts that have it; their HTML is a consent wall in
                 // some places and a megabyte of script in all of them
                 Some(host) => match oembed(remote, host, url) {
-                    Some(m) => Ok((Some(m), super::video::canonical(host, url))),
+                    Some(m) => Ok((Some(m), url.to_string())),
                     None => page_meta(remote, url),
                 },
                 None => page_meta(remote, url),
             };
-            match found {
-                Ok((mut m, page)) => {
-                    // YouTube's thumbnail is known from the id alone
-                    if let Some(host) = &video {
-                        let m = m.get_or_insert_with(Meta::default);
-                        m.image = m
-                            .image
-                            .take()
-                            .or_else(|| super::video::known_thumbnail(host));
-                    }
-                    if let Some(m) = &mut m {
-                        m.final_url = Some(page.clone());
-                        if let Ok(json) = serde_json::to_vec(m) {
-                            let _ = cache.store(entry_id, &meta_key(url), "json", &json);
+            let (mut m, page) = match found {
+                Ok(x) => x,
+                Err(why) => {
+                    // The page itself is off limits, but a known thumbnail is a plain
+                    // image under the usual rules: show it, and no screenshot.
+                    if let Some(thumb) = video.as_ref().and_then(super::video::known_thumbnail) {
+                        let mut it = fetch_image(remote, cache, entry_id, &thumb);
+                        if it.path.is_some() {
+                            it.url = url.into();
+                            return FetchResp {
+                                items: vec![it],
+                                page: None,
+                            };
                         }
                     }
-                    (m, page)
+                    return fail(why);
                 }
-                Err(why) => return fail(why),
+            };
+            let page = page_for(&video, url, page);
+            // Only a result carrying something the site itself said is worth remembering; a
+            // bare known thumbnail is not, or one transient failure becomes a permanent
+            // title-less card.
+            let derived = worth_caching(&m);
+            // YouTube's thumbnail is known from the id alone
+            if let Some(host) = &video {
+                let m = m.get_or_insert_with(Meta::default);
+                m.image = m
+                    .image
+                    .take()
+                    .or_else(|| super::video::known_thumbnail(host));
             }
+            if let Some(m) = &mut m {
+                m.final_url = Some(page.clone());
+                if derived && let Ok(json) = serde_json::to_vec(m) {
+                    let _ = cache.store(entry_id, &meta_key(url), "json", &json);
+                }
+            }
+            (m, page)
         }
     };
 
@@ -191,6 +210,24 @@ fn page_meta(remote: &Remote, url: &str) -> Result<(Option<Meta>, String), Strin
         )),
         Err(e) if e.policy => Err(e.why),
         Err(_) => Ok((None, url.to_string())),
+    }
+}
+
+/// Whether a metadata result carries anything the site itself said (call before a known
+/// thumbnail is filled in).
+fn worth_caching(m: &Option<Meta>) -> bool {
+    m.as_ref().is_some_and(|m| {
+        m.title.is_some() || m.site.is_some() || m.description.is_some() || m.image.is_some()
+    })
+}
+
+/// Where the screenshot goes: the canonical URL for the video hosts that have one (so the
+/// same clip is one cache entry whichever path found it, and share trackers never reach the
+/// browser), otherwise where the fetch ended.
+fn page_for(video: &Option<super::video::Host>, url: &str, found: String) -> String {
+    match video {
+        Some(super::video::Host::Other) | None => found,
+        Some(host) => super::video::canonical(host, url),
     }
 }
 
@@ -598,7 +635,8 @@ pub(super) fn parse_meta(html: &str, page_url: &str) -> Meta {
         site: get(&["og:site_name", "application-name"], 120).or_else(|| ld_clean(&ld.site, 120)),
         description: get(&["og:description", "twitter:description"], 600)
             .or_else(|| ld_clean(&ld.description, 600))
-            .or_else(|| get(&["description", "itemprop:description"], 600)),
+            .or_else(|| get(&["itemprop:description"], 600))
+            .or_else(|| get(&["description"], 600)),
         image,
         final_url: None,
     }
@@ -627,16 +665,36 @@ impl LdMeta {
                     self.absorb(g, depth + 1);
                 }
                 let s = |k: &str| o.get(k).and_then(Value::as_str).map(String::from);
-                self.title = self
-                    .title
-                    .take()
-                    .or_else(|| s("name").or_else(|| s("headline")));
-                self.description = self.description.take().or_else(|| s("description"));
-                self.image = self.image.take().or_else(|| {
-                    ["thumbnailUrl", "image"]
-                        .iter()
-                        .find_map(|k| o.get(*k).and_then(ld_url))
-                });
+                // site-wide and navigation nodes describe the site, not the content
+                let types: Vec<&str> = match o.get("@type") {
+                    Some(Value::String(t)) => vec![t.as_str()],
+                    Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+                    _ => Vec::new(),
+                };
+                let has = |names: &[&str]| types.iter().any(|t| names.contains(t));
+                let site_node = has(&[
+                    "WebSite",
+                    "Organization",
+                    "Corporation",
+                    "Person",
+                    "BreadcrumbList",
+                    "ListItem",
+                    "SearchAction",
+                ]);
+                // an ImageObject names a picture (often the logo), not the page
+                let skip = site_node || has(&["ImageObject"]);
+                if !skip {
+                    self.title = self
+                        .title
+                        .take()
+                        .or_else(|| s("name").or_else(|| s("headline")));
+                    self.description = self.description.take().or_else(|| s("description"));
+                    self.image = self.image.take().or_else(|| {
+                        ["thumbnailUrl", "image"]
+                            .iter()
+                            .find_map(|k| o.get(*k).and_then(ld_url))
+                    });
+                }
                 self.site = self.site.take().or_else(|| {
                     o.get("publisher")
                         .and_then(|p| p.get("name"))
@@ -775,6 +833,43 @@ mod tests {
     }
 
     #[test]
+    fn only_page_derived_metadata_is_cached() {
+        // both fetches failed: nothing from the site (fetch_page checks this before the
+        // known thumbnail is filled in), so it must not be remembered
+        assert!(!worth_caching(&None));
+        assert!(!worth_caching(&Some(Meta::default())));
+        assert!(worth_caching(&Some(Meta {
+            title: Some("t".into()),
+            ..Meta::default()
+        })));
+    }
+
+    #[test]
+    fn video_pages_use_the_canonical_url_on_every_path() {
+        use super::super::video::Host;
+        let id = || Host::YouTube {
+            id: "dQw4w9WgXcQ".into(),
+        };
+        let raw = "https://youtu.be/dQw4w9WgXcQ?si=TRACKER";
+        assert_eq!(
+            page_for(&Some(id()), raw, raw.into()),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            page_for(
+                &Some(Host::Other),
+                "https://twitch.tv/x?a=1",
+                "https://twitch.tv/x?a=1".into()
+            ),
+            "https://twitch.tv/x?a=1"
+        );
+        assert_eq!(
+            page_for(&None, "https://e.com/", "https://e.com/p".into()),
+            "https://e.com/p"
+        );
+    }
+
+    #[test]
     fn metadata_from_json_ld_and_microdata() {
         // JSON-LD in an @graph, image as an ImageObject list, publisher as the site
         let html = r#"<head><title>t</title>
@@ -788,6 +883,37 @@ mod tests {
         assert_eq!(m.description.as_deref(), Some("About it"));
         assert_eq!(m.site.as_deref(), Some("Vid Site"));
         assert_eq!(m.image.as_deref(), Some("https://v.example/thumbs/1.jpg"));
+
+        // a WebSite node with its own name and logo, listed first, is not the content
+        let html = r#"<script type="application/ld+json">{"@graph":[
+              {"@type":"WebSite","name":"Vid Site","description":"Site blurb","image":"/logo.png"},
+              {"@type":["Organization"],"name":"Vid Inc","logo":"/l.png","image":"/org.png"},
+              {"@type":"BreadcrumbList","name":"Crumbs"},
+              {"@type":"VideoObject","name":"The clip","description":"About the clip",
+               "thumbnailUrl":"/thumbs/clip.jpg"}]}</script>"#;
+        let m = parse_meta(html, "https://v.example/watch/1");
+        assert_eq!(m.title.as_deref(), Some("The clip"));
+        assert_eq!(m.description.as_deref(), Some("About the clip"));
+        assert_eq!(
+            m.image.as_deref(),
+            Some("https://v.example/thumbs/clip.jpg")
+        );
+
+        // description order: og/twitter, JSON-LD, microdata, then plain meta description
+        let html = r#"<meta name="description" content="plain">
+            <meta itemprop="description" content="micro">
+            <script type="application/ld+json">{"@type":"Article","description":"ld"}</script>"#;
+        let m = parse_meta(html, "https://v.example/");
+        assert_eq!(m.description.as_deref(), Some("ld"));
+        let html = r#"<meta name="description" content="plain">
+            <meta itemprop="description" content="micro">"#;
+        let m = parse_meta(html, "https://v.example/");
+        assert_eq!(m.description.as_deref(), Some("micro"));
+        let m = parse_meta(
+            r#"<meta name="description" content="plain">"#,
+            "https://v.example/",
+        );
+        assert_eq!(m.description.as_deref(), Some("plain"));
 
         // microdata only
         let html = r#"<div itemscope itemtype="https://schema.org/VideoObject">
