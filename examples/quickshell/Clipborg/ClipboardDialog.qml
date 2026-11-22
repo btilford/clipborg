@@ -2709,12 +2709,10 @@ PanelWindow {
                             anchors.verticalCenter: parent.verticalCenter
                             spacing: 6
 
-                            Text {
+                            DimMono {
+                                theme: root.theme
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: modelData.collapsed ? "▸" : "▾"
-                                color: theme.subtext
-                                font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 3
                             }
 
                             // In tree mode the app header carries the icon and the clip
@@ -2915,15 +2913,13 @@ PanelWindow {
                                 font.pixelSize: theme.fontSize
                                 font.bold: true
                             }
-                            Text {
+                            BodyText {
+                                theme: root.theme
                                 visible: text.length > 0
                                 width: parent.width
                                 text: parent.metaNote
                                 textFormat: Text.PlainText
                                 wrapMode: Text.Wrap
-                                color: theme.fg
-                                font.family: theme.fontUi
-                                font.pixelSize: theme.fontSize - 1
                             }
                             Text {
                                 visible: text.length > 0
@@ -2950,37 +2946,25 @@ PanelWindow {
                                 font.pixelSize: theme.fontSize - 2
                                 elide: Text.ElideRight
                             }
-                            Text {
+                            SmallMono {
+                                theme: root.theme
                                 width: parent.width
                                 text: previewPane.entry ? ("app: " + (previewPane.entry.app_class || "(unknown)")) : ""
-                                color: theme.subtext
-                                font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 2
-                                elide: Text.ElideRight
                             }
-                            Text {
+                            SmallMono {
+                                theme: root.theme
                                 width: parent.width
                                 text: previewPane.entry ? ("window: " + (previewPane.entry.window_title || "(none)")) : ""
-                                color: theme.subtext
-                                font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 2
-                                elide: Text.ElideRight
                             }
-                            Text {
+                            SmallMono {
+                                theme: root.theme
                                 width: parent.width
                                 text: previewPane.entry ? ("source: " + previewPane.entry.source + "  pin: " + root.pinDesc(previewPane.entry)) : ""
-                                color: theme.subtext
-                                font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 2
-                                elide: Text.ElideRight
                             }
-                            Text {
+                            SmallMono {
+                                theme: root.theme
                                 width: parent.width
                                 text: previewPane.entry ? ("created: " + root.fmtTs(previewPane.entry.created_at) + "  used: " + root.fmtTs(previewPane.entry.last_used_at) + " (x" + previewPane.entry.use_count + ")") : ""
-                                color: theme.subtext
-                                font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 2
-                                elide: Text.ElideRight
                             }
                         }
 
@@ -3425,13 +3409,11 @@ PanelWindow {
                     font.family: theme.fontMono
                     font.pixelSize: theme.fontSize - 2
                 }
-                Text {
+                DimMono {
+                    theme: root.theme
                     width: parent.width
                     visible: !!(root.shellView && root.shellView.note)
                     text: root.shellView ? "note: " + root.shellView.note : ""
-                    color: theme.subtext
-                    font.family: theme.fontMono
-                    font.pixelSize: theme.fontSize - 3
                     wrapMode: Text.WordWrap
                 }
             }
@@ -3464,12 +3446,10 @@ PanelWindow {
                 font.family: theme.fontUi
                 font.pixelSize: theme.fontSize
             }
-            Text {
+            DimMono {
+                theme: root.theme
                 width: parent.width
                 text: "y runs  ·  any other key cancels"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
             }
         }
     }
@@ -3500,12 +3480,10 @@ PanelWindow {
             anchors.margins: theme.pad
             spacing: 4
 
-            Text {
+            DimMono {
+                theme: root.theme
                 width: parent.width
                 text: "settings" + (root.settings.dirty ? " [+]" : "") + "  ·  no theming here: the shell themes the dialog"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
                 elide: Text.ElideRight
             }
 
@@ -3632,7 +3610,8 @@ PanelWindow {
             anchors.margins: theme.pad
             spacing: 4
 
-            Text {
+            DimMono {
+                theme: root.theme
                 id: actionsHeader
                 width: actionsPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
@@ -3642,9 +3621,6 @@ PanelWindow {
                 // the start of a line. The escape is deliberate — a literal NBSP in source is
                 // invisible and the next editor to touch this line would silently undo it.
                 text: "actions\u00a0\u00a0·  j/k,\u00a0Enter,\u00a0Esc"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
             }
 
             // ListView, not Repeater-in-Column: the popup is sized for at most 8 rows, so a
@@ -3664,14 +3640,12 @@ PanelWindow {
                     height: 28
                     radius: 4
                     color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.25) : "transparent"
-                    Text {
+                    BodyText {
+                        theme: root.theme
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 8
                         text: modelData.label
-                        color: theme.fg
-                        font.family: theme.fontUi
-                        font.pixelSize: theme.fontSize - 1
                     }
                     MouseArea {
                         anchors.fill: parent
@@ -3701,7 +3675,8 @@ PanelWindow {
             anchors.margins: theme.pad
             spacing: 4
 
-            Text {
+            DimMono {
+                theme: root.theme
                 id: llmHeader
                 width: llmPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
@@ -3711,9 +3686,6 @@ PanelWindow {
                 // the start of a line. The escape is deliberate — a literal NBSP in source is
                 // invisible and the next editor to touch this line would silently undo it.
                 text: "llm\u00a0\u00a0·  Enter\u00a0run\u00a0\u00a0·  t\u00a0tmux\u00a0(background)\u00a0\u00a0·  h\u00a0backend\u00a0\u00a0·  Esc"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
             }
 
             ListView {
@@ -3790,7 +3762,8 @@ PanelWindow {
             anchors.margins: theme.pad
             spacing: 4
 
-            Text {
+            DimMono {
+                theme: root.theme
                 id: llmBackendHeader
                 width: llmBackendPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
@@ -3800,9 +3773,6 @@ PanelWindow {
                 // the start of a line. The escape is deliberate — a literal NBSP in source is
                 // invisible and the next editor to touch this line would silently undo it.
                 text: "backend for this run\u00a0\u00a0·  j/k,\u00a0Enter,\u00a0Esc"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
             }
 
             ListView {
@@ -3819,16 +3789,14 @@ PanelWindow {
                     height: 28
                     radius: 4
                     color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.25) : "transparent"
-                    Text {
+                    BodyText {
+                        theme: root.theme
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 8
                         // The kind prefix is what carries the hierarchy the flat
                         // list gives up: a harness, or a provider's model.
                         text: (modelData.kind === "api" ? "API      " : "Harness  ") + modelData.label + (modelData.key === root.llmBackendDefault ? "  (default)" : "")
-                        color: theme.fg
-                        font.family: theme.fontUi
-                        font.pixelSize: theme.fontSize - 1
                     }
                     MouseArea {
                         anchors.fill: parent
@@ -3862,7 +3830,8 @@ PanelWindow {
             anchors.margins: theme.pad
             spacing: theme.pad
 
-            Text {
+            DimMono {
+                theme: root.theme
                 width: parent.width
                 text: {
                     if (root.llmRunning)
@@ -3872,9 +3841,6 @@ PanelWindow {
                         : (root.llmResultCopied ? "copied, not saved" : "not saved");
                     return root.llmRunLabel + "  ·  " + state + "  ·  c copy  ·  i save  ·  j/k scroll  ·  Esc discards";
                 }
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
                 elide: Text.ElideRight
             }
 
@@ -3933,11 +3899,9 @@ PanelWindow {
             anchors.margins: theme.pad
             spacing: 4
 
-            Text {
+            DimMono {
+                theme: root.theme
                 text: "pin mode  ·  j/k, Enter, Esc"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
             }
 
             Repeater {
@@ -3948,14 +3912,12 @@ PanelWindow {
                     height: 28
                     radius: 4
                     color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.25) : "transparent"
-                    Text {
+                    BodyText {
+                        theme: root.theme
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 8
                         text: root.pinBadge(modelData) + "  " + modelData
-                        color: theme.fg
-                        font.family: theme.fontUi
-                        font.pixelSize: theme.fontSize - 1
                     }
                     MouseArea {
                         anchors.fill: parent
@@ -3983,11 +3945,9 @@ PanelWindow {
             anchors.fill: parent
             anchors.margins: theme.pad
             spacing: 8
-            Text {
+            DimMono {
+                theme: root.theme
                 text: "pin until (e.g. 24h, 30m)  ·  Enter, Esc"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
             }
             Text {
                 text: root.pinDurationBuf.length ? root.pinDurationBuf : " "
@@ -4024,13 +3984,11 @@ PanelWindow {
                 font.family: theme.fontUi
                 font.pixelSize: theme.fontSize
             }
-            Text {
+            DimMono {
+                theme: root.theme
                 width: bulkConfirmPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
                 text: "y / Enter to confirm  ·  any other key cancels"
-                color: theme.subtext
-                font.family: theme.fontMono
-                font.pixelSize: theme.fontSize - 3
             }
         }
     }
