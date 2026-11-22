@@ -33,6 +33,7 @@ use crate::config::{Config, Remote};
 use crate::db;
 
 mod page;
+mod video;
 
 /// The 1×1 PNG the tests serve, for the page tests too.
 #[cfg(test)]
