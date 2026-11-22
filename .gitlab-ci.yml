@@ -152,6 +152,12 @@ deny:
 # ── Secrets ──────────────────────────────────────────────────────────────────────────
 # Three passes, because each sees something the others cannot. All read the same
 # .betterleaks.toml the hk pre-commit hook uses, so CI and the dev box cannot disagree.
+#
+# NEVER add --verbose. --redact masks the matched secret only: verbose output prints the
+# surrounding line as context, and a second secret on or next to that line (an AWS key
+# id beside its secret key, say) is printed in the clear. Verified with a fake pair. So
+# a failing job says how many leaks, not where — find them locally with
+# `mise run lint:history` / `mise run lint:secrets`, which never publish their output.
 .betterleaks:
   stage: security
   image:
