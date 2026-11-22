@@ -15,15 +15,17 @@ replacement with richer metadata and management tooling.
   (Hyprland, sway, river, any wlroots compositor).
 - Auto-categorization: URL, color, email, file-path, code, or plain text.
 - SQLite storage (WAL mode) with FTS5 full-text search over content, app,
-  window title, and file paths.
+  window title, file paths, and entry titles, notes and tags.
 - Hash-based dedup with a merge window — a value copied via both the system
   clipboard and an nvim yank hook merges into one entry.
-- Configurable retention caps per kind, with pinned entries exempt.
+- Configurable retention caps per kind, with pinned and annotated entries exempt.
 - Configurable capture-blocking filters (app, title, content regex);
   password-manager clipboard offers are always skipped, and a clip that is
   literally a credential — ~110 token shapes across GitHub, GitLab, AWS,
   Google, Azure, Cloudflare and more — is dropped by default.
-- Full management CLI: list/search/filter, get, copy-back, edit, pin/unpin,
+- Entry metadata: a title, note, category override and tags of your own on any
+  entry, searchable and kept by prune; fetched page metadata never overwrites them.
+- Full management CLI: list/search/filter, get, copy-back, edit, meta/tag, pin/unpin,
   delete (by id/app/category/kind/age/regex/query), prune.
 - Per-category actions (open in browser, edit file, tmux session, curl,
   web search, save to file, markdown code block, ...) plus user-defined
@@ -147,6 +149,25 @@ Pin entries so they're never pruned or deleted in bulk:
 ```sh
 clipborg pin <id>
 clipborg unpin <id>
+```
+
+Annotate entries with a title, a note, a category override and tags. Values you
+set are your own: fetched metadata (a URL's page title) never overwrites them,
+and `unset` brings the fetched value back. Search matches titles, notes,
+descriptions and tags as well as content. An entry you annotated (a non-empty
+value, a category override or a tag) is kept by `prune`; hiding a fetched value
+with an empty one is not an annotation. `delete` still removes annotated entries.
+`list --tag a,b` matches entries with any of the tags:
+
+```sh
+clipborg meta get <id>
+clipborg meta set <id> title='Release notes' note='read before Friday'
+clipborg meta set <id> category=code      # override the detected category
+clipborg meta unset <id> title
+clipborg meta edit <id>                   # everything, tags too, in $EDITOR
+clipborg tag add <id> work to-read
+clipborg tag rm <id> to-read
+clipborg list --tag work
 ```
 
 Delete with filters:

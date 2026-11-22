@@ -385,3 +385,58 @@ fn media_fetch() {
     let c: ConfigResp = serde_json::from_value(json!({"remote": {"media": "ask"}})).unwrap();
     assert_eq!(c.remote_mode("media"), RemoteMode::Ask);
 }
+
+#[test]
+fn meta_ops() {
+    assert_eq!(
+        wire(&Request::Meta(EntryReq::id(3))),
+        json!({"op": "meta", "id": 3})
+    );
+    let edit = MetaEditReq {
+        id: Some(3),
+        set: [("title".to_string(), "T".to_string())].into(),
+        tag_add: vec!["x".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        wire(&Request::MetaEdit(edit)),
+        json!({"op": "meta_edit", "id": 3, "set": {"title": "T"}, "tag_add": ["x"]})
+    );
+    // What the QML dialog sends: only the keys it uses.
+    let r: MetaEditReq =
+        serde_json::from_value(json!({"op": "meta_edit", "id": 3, "unset": ["note"]})).unwrap();
+    assert_eq!(r.unset, vec!["note".to_string()]);
+    assert!(r.set.is_empty() && r.tag_add.is_empty());
+
+    let resp: MetaResp = serde_json::from_value(json!({
+        "rows": [{"key": "title", "value": "T", "source": "fetched", "updated_at": 9}],
+        "tags": ["x"]
+    }))
+    .unwrap();
+    assert_eq!(resp.rows[0].source, MetaSource::Fetched);
+    assert_eq!(resp.tags, vec!["x".to_string()]);
+}
+
+#[test]
+fn entry_meta_and_tags_are_optional() {
+    // An older daemon sends neither; an entry without any omits both.
+    let e: Entry = serde_json::from_value(json!({
+        "id": 1, "hash": "h", "kind": "text", "category": "url", "preview": "p",
+        "image_path": null, "image_mime": null, "app_class": "", "window_title": "",
+        "source": "clipboard", "file_path": null, "filetype": null, "line_range": null,
+        "register": null, "pin_mode": "none", "expires_at": null, "created_at": 0,
+        "modified_at": 0, "last_used_at": 0, "use_count": 1
+    }))
+    .unwrap();
+    assert!(e.meta.is_empty() && e.tags.is_empty());
+    let v = serde_json::to_value(&e).unwrap();
+    assert!(v.get("meta").is_none() && v.get("tags").is_none());
+
+    let mut e = e;
+    e.meta.insert("title".into(), "  Page  ".into());
+    e.tags.push("t".into());
+    assert_eq!(e.title(), Some("Page"));
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["meta"], json!({"title": "  Page  "}));
+    assert_eq!(v["tags"], json!(["t"]));
+}

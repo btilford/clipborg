@@ -17,12 +17,14 @@
 
 #[cfg(unix)]
 pub mod client;
+pub mod meta;
 pub mod remote;
 pub mod theme;
 
 pub use remote::RemoteMode;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// One clipboard history row, as the daemon serializes it.
@@ -54,9 +56,32 @@ pub struct Entry {
     pub modified_at: i64,
     pub last_used_at: i64,
     pub use_count: i64,
+    /// The entry's metadata (`title`, `note`, `description`, `site`, …), one value per key: a
+    /// value the user set wins over a fetched one. Empty values are left out, so a user can
+    /// hide a fetched title by setting it to `""`. `category`, when overridden, is already
+    /// applied to the `category` field above.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
+    /// User tags, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl Entry {
+    /// The entry's metadata title, if it has one: what a list row shows instead of the raw
+    /// preview.
+    pub fn title(&self) -> Option<&str> {
+        self.meta
+            .get("title")
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// One metadata value, if set and not empty.
+    pub fn meta(&self, key: &str) -> Option<&str> {
+        self.meta.get(key).map(String::as_str).filter(|v| !v.is_empty())
+    }
+
     /// True if under any protection level (favorite, session, or a not-yet-expired
     /// manual pin). Convenience for call sites that only care "is this protected at all",
     /// not which mode. The one true predicate used for query filtering lives in SQL
@@ -98,6 +123,9 @@ pub struct ListReq {
     /// one pass.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by: Option<String>,
+    /// Only entries carrying this tag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
 }
 
 /// The request shape shared by every single-entry op (`get`, `copy`, `actions`, `act`,
@@ -190,6 +218,63 @@ pub struct InsertReq {
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filetype: Option<String>,
+}
+
+/// Where a metadata value came from. A user value always wins, and a refetch only ever
+/// replaces `fetched` rows, so it can't overwrite what the user wrote.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum MetaSource {
+    #[default]
+    User,
+    Fetched,
+}
+
+/// One stored metadata value (`meta` op).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MetaRow {
+    pub key: String,
+    pub value: String,
+    pub source: MetaSource,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// `meta`: every stored metadata row of an entry, both sources, plus its tags. What an editor
+/// needs to say which values are the user's own.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MetaResp {
+    #[serde(default)]
+    pub rows: Vec<MetaRow>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// `meta_edit`: change an entry's user metadata and tags in one transaction. `set` writes user
+/// values (`""` hides a fetched value), `unset` removes user values (a fetched one shows
+/// again). Applied in the order unset, set, tag_remove, tag_add.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct MetaEditReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tag_add: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tag_remove: Vec<String>,
+}
+
+impl MetaEditReq {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+            && self.unset.is_empty()
+            && self.tag_add.is_empty()
+            && self.tag_remove.is_empty()
+    }
 }
 
 /// What a `fetch` loads. Unknown kinds (a newer client) are refused by the daemon.
@@ -311,6 +396,10 @@ pub enum Request {
     },
     /// Download a clip's remote content under `[remote]`; answers with local paths.
     Fetch(FetchReq),
+    /// Every metadata row and tag of one entry ([`MetaResp`]).
+    Meta(EntryReq),
+    /// Change one entry's user metadata and tags ([`MetaEditReq`]); answers [`OkResp`].
+    MetaEdit(MetaEditReq),
     Subscribe,
 }
 

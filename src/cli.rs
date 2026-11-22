@@ -48,6 +48,9 @@ enum Command {
         /// Sort key: recent (default) | created | modified | use_count
         #[arg(long)]
         sort: Option<String>,
+        /// Only entries with this tag (comma-list: any of them)
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Print one entry
     Get {
@@ -199,6 +202,33 @@ EXAMPLES
         #[arg(long)]
         json: bool,
     },
+    /// Show or change an entry's metadata (title, note, category override, …)
+    #[command(long_about = "\
+Show or change an entry's metadata.
+
+Values you set are your own: a fetched value (a URL's page title, say) never
+overwrites them, and `unset` brings the fetched one back. Setting a value to
+the empty string hides a fetched one. `category` overrides the detected
+category (one of url, color, file-path, email, code, text, image, files).
+
+Entries you have annotated (any value of your own, or a tag) are kept by
+`prune`; `delete` still removes them.
+
+EXAMPLES
+  clipborg meta get 42
+  clipborg meta set 42 title='Release notes' note='read before Friday'
+  clipborg meta set 42 category=code
+  clipborg meta unset 42 title
+  clipborg meta edit 42          # all of it, and the tags, in $EDITOR")]
+    Meta {
+        #[command(subcommand)]
+        action: MetaCmd,
+    },
+    /// Add or remove an entry's tags
+    Tag {
+        #[command(subcommand)]
+        action: TagCmd,
+    },
     /// Apply retention caps now
     Prune,
     /// Interactive TUI
@@ -218,6 +248,46 @@ EXAMPLES
         /// Write somewhere other than $XDG_CONFIG_HOME/clipborg/config.toml
         #[arg(long)]
         path: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MetaCmd {
+    /// Print the entry's metadata: each value with its source, then the tags
+    Get {
+        id: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set values of your own: key=value ...
+    Set {
+        id: i64,
+        #[arg(required = true)]
+        pairs: Vec<String>,
+    },
+    /// Remove values of your own (a fetched value shows again)
+    Unset {
+        id: i64,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Edit the metadata and tags in $EDITOR
+    Edit { id: i64 },
+}
+
+#[derive(Subcommand)]
+enum TagCmd {
+    /// Add tags to an entry
+    Add {
+        id: i64,
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+    /// Remove tags from an entry
+    Rm {
+        id: i64,
+        #[arg(required = true)]
+        tags: Vec<String>,
     },
 }
 
@@ -276,6 +346,7 @@ pub fn run() -> Result<()> {
             limit,
             group_by,
             sort,
+            tag,
         } => {
             let f = ListFilter {
                 query: none_if_empty(query),
@@ -292,6 +363,7 @@ pub fn run() -> Result<()> {
                 limit: Some(limit),
                 group_by,
                 sort,
+                tag,
             };
             let mut entries = db::list(&conn, &f)?;
             if json {
@@ -314,7 +386,7 @@ pub fn run() -> Result<()> {
                         glyph,
                         e.category,
                         truncate(&e.app_class, 20),
-                        truncate(&e.preview, 40),
+                        truncate(e.title().unwrap_or(&e.preview), 40),
                         age(e.last_used_at),
                     );
                 }
@@ -610,6 +682,68 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+        Command::Meta { action } => match action {
+            MetaCmd::Get { id, json } => {
+                let m = db::meta_rows(&conn, id)?;
+                if json {
+                    println!("{}", serde_json::to_string(&m)?);
+                } else {
+                    for r in &m.rows {
+                        let src = match r.source {
+                            clipborg_ipc::MetaSource::User => "user",
+                            clipborg_ipc::MetaSource::Fetched => "fetched",
+                        };
+                        println!("{:<12} {:<8} {}", r.key, src, printable(&r.value));
+                    }
+                    if !m.tags.is_empty() {
+                        println!("{:<12} {:<8} {}", "tags", "user", m.tags.join(", "));
+                    }
+                }
+            }
+            MetaCmd::Set { id, pairs } => {
+                let edit = clipborg_ipc::MetaEditReq {
+                    set: crate::metaedit::parse_pairs(&pairs)?,
+                    ..Default::default()
+                };
+                db::edit_meta(&conn, id, &edit)?;
+            }
+            MetaCmd::Unset { id, keys } => {
+                let edit = clipborg_ipc::MetaEditReq {
+                    unset: keys,
+                    ..Default::default()
+                };
+                db::edit_meta(&conn, id, &edit)?;
+            }
+            MetaCmd::Edit { id } => {
+                let before = db::meta_rows(&conn, id)?;
+                let detected = db::detected_category(&conn, id)?;
+                let text = crate::metaedit::buffer(id, &before, &detected);
+                let saved = crate::editing::edit_in_editor(&text)?;
+                let edit = crate::metaedit::diff(&before, &saved)?;
+                if !edit.is_empty() {
+                    db::edit_meta(&conn, id, &edit)?;
+                }
+            }
+        },
+        Command::Tag { action } => {
+            let edit = match action {
+                TagCmd::Add { id, tags } => (
+                    id,
+                    clipborg_ipc::MetaEditReq {
+                        tag_add: tags,
+                        ..Default::default()
+                    },
+                ),
+                TagCmd::Rm { id, tags } => (
+                    id,
+                    clipborg_ipc::MetaEditReq {
+                        tag_remove: tags,
+                        ..Default::default()
+                    },
+                ),
+            };
+            db::edit_meta(&conn, edit.0, &edit.1)?;
+        }
         Command::Prune => {
             unlink_images(&db::prune(&conn, &config.retention)?);
             crate::remote::clear_deleted(&conn, &config);
@@ -677,7 +811,10 @@ fn none_if_empty(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.trim().is_empty())
 }
 
+/// A list column: control characters become spaces (a stored value must never reach the
+/// terminal as an escape sequence), then cut to `max`.
 fn truncate(s: &str, max: usize) -> String {
+    let s = &printable(s);
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -686,6 +823,13 @@ fn truncate(s: &str, max: usize) -> String {
             s.chars().take(max.saturating_sub(1)).collect::<String>()
         )
     }
+}
+
+/// `s` with every control character (newlines and ESC included) shown as a space.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 pub(crate) fn age(ts: i64) -> String {

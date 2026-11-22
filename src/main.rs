@@ -12,6 +12,7 @@ mod init;
 mod insert;
 mod ipc;
 mod llm;
+mod metaedit;
 mod platform;
 mod registers;
 mod remote;
