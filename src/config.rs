@@ -61,7 +61,9 @@ pub struct Remote {
     pub screenshot_browser: Option<String>,
     /// Replaces the built-in Chromium-family arguments, for a browser with other flags. One
     /// argv element each, never through a shell; placeholders `{url}` `{out}` `{width}`
-    /// `{height}` `{profile}` (a throwaway profile directory).
+    /// `{height}` `{profile}` (a throwaway profile directory), also inside an argument. The
+    /// daemon still prepends `--host-resolver-rules` pinning the checked address (dropping the
+    /// template's own), so the browser must accept that Chromium flag.
     pub screenshot_args: Vec<String>,
     /// CSS width the page is laid out at (1280, 1366, 1440 or 1920); the height follows the
     /// preview pane's shape.

@@ -147,7 +147,10 @@ page_thumbnails = "off"      # off | ask | on
 # screenshot_browser = "chromium"   # a name on PATH or an absolute path; unset = the first of
                                     # chromium, google-chrome, brave on PATH
 screenshot_args = []         # replaces the built-in Chromium flags, one argv element each;
-                             # placeholders {url} {out} {width} {height} {profile}, e.g.
+                             # placeholders {url} {out} {width} {height} {profile} (also inside an
+                             # argument, e.g. "--app={url}"). The daemon prepends
+                             # --host-resolver-rules (Chromium-family) to pin the checked address,
+                             # dropping any of your own, so a browser that rejects it can't be used. e.g.
                              # ["--headless", "--screenshot={out}", "--window-size={width},{height}",
                              #  "--user-data-dir={profile}", "{url}"]
 screenshot_width = 1280      # CSS width: 1280, 1366, 1440 or 1920; height follows the pane

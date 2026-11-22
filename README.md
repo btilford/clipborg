@@ -415,6 +415,8 @@ Worth knowing before you run a clipboard manager at all:
   a `0700` cache under `images/remote/`, bounded in size and deleted with their clip. See
   `examples/config.toml`. `page_thumbnails` does the same for URL clips: a screenshot taken
   by a headless browser the daemon runs with a throwaway profile, plus the page's title.
+  The browser is pinned to the address the rules checked (`--host-resolver-rules`), also
+  with a custom `screenshot_args` template, so that must be a Chromium-family browser.
 
 ## Integrations
 

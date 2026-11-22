@@ -30,6 +30,9 @@ use crate::config::Remote;
 /// Largest HTML read for metadata: the `<head>` is near the top.
 const META_BYTES: u64 = 1024 * 1024;
 
+/// A cached screenshot older than this (by file mtime) is taken again.
+const SCREENSHOT_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
 /// What a page says, plus its `og:image` (kept here: it is only the thumbnail fallback).
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Meta {
@@ -37,6 +40,10 @@ pub(super) struct Meta {
     pub site: Option<String>,
     pub description: Option<String>,
     pub image: Option<String>,
+    /// Where the page really is after redirects, so a cache hit screenshots the same page
+    /// the first fetch did. Absent in files cached before this field existed.
+    #[serde(default)]
+    pub final_url: Option<String>,
 }
 
 impl Meta {
@@ -84,10 +91,15 @@ pub(super) fn fetch_page(
     // (the browser would follow it too); any other failure (a bot wall, not HTML) only costs
     // the metadata.
     let (meta, page) = match cached_meta(cache, entry_id, url) {
-        Some(m) => (Some(m), url.to_string()),
+        // `screenshot` re-runs the URL rules and the resolve check on this address.
+        Some(m) => {
+            let page = m.final_url.clone().unwrap_or_else(|| url.to_string());
+            (Some(m), page)
+        }
         None => match download_from(remote, url, "text/html,application/xhtml+xml", META_BYTES) {
             Ok((body, final_url)) => {
-                let m = parse_meta(&String::from_utf8_lossy(&body), &final_url);
+                let mut m = parse_meta(&String::from_utf8_lossy(&body), &final_url);
+                m.final_url = Some(final_url.clone());
                 if let Ok(json) = serde_json::to_vec(&m) {
                     let _ = cache.store(entry_id, &meta_key(url), "json", &json);
                 }
@@ -100,7 +112,7 @@ pub(super) fn fetch_page(
 
     let (w, h) = thumb_size(remote.screenshot_width, viewport);
     let key = Cache::key(&format!("{page}#{w}x{h}"));
-    let shot = match cache.lookup(entry_id, &key) {
+    let shot = match cache.lookup_fresh(entry_id, &key, SCREENSHOT_MAX_AGE) {
         Some(p) => Ok(p),
         None => screenshot(remote, &page, w, h).and_then(|png| {
             cache
@@ -246,27 +258,55 @@ pub(super) fn build_argv(
     (w, h): (u32, u32),
     pin: Option<(&str, IpAddr)>,
 ) -> Vec<OsString> {
+    // Placeholders are substituted anywhere in an argument (`--app={url}`), in one pass over
+    // the template so a substituted value (a URL containing `{out}`) is never re-expanded.
     let fill = |a: &str| -> OsString {
-        if a == "{url}" {
-            return url.into();
+        let mut res = String::with_capacity(a.len());
+        let mut rest = a;
+        while let Some(i) = rest.find('{') {
+            res.push_str(&rest[..i]);
+            rest = &rest[i..];
+            let (val, len) = if rest.starts_with("{url}") {
+                (url.to_string(), 5)
+            } else if rest.starts_with("{out}") {
+                (out.to_string_lossy().into_owned(), 5)
+            } else if rest.starts_with("{profile}") {
+                (profile.to_string_lossy().into_owned(), 9)
+            } else if rest.starts_with("{width}") {
+                (w.to_string(), 7)
+            } else if rest.starts_with("{height}") {
+                (h.to_string(), 8)
+            } else {
+                ("{".to_string(), 1)
+            };
+            res.push_str(&val);
+            rest = &rest[len..];
         }
-        a.replace("{out}", &out.to_string_lossy())
-            .replace("{profile}", &profile.to_string_lossy())
-            .replace("{width}", &w.to_string())
-            .replace("{height}", &h.to_string())
-            .into()
+        res.push_str(rest);
+        res.into()
     };
-    if !remote.screenshot_args.is_empty() {
-        return remote.screenshot_args.iter().map(|a| fill(a)).collect();
-    }
-    let mut argv: Vec<OsString> = CHROMIUM_ARGS.iter().map(|a| fill(a)).collect();
-    if let Some((host, ip)) = pin {
+    let pin_flag: Option<OsString> = pin.map(|(host, ip)| {
         let ip = match ip {
             IpAddr::V6(v6) => format!("[{v6}]"),
             IpAddr::V4(v4) => v4.to_string(),
         };
-        argv.push(format!("--host-resolver-rules=MAP {host} {ip}").into());
+        format!("--host-resolver-rules=MAP {host} {ip}").into()
+    });
+    if !remote.screenshot_args.is_empty() {
+        // A custom template is pinned too: the flag goes first, and any resolver rules the
+        // template carries itself are dropped (a later one would override ours).
+        let mut argv: Vec<OsString> = pin_flag.into_iter().collect();
+        argv.extend(
+            remote
+                .screenshot_args
+                .iter()
+                .filter(|a| !a.starts_with("--host-resolver-rules"))
+                .map(|a| fill(a)),
+        );
+        return argv;
     }
+    let mut argv: Vec<OsString> = CHROMIUM_ARGS.iter().map(|a| fill(a)).collect();
+    argv.extend(pin_flag);
     // `--` ends the flags: a URL can never be read as one.
     argv.push("--".into());
     argv.push(url.into());
@@ -278,6 +318,9 @@ fn screenshot(remote: &Remote, url: &str, w: u32, h: u32) -> Result<Vec<u8>, Str
     let browser =
         find_browser(remote).ok_or("no screenshot browser (set [remote] screenshot_browser)")?;
     let target = check_url(remote, url)?;
+    // Resolved again here (fetch_page checked once already): the answer pinned below is the one
+    // this call checked, so a rebind between the two lookups can't reach the browser; it can
+    // only make this lookup fail or differ from the earlier, advisory one.
     let pin = resolve_checked(&target)?;
     let host = target.uri.host().unwrap_or("").to_string();
 
@@ -361,13 +404,18 @@ fn exited(pid: libc::pid_t) -> bool {
     // SAFETY: `info` is plain data zeroed before the call; waitid only writes into it.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
+        let r = libc::waitid(
             libc::P_PID,
             pid as libc::id_t,
             &mut info,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        ) == 0
-            && info.si_pid() != 0
+        );
+        if r == 0 {
+            return info.si_pid() != 0;
+        }
+        // ECHILD: already reaped, so it has exited. Any error but EINTR is final too: ending
+        // the wait (`child.wait()` then reports the real status) beats polling to the timeout.
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
     }
 }
 
@@ -467,6 +515,7 @@ pub(super) fn parse_meta(html: &str, page_url: &str) -> Meta {
             600,
         ),
         image,
+        final_url: None,
     }
 }
 
@@ -626,6 +675,52 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(s, ["--screenshot", "/o.png", "--window-size=1366,900", url]);
+    }
+
+    #[test]
+    fn custom_templates_are_pinned_and_substitute_inside_arguments() {
+        let custom = Remote {
+            screenshot_args: vec![
+                "--host-resolver-rules=MAP * 10.0.0.1".into(),
+                "--app={url}".into(),
+                "--shot={out}:{width}x{height}:{profile}".into(),
+            ],
+            ..remote()
+        };
+        let argv = build_argv(
+            &custom,
+            "https://example.com/{out}",
+            Path::new("/o.png"),
+            Path::new("/p"),
+            (1366, 900),
+            Some(("example.com", "93.184.215.14".parse().unwrap())),
+        );
+        let s: Vec<String> = argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            s,
+            [
+                "--host-resolver-rules=MAP example.com 93.184.215.14",
+                "--app=https://example.com/{out}",
+                "--shot=/o.png:1366x900:/p",
+            ]
+        );
+    }
+
+    #[test]
+    fn old_screenshots_are_a_cache_miss() {
+        let dir = std::env::temp_dir().join(format!("clipborg-age-{}", std::process::id()));
+        let cache = Cache::new(&dir);
+        let p = cache.store(7, "k", "png", b"x").unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        assert_eq!(cache.lookup_fresh(7, "k", day), Some(p.clone()));
+        let f = std::fs::File::options().append(true).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - 2 * day)
+            .unwrap();
+        assert_eq!(cache.lookup_fresh(7, "k", day), None);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

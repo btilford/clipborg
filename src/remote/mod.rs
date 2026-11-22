@@ -600,15 +600,30 @@ impl Cache {
 
     /// A cached file for `key`, touched so the size bound evicts it last.
     fn lookup(&self, id: i64, key: &str) -> Option<PathBuf> {
-        let hit = std::fs::read_dir(self.entry_dir(id))
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(key))?;
+        let hit = self.find(id, key)?;
         if let Ok(f) = std::fs::File::options().append(true).open(&hit) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
         Some(hit)
+    }
+
+    /// Like [`Cache::lookup`], but a file written more than `max_age` ago is a miss. A hit is
+    /// not touched: the mtime is the age, and refreshing it would keep a file forever.
+    fn lookup_fresh(&self, id: i64, key: &str, max_age: std::time::Duration) -> Option<PathBuf> {
+        let hit = self.find(id, key)?;
+        let age = std::fs::metadata(&hit)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        age.is_some_and(|a| a <= max_age).then_some(hit)
+    }
+
+    fn find(&self, id: i64, key: &str) -> Option<PathBuf> {
+        std::fs::read_dir(self.entry_dir(id))
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(key))
     }
 
     /// Written under a temporary name and renamed, so a GUI never reads half a file.
