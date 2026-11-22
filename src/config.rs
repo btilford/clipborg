@@ -54,6 +54,22 @@ pub struct Remote {
     pub max_bytes: u64,
     /// Bound on everything cached under `<image_dir>/remote/`; the oldest files go first.
     pub cache_max_bytes: u64,
+    /// URL clips: a viewport screenshot of the page plus its title / site / description.
+    pub page_thumbnails: RemoteMode,
+    /// The browser that takes page thumbnails: a name on `PATH` or an absolute path. Unset =
+    /// the first of chromium / google-chrome / brave on `PATH`; none = the page's `og:image`.
+    pub screenshot_browser: Option<String>,
+    /// Replaces the built-in Chromium-family arguments, for a browser with other flags. One
+    /// argv element each, never through a shell; placeholders `{url}` `{out}` `{width}`
+    /// `{height}` `{profile}` (a throwaway profile directory), also inside an argument. The
+    /// daemon still prepends `--host-resolver-rules` pinning the checked address (dropping the
+    /// template's own), so the browser must accept that Chromium flag.
+    pub screenshot_args: Vec<String>,
+    /// CSS width the page is laid out at (1280, 1366, 1440 or 1920); the height follows the
+    /// preview pane's shape.
+    pub screenshot_width: u32,
+    /// Kill the browser after this long.
+    pub screenshot_timeout_secs: u64,
 }
 
 impl Default for Remote {
@@ -65,6 +81,11 @@ impl Default for Remote {
             timeout_secs: 5,
             max_bytes: 8 * 1024 * 1024,
             cache_max_bytes: 128 * 1024 * 1024,
+            page_thumbnails: RemoteMode::Off,
+            screenshot_browser: None,
+            screenshot_args: Vec::new(),
+            screenshot_width: 1280,
+            screenshot_timeout_secs: 20,
         }
     }
 }
@@ -102,6 +123,43 @@ impl Remote {
                 self.cache_max_bytes,
                 self.max_bytes
             );
+        }
+        if ![1280, 1366, 1440, 1920].contains(&self.screenshot_width) {
+            anyhow::bail!(
+                "remote.screenshot_width must be 1280, 1366, 1440 or 1920, got {}",
+                self.screenshot_width
+            );
+        }
+        if !(1..=120).contains(&self.screenshot_timeout_secs) {
+            anyhow::bail!(
+                "remote.screenshot_timeout_secs must be 1..=120, got {}",
+                self.screenshot_timeout_secs
+            );
+        }
+        if let Some(b) = &self.screenshot_browser
+            && b.trim().is_empty()
+        {
+            anyhow::bail!("remote.screenshot_browser is empty (leave it out to auto-detect)");
+        }
+        if !self.screenshot_args.is_empty() {
+            for a in &self.screenshot_args {
+                let mut rest = a.as_str();
+                while let Some(i) = rest.find('{') {
+                    let Some(j) = rest[i..].find('}') else { break };
+                    let name = &rest[i + 1..i + j];
+                    if !["url", "out", "width", "height", "profile"].contains(&name) {
+                        anyhow::bail!(
+                            "remote.screenshot_args: unknown placeholder {{{name}}} in {a:?} (known: {{url}} {{out}} {{width}} {{height}} {{profile}})"
+                        );
+                    }
+                    rest = &rest[i + j + 1..];
+                }
+            }
+            for needed in ["{url}", "{out}"] {
+                if !self.screenshot_args.iter().any(|a| a.contains(needed)) {
+                    anyhow::bail!("remote.screenshot_args must contain {needed}");
+                }
+            }
         }
         Ok(())
     }
@@ -924,7 +982,7 @@ fn unset_error(missing: &[UnsetVar]) -> anyhow::Error {
 
 /// `~` and `~/…` become the home directory, for the path-valued keys (`storage.db_path`,
 /// `storage.image_dir`). Anything else, or no home directory, is returned as written.
-fn expand_home(p: &Path) -> PathBuf {
+pub(crate) fn expand_home(p: &Path) -> PathBuf {
     match (p.strip_prefix("~"), dirs::home_dir()) {
         (Ok(rest), Some(home)) => home.join(rest),
         _ => p.to_path_buf(),
@@ -1907,5 +1965,24 @@ mod tests {
         assert!(
             err("[remote]\nmax_bytes = 100\ncache_max_bytes = 10\n").contains("cache_max_bytes")
         );
+    }
+
+    #[test]
+    fn screenshot_settings_are_checked() {
+        let load = |body: &str| load_files(&[("config.toml", Some(body))]);
+        let err = |body: &str| load(body).unwrap_err().to_string();
+        let ok = load(
+            "[remote]\npage_thumbnails = \"ask\"\nscreenshot_browser = \"chromium\"\nscreenshot_width = 1440\n\
+             screenshot_args = [\"--screenshot={out}\", \"--window-size={width},{height}\", \"{url}\"]\n",
+        )
+        .unwrap();
+        assert_eq!(ok.remote.page_thumbnails, RemoteMode::Ask);
+        assert_eq!(ok.remote.screenshot_width, 1440);
+        assert!(err("[remote]\nscreenshot_width = 1000\n").contains("screenshot_width"));
+        assert!(err("[remote]\nscreenshot_timeout_secs = 0\n").contains("screenshot_timeout_secs"));
+        assert!(err("[remote]\nscreenshot_browser = \" \"\n").contains("screenshot_browser"));
+        assert!(err("[remote]\nscreenshot_args = [\"{out}\", \"{uri}\"]\n").contains("{uri}"));
+        assert!(err("[remote]\nscreenshot_args = [\"{out}\"]\n").contains("{url}"));
+        assert!(err("[remote]\nscreenshot_args = [\"{url}\"]\n").contains("{out}"));
     }
 }

@@ -1091,7 +1091,7 @@ PanelWindow {
                     // `on`: load its remote images as soon as it is previewed
                     if (root.fetchPendingId === desc.id)
                         root.fetchRemote(true);
-                    else if (root.remoteImagesMode === "on")
+                    else if (root.previewEntry && root.remoteMode(root.previewEntry) === "on")
                         root.fetchRemote(false);
                 } else if (desc.kind === "actions") {
                     root.actionsList = msg.actions || [];
@@ -1284,12 +1284,10 @@ PanelWindow {
     function remoteFetchFor(id) {
         return root.remoteFetch && root.remoteFetch.id === id ? root.remoteFetch : null;
     }
+    function remoteMode(e) {
+        return root.remote[Preview.modeKey(e)] || "off";
+    }
     function fetchRemote(manual) {
-        if (root.remoteImagesMode !== "ask" && root.remoteImagesMode !== "on") {
-            if (manual)
-                root.setStatus("remote images are off — set [remote] preview_images = \"ask\" (or \"on\") in clipborg's config.toml", true);
-            return;
-        }
         const e = root.previewEntry;
         if (!e || e.id < 0 || e.id !== root.selectedId || root.previewForId !== root.selectedId) {
             if (manual && root.selectedId >= 0)
@@ -1299,7 +1297,15 @@ PanelWindow {
             return;
         }
         root.fetchPendingId = -1;
-        if (!Preview.imageUrls(e.content || "").length) {
+        // A URL clip gets a page card; anything else, its Markdown images.
+        const page = !!Preview.pageUrl(e);
+        const key = Preview.modeKey(e);
+        if (root.remoteMode(e) !== "ask" && root.remoteMode(e) !== "on") {
+            if (manual)
+                root.setStatus((page ? "page previews" : "remote images") + " are off — set [remote] " + key + " = \"ask\" (or \"on\") in clipborg's config.toml", true);
+            return;
+        }
+        if (!page && !Preview.imageUrls(e.content || "").length) {
             if (manual)
                 root.setStatus("no remote images in this clip", false);
             return;
@@ -1312,8 +1318,11 @@ PanelWindow {
             return;
         }
         // Its own socket: a slow host holds up only this channel, never list/get.
-        root.fetchQueue = root.fetchQueue.concat([{ id: e.id, manual: manual }]);
-        root.fetchSocket.write(JSON.stringify({ op: "fetch", id: e.id, kind: "image" }) + "\n");
+        root.fetchQueue = root.fetchQueue.concat([{ id: e.id, manual: manual, page: page }]);
+        const req = { op: "fetch", id: e.id, kind: page ? "page_thumb" : "image" };
+        if (page) // the thumbnail takes the pane's shape
+            req.viewport = { width: Math.max(1, Math.round(previewPane.width)), height: Math.max(1, Math.round(previewPane.height)) };
+        root.fetchSocket.write(JSON.stringify(req) + "\n");
         root.fetchSocket.flush();
     }
     Loader {
@@ -1358,8 +1367,8 @@ PanelWindow {
                         }
                     });
                     if (head.manual || refused.length)
-                        root.setStatus(Preview.fetchSummary(loaded, refused), refused.length > 0);
-                    root.remoteFetch = { id: head.id, items: items, map: map };
+                        root.setStatus(head.page ? Preview.pageSummary(items) : Preview.fetchSummary(loaded, refused), refused.length > 0);
+                    root.remoteFetch = { id: head.id, items: items, map: map, page: msg.page || null };
                 }
             }
         }
@@ -2808,14 +2817,17 @@ PanelWindow {
                             wrapMode: Text.WrapAnywhere
                         }
 
-                        // `[remote] preview_images`: what there is to load, and how
+                        // `[remote]`: what there is to load, and how
                         Text {
                             id: remoteHint
                             readonly property var entry: previewPane.entry
-                            text: entry && !previewPane.isImage && previewPane.shownAs.kind === "markdown"
+                            readonly property var fetched: entry ? root.remoteFetchFor(entry.id) : null
+                            text: !entry || previewPane.isImage ? ""
+                                : Preview.pageUrl(entry)
+                                ? Preview.pageHint(root.remoteMode(entry), fetched ? fetched.items : null, root.isFetching(entry.id))
+                                : previewPane.shownAs.kind === "markdown"
                                 ? Preview.remoteHint(root.remoteImagesMode, Preview.imageUrls(entry.content || "").length,
-                                    root.remoteFetchFor(entry.id) ? root.remoteFetchFor(entry.id).items : null,
-                                    root.isFetching(entry.id))
+                                    fetched ? fetched.items : null, root.isFetching(entry.id))
                                 : ""
                             visible: text.length > 0
                             width: parent.width
@@ -2823,6 +2835,62 @@ PanelWindow {
                             font.family: theme.fontUi
                             font.pixelSize: theme.fontSize - 2
                             elide: Text.ElideRight
+                        }
+
+                        // A URL clip's card: the page's first screen (taken by the daemon's
+                        // headless browser), then what the page says about itself. Opening it
+                        // is Ctrl+A.
+                        Column {
+                            id: pageCard
+                            readonly property var fetched: previewPane.entry && Preview.pageUrl(previewPane.entry) ? root.remoteFetchFor(previewPane.entry.id) : null
+                            readonly property var meta: pageCard.fetched && pageCard.fetched.page ? pageCard.fetched.page : ({})
+                            readonly property string thumb: pageCard.fetched && pageCard.fetched.items.length && pageCard.fetched.items[0].path ? pageCard.fetched.items[0].path : ""
+                            visible: !!pageCard.fetched
+                            width: parent.width
+                            spacing: 4
+                            Image {
+                                visible: pageCard.thumb !== "" && status === Image.Ready
+                                width: parent.width
+                                // the thumbnail's own shape, but never more than half the pane
+                                height: implicitWidth > 0 ? Math.min(width * implicitHeight / implicitWidth, previewPane.height * 0.5) : 0
+                                fillMode: Image.PreserveAspectFit
+                                horizontalAlignment: Image.AlignLeft
+                                asynchronous: true
+                                sourceSize.width: 1024
+                                source: pageCard.thumb ? Preview.fileUri(pageCard.thumb) : ""
+                            }
+                            Text {
+                                visible: !!pageCard.meta.title
+                                width: parent.width
+                                text: pageCard.meta.title || ""
+                                textFormat: Text.PlainText
+                                color: theme.fg
+                                font.family: theme.fontUi
+                                font.pixelSize: theme.fontSize
+                                font.bold: true
+                                wrapMode: Text.Wrap
+                            }
+                            Text {
+                                width: parent.width
+                                text: previewPane.entry ? Preview.siteLine(pageCard.meta.site, Preview.pageUrl(previewPane.entry)) : ""
+                                textFormat: Text.PlainText
+                                color: theme.subtext
+                                font.family: theme.fontUi
+                                font.pixelSize: theme.fontSize - 2
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                visible: !!pageCard.meta.description
+                                width: parent.width
+                                text: pageCard.meta.description || ""
+                                textFormat: Text.PlainText
+                                color: theme.fg
+                                font.family: theme.fontUi
+                                font.pixelSize: theme.fontSize - 1
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 4
+                                elide: Text.ElideRight
+                            }
                         }
 
                         // text content: read-only, capped at ~100KB — entries up to 1MB

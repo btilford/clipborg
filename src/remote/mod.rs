@@ -32,6 +32,14 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use crate::config::{Config, Remote};
 use crate::db;
 
+mod page;
+
+/// The 1×1 PNG the tests serve, for the page tests too.
+#[cfg(test)]
+fn tests_png() -> Vec<u8> {
+    tests::PNG.to_vec()
+}
+
 /// Redirect hops followed before giving up; each one is re-checked.
 const MAX_REDIRECTS: usize = 5;
 const USER_AGENT: &str = concat!("clipborg/", env!("CARGO_PKG_VERSION"));
@@ -52,6 +60,11 @@ pub fn handle_fetch(
                 return Err("remote images are off ([remote] preview_images = \"off\")".into());
             }
         }
+        FetchKind::PageThumb => {
+            if config.remote.page_thumbnails == RemoteMode::Off {
+                return Err("page thumbnails are off ([remote] page_thumbnails = \"off\")".into());
+            }
+        }
         FetchKind::Unknown => return Err("unknown fetch kind".into()),
     }
     let entry = db::get(conn, id).map_err(|e| e.to_string())?;
@@ -64,13 +77,34 @@ pub fn handle_fetch(
         ));
     }
 
+    let cache = Cache::new(&config.image_dir().map_err(|e| e.to_string())?);
+    let resp = match req.kind {
+        FetchKind::PageThumb => {
+            let url = clipborg_ipc::remote::page_url(&entry).ok_or("not a URL clip")?;
+            page::fetch_page(&config.remote, &cache, id, &url, req.viewport)
+        }
+        _ => fetch_images(&config.remote, &cache, id, content, req.urls),
+    };
+    cache.sweep_orphans(|id| entry_exists(conn, id));
+    cache.enforce_cap(config.remote.cache_max_bytes);
+    Ok(resp)
+}
+
+/// `kind = image`: the clip's Markdown / `<img>` images, in parallel.
+fn fetch_images(
+    remote: &Remote,
+    cache: &Cache,
+    id: i64,
+    content: &str,
+    urls: Vec<String>,
+) -> FetchResp {
     let found = clipborg_ipc::remote::image_urls(content);
     let mut items: Vec<FetchItem> = Vec::new();
     let mut wanted: Vec<String> = Vec::new();
-    if req.urls.is_empty() {
+    if urls.is_empty() {
         wanted = found;
     } else {
-        for u in req.urls {
+        for u in urls {
             if found.contains(&u) {
                 if !wanted.contains(&u) {
                     wanted.push(u);
@@ -81,12 +115,10 @@ pub fn handle_fetch(
         }
     }
 
-    let cache = Cache::new(&config.image_dir().map_err(|e| e.to_string())?);
-    let remote = &config.remote;
     let fetched: Vec<FetchItem> = std::thread::scope(|s| {
         let handles: Vec<_> = wanted
             .iter()
-            .map(|url| s.spawn(|| fetch_image(remote, &cache, id, url)))
+            .map(|url| s.spawn(|| fetch_image(remote, cache, id, url)))
             .collect();
         handles
             .into_iter()
@@ -98,10 +130,7 @@ pub fn handle_fetch(
             .collect()
     });
     items.extend(fetched);
-
-    cache.sweep_orphans(|id| entry_exists(conn, id));
-    cache.enforce_cap(remote.cache_max_bytes);
-    Ok(FetchResp { items })
+    FetchResp { items, page: None }
 }
 
 /// Whether entry `id` is still in the db. Only a definite "no such row" is `false`: a busy or
@@ -411,17 +440,53 @@ impl Resolver for GuardedResolver {
     }
 }
 
+/// Why a download didn't happen. `policy` = a rule refused it (as opposed to the network or
+/// the server failing): a caller about to hand the same URL to a browser must stop there.
+#[derive(Debug)]
+pub(crate) struct DownloadError {
+    pub policy: bool,
+    pub why: String,
+}
+
+fn policy(why: impl Into<String>) -> DownloadError {
+    DownloadError {
+        policy: true,
+        why: why.into(),
+    }
+}
+
+fn failed(why: impl Into<String>) -> DownloadError {
+    DownloadError {
+        policy: false,
+        why: why.into(),
+    }
+}
+
 /// GET `url` under every rule, following redirects by hand so each hop is checked again.
 /// Returns the body, or why not.
 pub(crate) fn download(remote: &Remote, url: &str, accept: &str) -> Result<Vec<u8>, String> {
+    download_from(remote, url, accept, remote.max_bytes)
+        .map(|(body, _)| body)
+        .map_err(|e| e.why)
+}
+
+/// [`download`] with its own body cap (at most `max_bytes`), also returning the URL the
+/// redirects ended at.
+pub(crate) fn download_from(
+    remote: &Remote,
+    url: &str,
+    accept: &str,
+    limit: u64,
+) -> Result<(Vec<u8>, String), DownloadError> {
+    let limit = limit.min(remote.max_bytes);
     let deadline = Instant::now() + Duration::from_secs(remote.timeout_secs);
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let target = check_url(remote, &url)?;
+        let target = check_url(remote, &url).map_err(policy)?;
         let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or("timed out")?;
+            .ok_or_else(|| failed("timed out"))?;
         let blocked = Arc::new(AtomicBool::new(false));
         let config = ureq::Agent::config_builder()
             .proxy(None)
@@ -440,10 +505,10 @@ pub(crate) fn download(remote: &Remote, url: &str, accept: &str) -> Result<Vec<u
         );
         let mut resp = match agent.get(&target.uri).header("Accept", accept).call() {
             Ok(r) => r,
-            Err(_) if blocked.load(Ordering::Relaxed) => return Err("private address".into()),
-            Err(ureq::Error::Timeout(_)) => return Err("timed out".into()),
-            Err(ureq::Error::HostNotFound) => return Err("host not found".into()),
-            Err(e) => return Err(format!("request failed: {e}")),
+            Err(_) if blocked.load(Ordering::Relaxed) => return Err(policy("private address")),
+            Err(ureq::Error::Timeout(_)) => return Err(failed("timed out")),
+            Err(ureq::Error::HostNotFound) => return Err(failed("host not found")),
+            Err(e) => return Err(failed(format!("request failed: {e}"))),
         };
         let status = resp.status().as_u16();
         if (300..400).contains(&status) {
@@ -451,34 +516,37 @@ pub(crate) fn download(remote: &Remote, url: &str, accept: &str) -> Result<Vec<u
                 .headers()
                 .get("location")
                 .and_then(|v| v.to_str().ok())
-                .ok_or(format!("HTTP {status} without a Location"))?;
-            url = join_location(&target.uri, loc)?;
+                .ok_or_else(|| failed(format!("HTTP {status} without a Location")))?;
+            url = join_location(&target.uri, loc).map_err(policy)?;
             continue;
         }
         if status != 200 {
-            return Err(format!("HTTP {status}"));
+            return Err(failed(format!("HTTP {status}")));
         }
         if let Some(len) = resp
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            && len > remote.max_bytes
+            && len > limit
         {
-            return Err(format!("larger than max_bytes ({len} bytes)"));
+            return Err(failed(format!("larger than max_bytes ({len} bytes)")));
         }
         return resp
             .body_mut()
             .with_config()
-            .limit(remote.max_bytes)
+            .limit(limit)
             .read_to_vec()
-            .map_err(|e| match e {
-                ureq::Error::BodyExceedsLimit(_) => "larger than max_bytes".to_string(),
-                ureq::Error::Timeout(_) => "timed out".to_string(),
-                e => format!("reading the body failed: {e}"),
+            .map(|body| (body, url))
+            .map_err(|e| {
+                failed(match e {
+                    ureq::Error::BodyExceedsLimit(_) => "larger than max_bytes".to_string(),
+                    ureq::Error::Timeout(_) => "timed out".to_string(),
+                    e => format!("reading the body failed: {e}"),
+                })
             });
     }
-    Err(format!("more than {MAX_REDIRECTS} redirects"))
+    Err(policy(format!("more than {MAX_REDIRECTS} redirects")))
 }
 
 /// Resolve a redirect's `Location` against the URL that sent it.
@@ -532,15 +600,30 @@ impl Cache {
 
     /// A cached file for `key`, touched so the size bound evicts it last.
     fn lookup(&self, id: i64, key: &str) -> Option<PathBuf> {
-        let hit = std::fs::read_dir(self.entry_dir(id))
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(key))?;
+        let hit = self.find(id, key)?;
         if let Ok(f) = std::fs::File::options().append(true).open(&hit) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
         Some(hit)
+    }
+
+    /// Like [`Cache::lookup`], but a file written more than `max_age` ago is a miss. A hit is
+    /// not touched: the mtime is the age, and refreshing it would keep a file forever.
+    fn lookup_fresh(&self, id: i64, key: &str, max_age: std::time::Duration) -> Option<PathBuf> {
+        let hit = self.find(id, key)?;
+        let age = std::fs::metadata(&hit)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        age.is_some_and(|a| a <= max_age).then_some(hit)
+    }
+
+    fn find(&self, id: i64, key: &str) -> Option<PathBuf> {
+        std::fs::read_dir(self.entry_dir(id))
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(key))
     }
 
     /// Written under a temporary name and renamed, so a GUI never reads half a file.
@@ -846,7 +929,7 @@ mod tests {
         Server { port, seen }
     }
 
-    const PNG: &[u8] = &[
+    pub(super) const PNG: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
         0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
     ];
@@ -1017,6 +1100,7 @@ mod tests {
             id: Some(id),
             kind: FetchKind::Image,
             urls: urls.iter().map(|u| u.to_string()).collect(),
+            viewport: None,
         }
     }
 

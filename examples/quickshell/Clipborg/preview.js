@@ -482,3 +482,54 @@ function linkSegment(s, hex) {
     });
     return s;
 }
+
+// ---- page cards ([remote] page_thumbnails) -------------------------------------------------
+// Ports of `clipborg-ipc`'s `remote::page_url` / `mode_key` and the GPUI popup's
+// `preview::page_hint` / `site_line` / `page_summary`: same rules, same words.
+
+// The page a `url` clip holds (one http(s) URL, nothing else), or "".
+function pageUrl(e) {
+    if (!e || e.category !== "url")
+        return "";
+    var t = String(e.content || "").trim();
+    return /^https?:\/\//i.test(t) && !/\s/.test(t) ? t : "";
+}
+
+// Which [remote] mode governs a clip's fetch.
+function modeKey(e) {
+    return pageUrl(e) ? "page_thumbnails" : "preview_images";
+}
+
+// The line over a URL clip while it has no thumbnail. "" = nothing to say.
+//   fetched: the `fetch` answer's items, or null.
+function pageHint(mode, fetched, fetching) {
+    if (mode !== "ask" && mode !== "on")
+        return "";
+    if (fetching || (mode === "on" && !fetched))
+        return "\u{1F310} loading page preview…";
+    if (!fetched || !fetched.length)
+        return fetched ? "\u{1F310} no page preview: nothing came back"
+                       : "\u{1F310} page preview · Ctrl+I or :fetch to load";
+    if (fetched[0].path)
+        return "";
+    return "\u{1F310} no page preview: " + (fetched[0].refused || "nothing came back");
+}
+
+// `Site name · host`, or the host alone.
+function siteLine(site, url) {
+    var rest = String(url).replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    var host = rest.split(/[\/?#]/)[0] || "";
+    var at = host.lastIndexOf("@");
+    if (at >= 0)
+        host = host.slice(at + 1);
+    var s = String(site || "").trim();
+    return s && s.toLowerCase() !== host.toLowerCase() ? s + " · " + host : host;
+}
+
+// The status line after a page card's fetch.
+function pageSummary(items) {
+    if (!items || !items.length)
+        return "no page preview";
+    return items[0].path ? "fetched the page preview"
+                         : "no page preview: " + (items[0].refused || "nothing came back");
+}

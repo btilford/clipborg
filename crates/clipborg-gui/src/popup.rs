@@ -1575,9 +1575,13 @@ impl Popup {
                         this.preview_scroll.set_offset(point(px(0.), px(0.)));
                         // `on`: load the clip's remote images as soon as it is previewed
                         // (`ask` waits for Ctrl-I / `:fetch`).
+                        let on = this.preview.as_ref().is_some_and(|p| {
+                            this.config.remote_mode(clipborg_ipc::remote::mode_key(p))
+                                == RemoteMode::On
+                        });
                         if this.fetch_pending == Some(id) {
                             this.fetch_remote(true, cx);
-                        } else if this.config.remote_mode("preview_images") == RemoteMode::On {
+                        } else if on {
                             this.fetch_remote(false, cx);
                         }
                     }
@@ -1592,14 +1596,6 @@ impl Popup {
     /// connection. `manual` = Ctrl-I / `:fetch`, which says why when there is nothing to do;
     /// the automatic call (`on`) stays quiet.
     fn fetch_remote(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.config.remote_mode("preview_images") == RemoteMode::Off {
-            if manual {
-                self.say(
-                    "remote images are off — set [remote] preview_images = \"ask\" (or \"on\") in clipborg's config.toml",
-                );
-            }
-            return;
-        }
         let current = self.model.current_clip().map(|c| c.id);
         let Some(e) = self.preview.as_ref().filter(|p| current == Some(p.id)) else {
             match current {
@@ -1612,11 +1608,27 @@ impl Popup {
         };
         self.fetch_pending = None;
         let id = e.id;
+        // A URL clip gets a page card; anything else, its Markdown images.
+        let page = clipborg_ipc::remote::page_url(e).is_some();
+        let key = clipborg_ipc::remote::mode_key(e);
+        if self.config.remote_mode(key) == RemoteMode::Off {
+            if manual {
+                let what = if page {
+                    "page previews"
+                } else {
+                    "remote images"
+                };
+                self.say(format!(
+                    "{what} are off — set [remote] {key} = \"ask\" (or \"on\") in clipborg's config.toml"
+                ));
+            }
+            return;
+        }
         let count = e
             .content
             .as_deref()
             .map_or(0, |t| clipborg_ipc::remote::image_urls(t).len());
-        if count == 0 {
+        if !page && count == 0 {
             if manual {
                 self.say("no remote images in this clip");
             }
@@ -1626,10 +1638,20 @@ impl Popup {
             return;
         }
         self.fetching = Some(id);
+        let pane = self.preview_scroll.bounds().size;
         let req = Request::Fetch(FetchReq {
             id: Some(id),
-            kind: FetchKind::Image,
+            kind: if page {
+                FetchKind::PageThumb
+            } else {
+                FetchKind::Image
+            },
             urls: Vec::new(),
+            // the thumbnail takes the pane's shape
+            viewport: page.then(|| clipborg_ipc::Viewport {
+                width: f32::from(pane.width).max(1.) as u32,
+                height: f32::from(pane.height).max(1.) as u32,
+            }),
         });
         // Its own connection, off the main thread (as every request here): a slow host holds
         // up only this.
@@ -1650,7 +1672,11 @@ impl Popup {
                             .iter()
                             .filter_map(|i| i.refused.as_deref())
                             .collect();
-                        if manual || !refused.is_empty() {
+                        if page {
+                            if manual || !refused.is_empty() {
+                                this.say(preview::page_summary(&resp));
+                            }
+                        } else if manual || !refused.is_empty() {
                             this.say(preview::fetch_summary(loaded, &refused));
                         }
                         this.remote_images = Some((id, resp));
@@ -2591,8 +2617,48 @@ impl Popup {
                             )),
                     );
                 let fetched = self.remote_images_for(e.id);
-                // `[remote] preview_images`: a line saying what there is to load, and how.
+                let page_url = clipborg_ipc::remote::page_url(e);
+                // A URL clip's card: the page's first screen (taken by the daemon's headless
+                // browser), then what the page says about itself. Opening it is Ctrl-A.
+                let thumb_h = (self.preview_scroll.bounds().size.height * 0.5).max(px(120.));
+                let card = page_url.as_ref().zip(fetched).map(|(url, r)| {
+                    let meta = r.page.clone().unwrap_or_default();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .mb(px(8.))
+                        .children(r.items.first().and_then(|i| i.path.clone()).map(|p| {
+                            img(PathBuf::from(p))
+                                .w_full()
+                                // an explicit box: the thumbnail has the pane's shape, so half the
+                                // pane's height shows its top half-screen; unsized, it collapsed
+                                // the column
+                                .h(thumb_h)
+                                .object_fit(ObjectFit::Contain)
+                                .rounded(px(t.radius / 2.))
+                        }))
+                        .children(meta.title.map(|title| {
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .whitespace_normal()
+                                .child(title)
+                        }))
+                        .child(
+                            div()
+                                .text_size(small)
+                                .text_color(sub)
+                                .child(preview::site_line(meta.site.as_deref(), url)),
+                        )
+                        .children(meta.description.map(|d| div().whitespace_normal().child(d)))
+                });
+                // `[remote]`: a line saying what there is to load, and how.
                 let remote_hint = match (&e.content, e.kind.as_str()) {
+                    _ if page_url.is_some() => preview::page_hint(
+                        self.config.remote_mode("page_thumbnails"),
+                        fetched,
+                        self.fetching == Some(e.id),
+                    ),
                     (Some(text), "text")
                         if matches!(preview::classify(e, text), preview::Kind::Markdown) =>
                     {
@@ -2657,6 +2723,7 @@ impl Popup {
                     .child(meta)
                     .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(8.)))
                     .children(remote_hint)
+                    .children(card)
                     .child(body)
             }
             _ => div().text_color(sub).child("nothing selected"),

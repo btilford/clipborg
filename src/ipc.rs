@@ -275,6 +275,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 // and limits are applied by the daemon itself (`fetch`) and stay private.
                 "remote": {
                     "preview_images": config.remote.preview_images,
+                    "page_thumbnails": config.remote.page_thumbnails,
                 },
             }),
             false,
