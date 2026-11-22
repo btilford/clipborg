@@ -104,7 +104,9 @@ clippy:
     CLIPPY_MAX_WARNINGS: "7"
   script:
     - rustup component add clippy
-    - cargo clippy --workspace --all-targets --locked 2> clippy.log || { cat clippy.log; exit 1; }
+    # --color never: CARGO_TERM_COLOR=always wraps `warning:` in ANSI escapes, and the
+    # count below then reads 0 — a ratchet that can never trip.
+    - cargo clippy --workspace --all-targets --locked --color never 2> clippy.log || { cat clippy.log; exit 1; }
     - cat clippy.log
     # One line per distinct warning; cargo's own "generated N warnings" summaries
     # excluded, and a warning shared by the bin and its test target is reported once.
