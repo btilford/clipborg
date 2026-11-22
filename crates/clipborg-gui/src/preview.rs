@@ -379,6 +379,26 @@ pub fn local_media(e: &Entry) -> Option<String> {
     (path.starts_with('/') && !path.contains('\n') && is_media_path(&path)).then_some(path)
 }
 
+/// What Space on clip `id` does while `busy` is the clip a media fetch is running for.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+pub enum FetchSlot {
+    Free,
+    /// This very clip is already being fetched.
+    Same,
+    /// Another clip holds the slot (one at a time): queue this one behind it.
+    Queue,
+}
+
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+pub fn fetch_slot(busy: Option<i64>, id: i64) -> FetchSlot {
+    match busy {
+        None => FetchSlot::Free,
+        Some(b) if b == id => FetchSlot::Same,
+        Some(_) => FetchSlot::Queue,
+    }
+}
+
 /// The line about a URL clip's remote media (`[remote] media`). Same words as the QML
 /// dialog's `mediaHint`.
 pub fn media_hint(
@@ -742,6 +762,13 @@ fn looks_like_markdown(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_slot_queues_a_second_clip() {
+        assert_eq!(fetch_slot(None, 2), FetchSlot::Free);
+        assert_eq!(fetch_slot(Some(2), 2), FetchSlot::Same);
+        assert_eq!(fetch_slot(Some(1), 2), FetchSlot::Queue);
+    }
 
     fn entry(category: &str, filetype: Option<&str>) -> Entry {
         Entry {

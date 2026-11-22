@@ -50,6 +50,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      # the decode test panics under CI (`CI` is set) if these are missing; fail here first
+      - run: gst-inspect-1.0 vp8enc webmmux vp8dec
       - run: cargo test
       - run: cargo clippy --all-targets
       # the popup without the player must keep building too
@@ -77,8 +79,10 @@ jobs:
           sw_vers
           uname -m
 
-      # clipborg-gui's media player (the default `media` feature) links GStreamer.
-      - run: brew install gstreamer pkgconf
+      # clipborg-gui's media player (the default `media` feature) links GStreamer; the vp8
+      # encoder/decoder and webm muxer (gst-plugins-good) are for its decode test.
+      - run: brew install gstreamer gst-plugins-base gst-plugins-good pkgconf
+      - run: gst-inspect-1.0 vp8enc webmmux vp8dec
       # The first time this crate has ever been compiled *and linked* for macOS.
       - run: cargo build
       - run: cargo test

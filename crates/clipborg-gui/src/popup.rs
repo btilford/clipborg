@@ -263,6 +263,9 @@ pub struct Popup {
     media_fetching: Option<i64>,
     /// Space / `:play` before the clip's preview loaded: play when it lands.
     play_pending: Option<i64>,
+    /// Space / `:play` on a clip while another clip's media fetch was running (one at a
+    /// time): fetch and play this one when the slot frees, if it is still the clip shown.
+    media_queued: Option<i64>,
     /// The previewed clip's player, when it has one open.
     #[cfg(feature = "media")]
     player: Option<MediaSlot>,
@@ -397,6 +400,7 @@ impl Popup {
             media_fetch: None,
             media_fetching: None,
             play_pending: None,
+            media_queued: None,
             #[cfg(feature = "media")]
             player: None,
             fetching: None,
@@ -1564,6 +1568,11 @@ impl Popup {
         {
             self.play_pending = None;
         }
+        if self.media_queued.is_some()
+            && self.media_queued != self.model.current_clip().map(|c| c.id)
+        {
+            self.media_queued = None;
+        }
         let Some(row) = self.model.current().cloned() else {
             self.preview = None;
             self.preview_task = None;
@@ -1784,6 +1793,19 @@ impl Popup {
     /// Space / `:play`: play or pause; for a URL clip with nothing fetched yet, fetch it from
     /// the daemon first (yt-dlp) and start it when it lands. Never runs on its own.
     fn play_media(&mut self, cx: &mut Context<Self>) {
+        // no player in this build: say so before anything is fetched for it
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = cx;
+            self.say("E: this clipborg-gui was built without the media player (feature `media`)");
+            return;
+        }
+        #[cfg(feature = "media")]
+        self.play_media_inner(cx);
+    }
+
+    #[cfg(feature = "media")]
+    fn play_media_inner(&mut self, cx: &mut Context<Self>) {
         let current = self.model.current_clip().map(|c| c.id);
         if current.is_some() && self.preview.as_ref().map(|p| p.id) != current {
             // its preview is still loading: play once it lands
@@ -1797,16 +1819,21 @@ impl Popup {
             return;
         };
         if self.media_uri(&e).is_some() {
-            self.toggle_player(&e);
+            self.toggle_player(&e, cx);
             return;
         }
-        if let Some(other) = self.media_fetching {
-            self.say(if other == e.id {
-                "still fetching this clip's media…"
-            } else {
-                "still fetching another clip's media — one at a time"
-            });
-            return;
+        match preview::fetch_slot(self.media_fetching, e.id) {
+            preview::FetchSlot::Free => {}
+            preview::FetchSlot::Same => {
+                self.say("still fetching this clip's media…");
+                return;
+            }
+            preview::FetchSlot::Queue => {
+                // not lost: it plays when the running fetch finishes
+                self.media_queued = Some(e.id);
+                self.say("another clip's media is being fetched — this one plays right after");
+                return;
+            }
         }
         let id = e.id;
         self.media_fetching = Some(id);
@@ -1841,10 +1868,16 @@ impl Popup {
                         this.media_fetch = Some((id, resp));
                         // Space asked for it: start it, if it is still the clip shown
                         if ok && let Some(e) = this.media_entry().filter(|p| p.id == id).cloned() {
-                            this.toggle_player(&e);
+                            this.toggle_player(&e, cx);
                         }
                     }
                     Err(e) => this.say(format!("media: {e:#}")),
+                }
+                // a Space pressed on another clip meanwhile: its turn now
+                if let Some(q) = this.media_queued.take()
+                    && this.model.current_clip().map(|c| c.id) == Some(q)
+                {
+                    this.play_media(cx);
                 }
                 cx.notify();
             });
@@ -1854,7 +1887,7 @@ impl Popup {
     }
 
     #[cfg(feature = "media")]
-    fn toggle_player(&mut self, e: &Entry) {
+    fn toggle_player(&mut self, e: &Entry, cx: &mut Context<Self>) {
         let Some((uri, _)) = self.media_uri(e) else {
             return;
         };
@@ -1864,7 +1897,10 @@ impl Popup {
             .is_none_or(|s| s.id != e.id || s.uri != uri)
         {
             match MediaSlot::open(e.id, uri) {
-                Ok(s) => self.player = Some(s),
+                Ok(s) => {
+                    self.player = Some(s);
+                    self.tick_player(e.id, cx);
+                }
                 Err(msg) => return self.say(msg),
             }
         }
@@ -1873,9 +1909,32 @@ impl Popup {
         }
     }
 
-    #[cfg(not(feature = "media"))]
-    fn toggle_player(&mut self, _e: &Entry) {
-        self.say("E: this clipborg-gui was built without the media player (feature `media`)");
+    /// While a clip's player is open, drain its bus a few times a second and repaint: paint
+    /// only polls (and animates) while playing, so an end of media or an error that lands
+    /// while paused would otherwise sit unseen. Ends when the player is closed or replaced.
+    #[cfg(feature = "media")]
+    fn tick_player(&mut self, id: i64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let Some(s) = this.player.as_ref().filter(|s| s.id == id) else {
+                            return false;
+                        };
+                        s.player.borrow_mut().poll();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn media_key(&mut self, cmd: &Cmd) {

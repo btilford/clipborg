@@ -5,10 +5,12 @@
 //! uploads — so no frame is converted in Rust. The appsink keeps at most two buffers and drops
 //! late ones, and the newest frame waits in a shared slot for the next paint.
 //!
-//! **Nothing autoplays.** [`Player::open`] stops at `Paused`, which prerolls the first frame
-//! (so a video shows a still) and plays no sound; only [`Player::toggle`] — Space, `:play` —
-//! starts it. Built only with the `media` feature (GStreamer); without it there is no player
-//! and the popup says so.
+//! **Nothing autoplays, and nothing is opened before it is asked for.** The popup calls
+//! [`Player::open`] only on the first Space / `:play`, and straight away [`Player::toggle`]s
+//! it, so no still frame is ever shown before play. `open` itself leaves the pipeline at
+//! `Paused` (which prerolls the first frame and plays no sound); `toggle` is what starts it.
+//! Built only with the `media` feature (GStreamer); without it there is no player and the
+//! popup says so.
 //!
 //! Written for clipborg rather than vendored: the crates.io GPUI video player pins a different
 //! `gpui-pre` than ours. Painting a new `RenderImage` per frame uploads a texture each time,
@@ -40,7 +42,7 @@ pub struct Player {
 }
 
 impl Player {
-    /// Load `uri` (`file://…` or `http(s)://…`) and stop at the first frame.
+    /// Load `uri` (`file://…` or `http(s)://…`) and preroll to `Paused`; it does not play.
     pub fn open(uri: &str) -> Result<Self> {
         gst::init().context("GStreamer")?;
         let playbin = gst::ElementFactory::make("playbin")
@@ -80,7 +82,8 @@ impl Player {
             if map.len() < want {
                 return Err(gst::FlowError::Error);
             }
-            let mut f = slot.lock().unwrap();
+            // a poisoned slot only ever holds a whole frame or none: keep using it
+            let mut f = slot.lock().unwrap_or_else(|p| p.into_inner());
             let seq = f.as_ref().map_or(0, |f| f.seq + 1);
             *f = Some(Frame {
                 width: w,
@@ -133,9 +136,12 @@ impl Player {
         }
     }
 
-    /// Relative seek in milliseconds, clamped to the media.
+    /// Relative seek in milliseconds, clamped to the media. Does nothing while the position is
+    /// unknown (still prerolling): seeking relative to a guessed 0 would jump to the start.
     pub fn seek(&mut self, ms: i64) {
-        let pos = self.position().as_millis() as i64;
+        let Some(pos) = self.try_position().map(|p| p.as_millis() as i64) else {
+            return;
+        };
         let dur = self.duration().map_or(i64::MAX, |d| d.as_millis() as i64);
         self.ended = false;
         self.seek_to(Duration::from_millis((pos + ms).clamp(0, dur.max(0)) as u64));
@@ -157,10 +163,16 @@ impl Player {
         self.playbin.property("mute")
     }
 
-    pub fn position(&self) -> Duration {
+    /// The playback position, or `None` while GStreamer cannot say (prerolling).
+    pub fn try_position(&self) -> Option<Duration> {
         self.playbin
             .query_position::<gst::ClockTime>()
-            .map_or(Duration::ZERO, |t| Duration::from_nanos(t.nseconds()))
+            .map(|t| Duration::from_nanos(t.nseconds()))
+    }
+
+    /// For display: `0:00` while the position is unknown.
+    pub fn position(&self) -> Duration {
+        self.try_position().unwrap_or(Duration::ZERO)
     }
 
     pub fn duration(&self) -> Option<Duration> {
@@ -174,7 +186,8 @@ impl Player {
     }
 
     /// Drain the bus: the end of the media pauses it (Space starts over), an error is kept
-    /// for the status line. Called from paint, so no thread of its own.
+    /// for the status line. Called from paint and from the popup's tick while a player is
+    /// open, so an end or error that arrives while paused is still seen; no thread of its own.
     pub fn poll(&mut self) {
         let Some(bus) = self.playbin.bus() else {
             return;
@@ -229,9 +242,16 @@ mod tests {
             "videotestsrc num-buffers=20 ! video/x-raw,width=64,height=48,framerate=10/1 ! vp8enc ! webmmux ! filesink location={}",
             file.display()
         ));
-        let Ok(make) = make else {
-            eprintln!("skipping: no vp8enc/webmmux");
-            return;
+        let make = match make {
+            Ok(m) => m,
+            // CI installs the plugins, so a missing one there is a broken job, not a skip
+            Err(e) if std::env::var_os("CI").is_some() => {
+                panic!("CI must provide vp8enc and webmmux for the decode test: {e}")
+            }
+            Err(_) => {
+                eprintln!("skipping: no vp8enc/webmmux");
+                return;
+            }
         };
         make.set_state(gst::State::Playing).unwrap();
         let bus = make.bus().unwrap();
