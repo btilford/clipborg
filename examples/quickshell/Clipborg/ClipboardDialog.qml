@@ -1171,14 +1171,14 @@ PanelWindow {
             return;
         }
         // a `tag:` word filters by tag; the rest is the text search
-        const st = Preview.splitTag(root.query);
+        const st = Cmd.splitTag(root.query);
         const q = st.query;
         sendReq({
             kind: "list"
         }, {
             op: "list",
             query: q.length ? q : undefined,
-            tag: st.tag.length ? st.tag : undefined,
+            tag: st.tag !== null ? st.tag : undefined,
             category: root.tab.categories.length ? root.tab.categories : undefined,
             limit: root.settings.values.limit,
             group_by: root.treeMode ? (root.tab.byHost ? "host" : "app") : undefined

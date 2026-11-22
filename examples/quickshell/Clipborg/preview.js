@@ -636,19 +636,4 @@ function tagLine(tags) {
     return (tags || []).map(function (t) { return "#" + t; }).join("  ");
 }
 
-// "tag:work rust docs" -> { query: "rust docs", tag: "work" }; the last tag: word wins.
-function splitTag(text) {
-    var tag = "";
-    var words = [];
-    String(text || "").split(/\s+/).forEach(function (w) {
-        if (!w.length)
-            return;
-        if (w.indexOf("tag:") === 0) {
-            if (w.length > 4)
-                tag = w.slice(4);
-        } else {
-            words.push(w);
-        }
-    });
-    return { query: words.join(" "), tag: tag };
-}
+// (`splitTag`, the search box's `tag:` word, lives in command.js beside `normalizeTag`.)

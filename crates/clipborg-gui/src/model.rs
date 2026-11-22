@@ -112,17 +112,34 @@ fn clip_row(e: &Entry) -> Row {
 }
 
 /// `tag:work rust docs` → (`"rust docs"`, `Some("work")`): a `tag:` word in the search box
-/// filters by tag (the last one wins, `tag:a,b` matches either), the rest is the text search.
+/// filters by tag, the rest is the text search. The same rules as the TUI's `tag:` filter and
+/// `list --tag`: each tag is normalised (`#` dropped, lowercased), several `tag:` words
+/// accumulate, `tag:a,b` matches either, and when no tag is valid (a bare `tag:`) the filter
+/// is still sent so it matches nothing, never everything. The QuickShell dialog's
+/// `splitTag` (preview.js) mirrors this.
 pub fn split_tag(text: &str) -> (String, Option<String>) {
-    let mut tag = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut bad: Option<String> = None;
     let mut words = Vec::new();
     for w in text.split_whitespace() {
         match w.strip_prefix("tag:") {
-            Some(t) if !t.is_empty() => tag = Some(t.to_string()),
-            Some(_) => {}
+            Some(v) => {
+                for part in v.split(',') {
+                    match clipborg_ipc::meta::normalize_tag(part) {
+                        Some(t) if !tags.contains(&t) => tags.push(t),
+                        Some(_) => {}
+                        None => bad = Some(part.to_string()),
+                    }
+                }
+            }
             None => words.push(w),
         }
     }
+    let tag = if tags.is_empty() {
+        bad
+    } else {
+        Some(tags.join(","))
+    };
     (words.join(" "), tag)
 }
 
@@ -765,6 +782,12 @@ mod tests {
             split_tag("tag:work rust tag:"),
             ("rust".into(), Some("work".into()))
         );
+        // normalised like `:tag`, accumulated across words, and a bare `tag:` matches nothing
+        assert_eq!(
+            split_tag("tag:#Work x tag:Rust,work"),
+            ("x".into(), Some("work,rust".into()))
+        );
+        assert_eq!(split_tag("tag:"), ("".into(), Some("".into())));
         let m = Model::new();
         match m.query("tag:a,b x") {
             Request::List(r) => {
