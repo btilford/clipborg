@@ -405,6 +405,15 @@ Worth knowing before you run a clipboard manager at all:
 - **LLM prompt actions send entry content to whatever backend you configured.** A harness is
   a local subprocess; an `[[llm.providers]]` entry is an HTTPS request to a third party.
   Nothing is sent anywhere unless you run a prompt.
+- **Previews load nothing from the network unless you opt in.** Rendering a copied
+  `![](https://tracker/pixel.gif)` would tell its host what you copied, so both GUIs show
+  remote images as links. `[remote] preview_images = "ask"` (or `"on"`) lets the **daemon**
+  fetch them — the GUIs never do — under fixed rules: never for a clip that looks like a
+  credential, http(s) only, no `user:pass@` or token-bearing URLs, no localhost / private /
+  link-local / `.local` addresses (checked on every resolved address and every redirect)
+  unless you allowlist the host, a timeout, a size cap, no cookies, no proxy. Downloads go to
+  a `0700` cache under `images/remote/`, bounded in size and deleted with their clip. See
+  `examples/config.toml`.
 
 ## Integrations
 

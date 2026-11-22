@@ -26,6 +26,85 @@ pub struct Config {
     pub features: Features,
     pub tui: TuiConfig,
     pub llm: crate::llm::LlmConfig,
+    pub remote: Remote,
+}
+
+pub use clipborg_ipc::RemoteMode;
+
+/// Remote content in previews: what clipborg may download, and under which rules. **Off by
+/// default**: previewing a copied tracking pixel must not tell its host what you copied.
+///
+/// Only the daemon reads the network (the `fetch` op, [`crate::remote`]); the front-ends get
+/// local files back. The modes are served by the `config` op so both GUIs obey one switch;
+/// the host lists and limits are the daemon's business and are not.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Remote {
+    /// Markdown / `<img>` images in a text clip's preview.
+    pub preview_images: RemoteMode,
+    /// When non-empty, the **only** hosts fetched from (each entry also matches its
+    /// subdomains). A listed host is also exempt from the private-address rule, which is how
+    /// a LAN server is opted in.
+    pub allow_hosts: Vec<String>,
+    /// Never fetched from, with their subdomains. Wins over `allow_hosts`.
+    pub deny_hosts: Vec<String>,
+    /// Per-URL limit for the whole request, redirects included.
+    pub timeout_secs: u64,
+    /// Largest body one URL may return.
+    pub max_bytes: u64,
+    /// Bound on everything cached under `<image_dir>/remote/`; the oldest files go first.
+    pub cache_max_bytes: u64,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self {
+            preview_images: RemoteMode::Off,
+            allow_hosts: Vec::new(),
+            deny_hosts: Vec::new(),
+            timeout_secs: 5,
+            max_bytes: 8 * 1024 * 1024,
+            cache_max_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+impl Remote {
+    fn validate(&self) -> Result<()> {
+        for (key, hosts) in [
+            ("allow_hosts", &self.allow_hosts),
+            ("deny_hosts", &self.deny_hosts),
+        ] {
+            for h in hosts {
+                let ok = !h.is_empty()
+                    && h.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+                    && !h.starts_with('.');
+                if !ok {
+                    anyhow::bail!(
+                        "remote.{key}: {h:?} is not a host name (write `example.com`, no scheme, path or `*.`)"
+                    );
+                }
+            }
+        }
+        if !(1..=120).contains(&self.timeout_secs) {
+            anyhow::bail!(
+                "remote.timeout_secs must be 1..=120, got {}",
+                self.timeout_secs
+            );
+        }
+        if self.max_bytes == 0 {
+            anyhow::bail!("remote.max_bytes must be more than 0");
+        }
+        if self.cache_max_bytes < self.max_bytes {
+            anyhow::bail!(
+                "remote.cache_max_bytes ({}) must be at least remote.max_bytes ({})",
+                self.cache_max_bytes,
+                self.max_bytes
+            );
+        }
+        Ok(())
+    }
 }
 
 /// What's switched on. **Global by construction** — every one of these is a capability a user
@@ -447,6 +526,7 @@ impl Config {
         config.llm.features = config.features.llm.clone();
         config.llm.validate()?;
         config.storage.validate()?;
+        config.remote.validate()?;
         Ok(config)
     }
 
@@ -1795,6 +1875,37 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            remote: Remote::default(),
         }
+    }
+
+    // --- [remote] -----------------------------------------------------------------------
+
+    #[test]
+    fn remote_is_off_by_default() {
+        let cfg = load_files(&[("config.toml", Some("[storage]\nmax_text_bytes = 10\n"))]).unwrap();
+        assert_eq!(cfg.remote.preview_images, RemoteMode::Off);
+        let cfg =
+            load_files(&[("config.toml", Some("[remote]\npreview_images = \"ask\"\n"))]).unwrap();
+        assert_eq!(cfg.remote.preview_images, RemoteMode::Ask);
+    }
+
+    #[test]
+    fn remote_rejects_bad_values() {
+        let err = |body: &str| {
+            load_files(&[("config.toml", Some(body))])
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err("[remote]\npreview_images = \"maybe\"\n").contains("unknown variant"));
+        assert!(
+            err("[remote]\nallow_hosts = [\"https://x.com\"]\n").contains("remote.allow_hosts")
+        );
+        assert!(err("[remote]\ndeny_hosts = [\"*.x.com\"]\n").contains("remote.deny_hosts"));
+        assert!(err("[remote]\ntimeout_secs = 0\n").contains("timeout_secs"));
+        assert!(err("[remote]\nmax_bytes = 0\n").contains("max_bytes"));
+        assert!(
+            err("[remote]\nmax_bytes = 100\ncache_max_bytes = 10\n").contains("cache_max_bytes")
+        );
     }
 }

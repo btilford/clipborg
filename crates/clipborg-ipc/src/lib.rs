@@ -17,7 +17,10 @@
 
 #[cfg(unix)]
 pub mod client;
+pub mod remote;
 pub mod theme;
+
+pub use remote::RemoteMode;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -189,6 +192,59 @@ pub struct InsertReq {
     pub filetype: Option<String>,
 }
 
+/// What a `fetch` loads. Unknown kinds (a newer client) are refused by the daemon.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchKind {
+    /// The clip's Markdown / `<img>` images (`[remote] preview_images`).
+    #[default]
+    Image,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `fetch`: have the daemon download a clip's remote content under the `[remote]` policy and
+/// hand back local files. The front-ends never touch the network themselves.
+///
+/// The URLs always come from the clip itself: `urls` can only narrow the set the daemon finds
+/// in the entry ([`remote::image_urls`]); a URL that isn't in the clip is refused.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FetchReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    pub kind: FetchKind,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<String>,
+}
+
+/// One URL's outcome: a local `path`, or the reason it was `refused` (policy, size, timeout,
+/// HTTP status, not an image, …). Exactly one of the two is set.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct FetchItem {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct FetchResp {
+    #[serde(default)]
+    pub items: Vec<FetchItem>,
+}
+
+impl FetchResp {
+    /// The cached file for `url`, if it was fetched.
+    pub fn path_for(&self, url: &str) -> Option<&str> {
+        self.items
+            .iter()
+            .find(|i| i.url == url)
+            .and_then(|i| i.path.as_deref())
+    }
+}
+
 /// A whole request, `op` included — what a client writes to the socket.
 ///
 /// The daemon doesn't deserialize this enum: it reads `op` first and then the matching
@@ -218,6 +274,8 @@ pub enum Request {
     LlmInsert {
         text: String,
     },
+    /// Download a clip's remote content under `[remote]`; answers with local paths.
+    Fetch(FetchReq),
     Subscribe,
 }
 
@@ -309,9 +367,20 @@ pub struct ConfigResp {
     /// The daemon's `terminal` (unset = `$TERMINAL`, then ghostty), run as `TERMINAL -e …`.
     #[serde(default)]
     pub terminal: Option<String>,
+    /// The `[remote]` modes (`preview_images`, …), as `"off" | "ask" | "on"`. A `Value` for
+    /// the same reason as `features`; [`ConfigResp::remote_mode`] reads it, and anything
+    /// missing or unknown reads as off.
+    #[serde(default)]
+    pub remote: serde_json::Value,
 }
 
 impl ConfigResp {
+    /// `remote_mode("preview_images")`. Missing = off, unlike [`ConfigResp::feature`]: a daemon
+    /// too old to serve `[remote]` can't fetch anything either.
+    pub fn remote_mode(&self, key: &str) -> RemoteMode {
+        RemoteMode::from_wire(self.remote.get(key))
+    }
+
     /// `feature("pinning")`, `feature("llm.enabled")`. Missing = on, matching the QML
     /// dialog's all-on defaults: a front-end should be fully usable before (or without) an
     /// answer, and a daemon too old to know a switch can't have turned it off.

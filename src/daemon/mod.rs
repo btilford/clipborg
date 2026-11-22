@@ -234,6 +234,8 @@ fn capture(
             warn!(img, "failed to unlink pruned image: {e}");
         }
     }
+    // and the downloads of whatever retention just removed
+    crate::remote::clear_deleted(conn_db, config);
     Ok(())
 }
 

@@ -14,6 +14,7 @@ mod ipc;
 mod llm;
 mod platform;
 mod registers;
+mod remote;
 mod secrets;
 mod secure_fs;
 mod theme;

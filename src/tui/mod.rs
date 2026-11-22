@@ -1177,6 +1177,7 @@ fn run_app(
                     for p in images {
                         let _ = std::fs::remove_file(p);
                     }
+                    crate::remote::clear_deleted(conn, config);
                     app.status = format!("deleted {n} entries");
                     app.mode = Mode::Normal;
                     app.reload(conn)?;
@@ -1196,6 +1197,7 @@ fn run_app(
                         for p in images {
                             let _ = std::fs::remove_file(p);
                         }
+                        crate::remote::clear_deleted(conn, config);
                         app.status = format!("deleted {n} entries");
                         app.bulk = BulkDeleteState::default();
                         app.mode = Mode::Normal;

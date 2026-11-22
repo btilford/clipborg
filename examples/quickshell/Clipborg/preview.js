@@ -240,14 +240,17 @@ function highlightFile(lang) {
 // reaches. `[text](url)` and `<https://…>` autolinks are rewritten to `<a href><span style>`
 // HTML in the accent. That is cosmetic only, so it keeps skipping code spans and indented code,
 // where the inserted HTML would show literally.
-function colorLinks(md, hex) {
+//
+// `fetched` (optional): url -> local path, the images the daemon downloaded under `[remote]`
+// (the `fetch` op). Those, and only those, stay images, of the cached file; see `disarm`.
+function colorLinks(md, hex, fetched) {
     var out = [];
     var chunk = [];
     var fence = null; // the opening marker while inside a fenced block
     var flush = function () {
         if (!chunk.length)
             return;
-        disarm(chunk.join("\n")).split("\n").forEach(function (l) { out.push(l); });
+        disarm(chunk.join("\n"), fetched).split("\n").forEach(function (l) { out.push(l); });
         chunk = [];
     };
     var ls = String(md).split("\n");
@@ -283,7 +286,27 @@ function isFenceClose(l, open) {
     return !!m && m[1][0] === open[0] && m[1].length >= open.length;
 }
 
-function disarm(s) {
+function disarm(s, fetched) {
+    // Fetched images first, swapped for placeholders disarming can't touch and restored after
+    // it. A clip's own copies of the placeholder characters are dropped, so none can be forged.
+    s = s.replace(/[]/g, "");
+    var kept = [];
+    if (fetched) {
+        var spans = imageSpans(s);
+        var swapped = "", at = 0;
+        for (var i = 0; i < spans.length; i++) {
+            // own properties only: a URL like `__proto__` must not find the prototype
+            if (!Object.prototype.hasOwnProperty.call(fetched, spans[i].url))
+                continue;
+            var path = fetched[spans[i].url];
+            if (typeof path !== "string" || !path)
+                continue;
+            swapped += s.slice(at, spans[i].start) + "" + kept.length + "";
+            kept.push("![" + spans[i].alt.replace(/[\[\]<>\\\r\n]/g, "") + "](" + fileUri(path) + ")");
+            at = spans[i].end;
+        }
+        s = swapped + s.slice(at);
+    }
     // a badge first: one link to its target, the image dropped
     s = s.replace(/\[!\[([^\[\]\n]*)\]\([^()\s]*\)\]\(/g, "[\u{1F5BC} $1](");
     s = s.replace(/(^|[^\\])!\[/g, "$1[\u{1F5BC} ");
@@ -293,7 +316,114 @@ function disarm(s) {
     // and every tag that would open an HTML *block* (one at the start of a line): a block is
     // raw HTML to its end, so a ``` inside it would be a fence to this code but HTML to Qt
     s = s.replace(/(^|\n)( {0,3})<(?=[A-Za-z\/!?])/g, "$1$2&lt;");
+    for (var k = 0; k < kept.length; k++)
+        s = s.replace("" + k + "", function () { return kept[k]; });
     return s;
+}
+
+// ---- remote images ([remote] preview_images) ----------------------------------------------
+// Which images a clip holds, as the daemon sees them: a port of `clipborg-ipc`'s
+// `remote::image_spans` / `image_urls`, same two patterns, same fence rules. The daemon fetches
+// exactly these URLs; `disarm` swaps exactly these spans for the files it returns.
+
+var MAX_IMAGES = 16;
+var INLINE_IMG = /!\[([^\[\]\n]*)\]\(\s*(?:<([^<>\n]*)>|((?:[^\s()<>]|\([^\s()<>]*\))+))(?:\s+"[^"\n]*")?\s*\)/g;
+var TAG_IMG = /<img\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))[^>]*>/gi;
+var TAG_ALT = /\salt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/i;
+
+function firstDefined(a, b, c) {
+    return a !== undefined ? a : b !== undefined ? b : c !== undefined ? c : "";
+}
+
+// [{ start, end, alt, url }] in source order, for text with no fences in it. (Matches are
+// walked with `replace` callbacks; the replaced string itself is thrown away.)
+function imageSpans(s) {
+    var found = [];
+    s.replace(INLINE_IMG, function (all, alt, angled, bare, at) {
+        if (!(at > 0 && s[at - 1] === "\\"))
+            found.push({ start: at, end: at + all.length, alt: alt,
+                         url: String(firstDefined(angled, bare)).trim() });
+        return all;
+    });
+    s.replace(TAG_IMG, function (all, dq, sq, uq, at) {
+        var a = all.match(TAG_ALT);
+        found.push({ start: at, end: at + all.length, alt: a ? firstDefined(a[1], a[2], a[3]) : "",
+                     url: String(firstDefined(dq, sq, uq)).trim() });
+        return all;
+    });
+    found.sort(function (x, y) { return x.start - y.start; });
+    return found;
+}
+
+// The distinct http(s) image URLs outside fenced code, first-seen order, at most MAX_IMAGES.
+function imageUrls(md) {
+    var urls = [];
+    var chunk = [];
+    var fence = null;
+    var take = function () {
+        imageSpans(chunk.join("\n")).forEach(function (sp) {
+            if (/^https?:\/\//i.test(sp.url) && urls.indexOf(sp.url) < 0 && urls.length < MAX_IMAGES)
+                urls.push(sp.url);
+        });
+        chunk = [];
+    };
+    var ls = String(md || "").split("\n");
+    for (var i = 0; i < ls.length; i++) {
+        var l = ls[i].replace(/\r$/, "");
+        if (fence) {
+            if (isFenceClose(l, fence))
+                fence = null;
+            continue;
+        }
+        var open = fenceOpen(l);
+        if (open) {
+            take();
+            fence = open;
+            continue;
+        }
+        chunk.push(ls[i]);
+    }
+    if (!fence)
+        take();
+    return urls;
+}
+
+// A file:// URI that is one Markdown link destination even with spaces or parens in the path.
+function fileUri(path) {
+    return "file://" + String(path).split("/").map(function (seg) {
+        return encodeURIComponent(seg).replace(/[!'()*]/g, function (c) {
+            return "%" + c.charCodeAt(0).toString(16).toUpperCase();
+        });
+    }).join("/");
+}
+
+function images(n) {
+    return n === 1 ? "1 remote image" : n + " remote images";
+}
+function refusedSuffix(refused) {
+    return refused.length ? " · " + refused.length + " refused: " + refused[0] : "";
+}
+
+// The line over the preview: what there is to load and how. "" = nothing to say. Same words
+// as the GPUI popup's `preview::remote_hint`.
+//   mode: "off" | "ask" | "on"; fetched: the `fetch` answer's items, or null.
+function remoteHint(mode, total, fetched, fetching) {
+    if (!total || mode !== "ask" && mode !== "on")
+        return "";
+    if (fetching || (mode === "on" && !fetched))
+        return "\u{1F5BC} loading " + images(total) + "…";
+    if (!fetched)
+        return "\u{1F5BC} " + images(total) + " · Ctrl+I or :fetch to load";
+    var loaded = fetched.filter(function (i) { return !!i.path; }).length;
+    if (loaded >= total)
+        return "";
+    var refused = fetched.filter(function (i) { return !!i.refused; }).map(function (i) { return i.refused; });
+    return "\u{1F5BC} " + loaded + " of " + images(total) + " loaded" + refusedSuffix(refused);
+}
+
+// The status line after a `fetch`.
+function fetchSummary(loaded, refused) {
+    return "fetched " + loaded + (loaded === 1 ? " image" : " images") + refusedSuffix(refused);
 }
 
 function recolor(lines, hex) {

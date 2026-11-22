@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use clipborg_ipc::client::Client;
 use clipborg_ipc::theme::Rgb;
 use clipborg_ipc::{
-    ActionRef, ActionsResp, ConfigResp, DeleteReq, Entry, EntryReq, GetResp, InsertReq, InsertResp,
-    InspectResp, ListResp, OkResp, RegistersResp, Request,
+    ActionRef, ActionsResp, ConfigResp, DeleteReq, Entry, EntryReq, FetchKind, FetchReq, FetchResp,
+    GetResp, InsertReq, InsertResp, InspectResp, ListResp, OkResp, RegistersResp, RemoteMode,
+    Request,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::text::TextView;
@@ -252,6 +253,15 @@ pub struct Popup {
 
     preview: Option<Entry>,
     preview_task: Option<Task<()>>,
+    /// `fetch` answers for the previewed clip, by entry id: its remote images as cached files.
+    remote_images: Option<(i64, FetchResp)>,
+    /// Bumped by every `fetch` answer: the preview's TextView id, so a re-fetch that changes
+    /// which images loaded is re-parsed even when the item count is the same.
+    fetch_seq: u64,
+    /// The entry a `fetch` is running for, so the preview can say so.
+    fetching: Option<i64>,
+    /// Ctrl-I / `:fetch` pressed before this entry's preview loaded: fetch when it lands.
+    fetch_pending: Option<i64>,
     query_task: Option<Task<()>>,
     query_seq: u64,
 
@@ -374,6 +384,10 @@ impl Popup {
             preview_scroll: ScrollHandle::new(),
             preview: None,
             preview_task: None,
+            remote_images: None,
+            fetch_seq: 0,
+            fetching: None,
+            fetch_pending: None,
             query_task: None,
             query_seq: 0,
             actions: Vec::new(),
@@ -963,6 +977,7 @@ impl Popup {
                 }
             }
             Command::Help => self.say(command::help()),
+            Command::Fetch => self.fetch_remote(true, cx),
             Command::Shell(cmd) => self.shell_command(cmd, cx),
             Command::Yank => self.yank_output(cx),
             Command::SaveOutput => self.save_output(cx),
@@ -1558,11 +1573,103 @@ impl Popup {
                     if let Ok(r) = res {
                         this.preview = Some(r.entry);
                         this.preview_scroll.set_offset(point(px(0.), px(0.)));
+                        // `on`: load the clip's remote images as soon as it is previewed
+                        // (`ask` waits for Ctrl-I / `:fetch`).
+                        if this.fetch_pending == Some(id) {
+                            this.fetch_remote(true, cx);
+                        } else if this.config.remote_mode("preview_images") == RemoteMode::On {
+                            this.fetch_remote(false, cx);
+                        }
                     }
                     cx.notify();
                 }
             });
         }));
+    }
+
+    /// The previewed clip's remote images, downloaded **by the daemon** (`fetch`) under
+    /// `[remote]`, which answers with cached local files — this process never opens a network
+    /// connection. `manual` = Ctrl-I / `:fetch`, which says why when there is nothing to do;
+    /// the automatic call (`on`) stays quiet.
+    fn fetch_remote(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.config.remote_mode("preview_images") == RemoteMode::Off {
+            if manual {
+                self.say(
+                    "remote images are off — set [remote] preview_images = \"ask\" (or \"on\") in clipborg's config.toml",
+                );
+            }
+            return;
+        }
+        let current = self.model.current_clip().map(|c| c.id);
+        let Some(e) = self.preview.as_ref().filter(|p| current == Some(p.id)) else {
+            match current {
+                // its preview is still loading: fetch once it lands
+                Some(id) if manual => self.fetch_pending = Some(id),
+                None if manual => self.say("E35: no clip selected"),
+                _ => {}
+            }
+            return;
+        };
+        self.fetch_pending = None;
+        let id = e.id;
+        let count = e
+            .content
+            .as_deref()
+            .map_or(0, |t| clipborg_ipc::remote::image_urls(t).len());
+        if count == 0 {
+            if manual {
+                self.say("no remote images in this clip");
+            }
+            return;
+        }
+        if self.fetching == Some(id) || (!manual && self.remote_images_for(id).is_some()) {
+            return;
+        }
+        self.fetching = Some(id);
+        let req = Request::Fetch(FetchReq {
+            id: Some(id),
+            kind: FetchKind::Image,
+            urls: Vec::new(),
+        });
+        // Its own connection, off the main thread (as every request here): a slow host holds
+        // up only this.
+        let task = cx
+            .background_executor()
+            .spawn(async move { call::<FetchResp>(&req) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.fetching == Some(id) {
+                    this.fetching = None;
+                }
+                match res {
+                    Ok(resp) => {
+                        let loaded = resp.items.iter().filter(|i| i.path.is_some()).count();
+                        let refused: Vec<&str> = resp
+                            .items
+                            .iter()
+                            .filter_map(|i| i.refused.as_deref())
+                            .collect();
+                        if manual || !refused.is_empty() {
+                            this.say(preview::fetch_summary(loaded, &refused));
+                        }
+                        this.remote_images = Some((id, resp));
+                        this.fetch_seq += 1;
+                    }
+                    Err(e) => this.say(format!("fetch: {e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn remote_images_for(&self, id: i64) -> Option<&FetchResp> {
+        self.remote_images
+            .as_ref()
+            .filter(|(for_id, _)| *for_id == id)
+            .map(|(_, r)| r)
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
@@ -1758,6 +1865,7 @@ impl Popup {
                 }
             }
             Cmd::OpenLlm => self.open_llm(cx),
+            Cmd::FetchRemote => self.fetch_remote(true, cx),
             Cmd::LlmTmux => self.llm_tmux(cx),
             Cmd::LlmBackendPicker => self.llm_backend_picker(cx),
             Cmd::LlmCopy => self.llm_copy(cx),
@@ -2482,6 +2590,22 @@ impl Popup {
                                 format!("{} (x{})", fmt_ts(e.last_used_at), e.use_count),
                             )),
                     );
+                let fetched = self.remote_images_for(e.id);
+                // `[remote] preview_images`: a line saying what there is to load, and how.
+                let remote_hint = match (&e.content, e.kind.as_str()) {
+                    (Some(text), "text")
+                        if matches!(preview::classify(e, text), preview::Kind::Markdown) =>
+                    {
+                        preview::remote_hint(
+                            self.config.remote_mode("preview_images"),
+                            clipborg_ipc::remote::image_urls(text).len(),
+                            fetched,
+                            self.fetching == Some(e.id),
+                        )
+                    }
+                    _ => None,
+                }
+                .map(|h| div().text_size(small).text_color(sub).mb(px(6.)).child(h));
                 let body: AnyElement = match (&e.image_path, &e.content) {
                     (Some(path), _) if e.kind == "image" => img(PathBuf::from(path))
                         .max_w_full()
@@ -2493,11 +2617,23 @@ impl Popup {
                             .child(clip_text(text))
                             .into_any_element(),
                         kind => TextView::markdown(
-                            ("preview-md", e.id as u64),
-                            preview::markdown_source(&kind, text),
+                            // The TextView keeps its first source per id, so a fetch that
+                            // swapped images in needs a new one.
+                            ElementId::NamedInteger(
+                                format!(
+                                    "preview-md-{}",
+                                    if fetched.is_some() { self.fetch_seq } else { 0 }
+                                )
+                                .into(),
+                                e.id as u64,
+                            ),
+                            preview::markdown_source(&kind, text, &|url| {
+                                fetched.and_then(|r| r.path_for(url)).map(String::from)
+                            }),
                         )
                         // The second guard: only local files ever load, whatever the
-                        // Markdown says (`preview::disarm_images` is the first).
+                        // Markdown says (`preview::disarm_images` is the first). Images the
+                        // daemon fetched are local files too: its cache.
                         .image_source(|uri| match preview::local_image_path(uri) {
                             Some(path) => ImageSource::from(path),
                             None => ImageSource::Custom(Arc::new(|_, _| {
@@ -2520,6 +2656,7 @@ impl Popup {
                     .flex_col()
                     .child(meta)
                     .child(div().h(px(1.)).bg(sub.opacity(0.4)).my(px(8.)))
+                    .children(remote_hint)
                     .child(body)
             }
             _ => div().text_color(sub).child("nothing selected"),

@@ -861,6 +861,9 @@ PanelWindow {
         case "help":
             root.setStatus(Cmd.help(), false);
             break;
+        case "fetch":
+            root.fetchRemote(true);
+            break;
         case "shell": {
             // A program that needs a terminal would sit on our pipes until the timeout.
             const prog = Shell.interactiveProgram(c.arg);
@@ -1041,9 +1044,15 @@ PanelWindow {
             onConnectedChanged: {
                 if (connected) {
                     // Capabilities first: the answer decides which affordances exist at all.
-                    root.sendReq({ kind: "config" }, { op: "config" });
-                    if (root.visible)
-                        root.runQuery();
+                    // Deferred: on the first connect this fires while the Loader is still
+                    // building the Socket, so `root.socket` is unset and `sendReq` would drop
+                    // the request — `features` stayed at their defaults and `[remote]` off
+                    // (seen in a `qs -p` probe).
+                    Qt.callLater(function () {
+                        root.sendReq({ kind: "config" }, { op: "config" });
+                        if (root.visible)
+                            root.runQuery();
+                    });
                 }
             }
             parser: SplitParser {
@@ -1064,6 +1073,8 @@ PanelWindow {
                 } else if (desc.kind === "config") {
                     if (msg.features)
                         root.features = msg.features;
+                    // missing (an older daemon) = all off
+                    root.remote = msg.remote || {};
                     root.daemonTerminal = msg.terminal || "";
                 } else if (desc.kind === "list") {
                     root.clipData = msg.entries || [];
@@ -1077,6 +1088,11 @@ PanelWindow {
                         return;
                     root.previewEntry = msg.entry || null;
                     root.previewForId = desc.id;
+                    // `on`: load its remote images as soon as it is previewed
+                    if (root.fetchPendingId === desc.id)
+                        root.fetchRemote(true);
+                    else if (root.remoteImagesMode === "on")
+                        root.fetchRemote(false);
                 } else if (desc.kind === "actions") {
                     root.actionsList = msg.actions || [];
                     root.actionsIndex = 0;
@@ -1245,6 +1261,113 @@ PanelWindow {
         id: eventsRespawn
         interval: root.socketRespawnMs
         onTriggered: root.respawn(eventsLoader)
+    }
+
+    // ---- remote images ([remote] preview_images, served by the `config` op) ----
+    // The daemon does every download (the `fetch` op) under its rules and answers with cached
+    // local files; this dialog never reads the network. `ask` loads on Ctrl+I / `:fetch`,
+    // `on` as soon as a clip is previewed, `off` never.
+    property var remote: ({})
+    readonly property string remoteImagesMode: root.remote.preview_images || "off"
+    // { id, items, map: url -> path } for the clip last fetched
+    property var remoteFetch: null
+    // In-flight fetches, oldest first: { id, manual }. Replies on the fetch socket come back in
+    // request order, so each one belongs to the head — never to whatever is selected now.
+    // Reassigned, never mutated, so bindings on it update.
+    property var fetchQueue: []
+    function isFetching(id) {
+        return root.fetchQueue.some(function (q) { return q.id === id; });
+    }
+    // Ctrl+I / `:fetch` pressed before the clip's preview loaded: fetch when it lands
+    property int fetchPendingId: -1
+    readonly property var fetchSocket: fetchLoader.item
+    function remoteFetchFor(id) {
+        return root.remoteFetch && root.remoteFetch.id === id ? root.remoteFetch : null;
+    }
+    function fetchRemote(manual) {
+        if (root.remoteImagesMode !== "ask" && root.remoteImagesMode !== "on") {
+            if (manual)
+                root.setStatus("remote images are off — set [remote] preview_images = \"ask\" (or \"on\") in clipborg's config.toml", true);
+            return;
+        }
+        const e = root.previewEntry;
+        if (!e || e.id < 0 || e.id !== root.selectedId || root.previewForId !== root.selectedId) {
+            if (manual && root.selectedId >= 0)
+                root.fetchPendingId = root.selectedId; // its preview is still loading: fetch once it lands
+            else if (manual)
+                root.setStatus("E35: No clip selected", true);
+            return;
+        }
+        root.fetchPendingId = -1;
+        if (!Preview.imageUrls(e.content || "").length) {
+            if (manual)
+                root.setStatus("no remote images in this clip", false);
+            return;
+        }
+        if (root.isFetching(e.id) || (!manual && root.remoteFetchFor(e.id)))
+            return;
+        if (!root.fetchSocket || !root.fetchSocket.connected) {
+            if (manual)
+                root.setStatus("fetch: the clipborg daemon is not reachable", true);
+            return;
+        }
+        // Its own socket: a slow host holds up only this channel, never list/get.
+        root.fetchQueue = root.fetchQueue.concat([{ id: e.id, manual: manual }]);
+        root.fetchSocket.write(JSON.stringify({ op: "fetch", id: e.id, kind: "image" }) + "\n");
+        root.fetchSocket.flush();
+    }
+    Loader {
+        id: fetchLoader
+        active: true
+        sourceComponent: Socket {
+            path: root.socketPath
+            connected: true
+            onError: error => {
+                console.log("clipborg: fetch socket error", error);
+                root.fetchQueue = []; // their replies are gone with the socket
+                fetchRespawn.restart();
+            }
+            parser: SplitParser {
+                splitMarker: "\n"
+                onRead: function (line) {
+                    let msg;
+                    try {
+                        msg = JSON.parse(line);
+                    } catch (err) {
+                        return;
+                    }
+                    const head = root.fetchQueue.length ? root.fetchQueue[0] : null;
+                    root.fetchQueue = root.fetchQueue.slice(1);
+                    if (!head)
+                        return;
+                    if (msg.error) {
+                        root.setStatus("fetch: " + msg.error, true);
+                        return;
+                    }
+                    const items = msg.items || [];
+                    // no prototype: a clip URL like `__proto__` must not find anything here
+                    const map = Object.create(null);
+                    const refused = [];
+                    let loaded = 0;
+                    items.forEach(function (i) {
+                        if (i.path) {
+                            map[i.url] = i.path;
+                            loaded++;
+                        } else if (i.refused) {
+                            refused.push(i.refused);
+                        }
+                    });
+                    if (head.manual || refused.length)
+                        root.setStatus(Preview.fetchSummary(loaded, refused), refused.length > 0);
+                    root.remoteFetch = { id: head.id, items: items, map: map };
+                }
+            }
+        }
+    }
+    Timer {
+        id: fetchRespawn
+        interval: root.socketRespawnMs
+        onTriggered: root.respawn(fetchLoader)
     }
 
     // ---- action sub-list (open in browser, edit, tmux, curl, ...) ----
@@ -1959,6 +2082,13 @@ PanelWindow {
         // search field. Mid-search it is just a character (`foo:bar` still searches).
         if (e.text === ":" && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier)) && (root.focusPane !== "filter" || input.text === "")) {
             root.openCmdline();
+            e.accepted = true;
+            return;
+        }
+        // Ctrl+I loads the previewed clip's remote images, from any pane: it is the preview
+        // it acts on.
+        if (e.key === Qt.Key_I && (e.modifiers & Qt.ControlModifier) && !(e.modifiers & Qt.AltModifier)) {
+            root.fetchRemote(true);
             e.accepted = true;
             return;
         }
@@ -2678,6 +2808,23 @@ PanelWindow {
                             wrapMode: Text.WrapAnywhere
                         }
 
+                        // `[remote] preview_images`: what there is to load, and how
+                        Text {
+                            id: remoteHint
+                            readonly property var entry: previewPane.entry
+                            text: entry && !previewPane.isImage && previewPane.shownAs.kind === "markdown"
+                                ? Preview.remoteHint(root.remoteImagesMode, Preview.imageUrls(entry.content || "").length,
+                                    root.remoteFetchFor(entry.id) ? root.remoteFetchFor(entry.id).items : null,
+                                    root.isFetching(entry.id))
+                                : ""
+                            visible: text.length > 0
+                            width: parent.width
+                            color: theme.subtext
+                            font.family: theme.fontUi
+                            font.pixelSize: theme.fontSize - 2
+                            elide: Text.ElideRight
+                        }
+
                         // text content: read-only, capped at ~100KB — entries up to 1MB
                         // choke QML's text layout, so this trims rather than trying to
                         // render the whole thing. Markdown renders as Markdown (Qt's own
@@ -2715,8 +2862,10 @@ PanelWindow {
                                         return "";
                                     const cap = 100000;
                                     const body = e.content.length > cap ? e.content.slice(0, cap) + "\n… (truncated)" : e.content;
-                                    // links in the accent, not Qt's palette blue (see colorLinks)
-                                    return markdown ? Preview.colorLinks(body, root.hexColor(theme.accent)) : body;
+                                    // links in the accent, not Qt's palette blue (see colorLinks);
+                                    // images the daemon fetched shown from its cache
+                                    const f = root.remoteFetchFor(e.id);
+                                    return markdown ? Preview.colorLinks(body, root.hexColor(theme.accent), f ? f.map : null) : body;
                                 }
                             }
                             // Through a Loader on purpose: see CodeHighlighter.qml. A missing KDE
