@@ -256,11 +256,7 @@ mod tests {
         ] {
             assert!(d.contains(&flag.to_string()), "{flag}");
         }
-        assert!(
-            d.contains(
-                &"b[height<=720][acodec!=none][vcodec!=none]/ba".to_string()
-            )
-        );
+        assert!(d.contains(&"b[height<=720][acodec!=none][vcodec!=none]/ba".to_string()));
         assert_eq!(&d[d.len() - 2..], ["--", url]);
         let g = s(stream_argv(&remote(), url));
         assert!(g.contains(&"-g".to_string()));
@@ -271,10 +267,8 @@ mod tests {
     /// A stand-in yt-dlp: a shell script that writes a file next to `-o`'s template, or prints
     /// a stream URL, or hangs.
     fn fake(dir: &Path, body: &str) -> Remote {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("fake-ytdlp");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::remote::write_test_script(&script, body);
         Remote {
             ytdlp: script.to_string_lossy().into_owned(),
             ..remote()
@@ -353,7 +347,9 @@ mod tests {
             )
         };
         assert_eq!(
-            fetch_media(&huge, &cache, 6, url).items[0].refused.as_deref(),
+            fetch_media(&huge, &cache, 6, url).items[0]
+                .refused
+                .as_deref(),
             Some(TOO_BIG)
         );
         // the same wording when the file is whole but over the cap
@@ -362,7 +358,9 @@ mod tests {
             ..fake(&dir, WRITE_MP4)
         };
         assert_eq!(
-            fetch_media(&big, &cache, 8, url).items[0].refused.as_deref(),
+            fetch_media(&big, &cache, 8, url).items[0]
+                .refused
+                .as_deref(),
             Some(TOO_BIG)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -447,7 +445,10 @@ mod tests {
         // split audio+video: two URLs, and the player takes one
         let split = Remote {
             media_delivery: MediaDelivery::Stream,
-            ..fake(&dir, "echo http://127.0.0.1:9/v.mp4; echo http://127.0.0.1:9/a.m4a")
+            ..fake(
+                &dir,
+                "echo http://127.0.0.1:9/v.mp4; echo http://127.0.0.1:9/a.m4a",
+            )
         };
         let why = fetch_media(&split, &cache, 1, "http://127.0.0.1:9/page").items[0]
             .refused
@@ -457,7 +458,10 @@ mod tests {
         // a bad second URL is refused as such, not silently dropped
         let bad_second = Remote {
             media_delivery: MediaDelivery::Stream,
-            ..fake(&dir, "echo http://127.0.0.1:9/v.mp4; echo http://10.0.0.1/a.m4a")
+            ..fake(
+                &dir,
+                "echo http://127.0.0.1:9/v.mp4; echo http://10.0.0.1/a.m4a",
+            )
         };
         assert!(
             fetch_media(&bad_second, &cache, 1, "http://127.0.0.1:9/page").items[0]

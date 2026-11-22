@@ -26,8 +26,8 @@ use crate::imagepreview::{self, ImagePreview, Preview};
 mod appicon;
 
 use crate::theme::Theme;
-use appicon::IconMap;
 use crate::{copyback, editing};
+use appicon::IconMap;
 
 /// Wordmark for the list title and the help header. Once there's an app icon, it goes
 /// immediately left of this (a Nerd Font glyph plus a space) — every site that brands
@@ -602,13 +602,19 @@ impl App {
         }
         match self.rows.get(self.cursor) {
             Some(Row::AppHeader {
-                key, collapsed: true, ..
+                key,
+                collapsed: true,
+                ..
             })
             | Some(Row::WindowHeader {
-                key, collapsed: true, ..
+                key,
+                collapsed: true,
+                ..
             })
             | Some(Row::GroupHeader {
-                key, collapsed: true, ..
+                key,
+                collapsed: true,
+                ..
             }) => {
                 let key = key.clone();
                 self.tree.collapsed.remove(&key);
@@ -651,9 +657,11 @@ impl App {
             Some(Row::WindowHeader { key, .. }) => {
                 // already collapsed: jump to parent app header
                 if let Some(app) = key.split('\u{0}').next() {
-                    if let Some(pos) = self.rows.iter().position(
-                        |r| matches!(r, Row::AppHeader { key, .. } if key == app),
-                    ) {
+                    if let Some(pos) = self
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r, Row::AppHeader { key, .. } if key == app))
+                    {
                         self.cursor = pos;
                     }
                 }
@@ -705,7 +713,11 @@ impl App {
     fn collapse_all(&mut self) {
         self.tree.collapsed.clear();
         let keys: Vec<String> = match self.grouping() {
-            Grouping::Host => self.entries.iter().map(|e| host_key(&host_label(e))).collect(),
+            Grouping::Host => self
+                .entries
+                .iter()
+                .map(|e| host_key(&host_label(e)))
+                .collect(),
             _ => self.entries.iter().map(|e| e.app_class.clone()).collect(),
         };
         self.tree.collapsed.extend(keys);
@@ -1020,8 +1032,7 @@ fn run_app(
                         if e.kind == "image" {
                             return None; // don't open image bytes in $EDITOR
                         }
-                        crate::actions::entry_path(e)
-                            .filter(|p| std::path::Path::new(p).exists())
+                        crate::actions::entry_path(e).filter(|p| std::path::Path::new(p).exists())
                     });
                     match src {
                         Some(path) => {
@@ -1143,7 +1154,11 @@ fn run_app(
             },
             Mode::Filter(buf) => match key.code {
                 KeyCode::Enter => {
-                    apply_filter_tokens(&mut app.filter, buf, &app.tabs[app.tab].categories.clone());
+                    apply_filter_tokens(
+                        &mut app.filter,
+                        buf,
+                        &app.tabs[app.tab].categories.clone(),
+                    );
                     app.mode = Mode::Normal;
                     app.reload(conn)?;
                 }
@@ -1285,9 +1300,9 @@ fn run_app(
                             "llm: prompt '{}' pins a different mode; Enter to run it",
                             prompt.id
                         );
-                    } else if let Some(argv) =
-                        start_llm_run(terminal, &mut app, prompt, force_edit, requested, None, None)?
-                    {
+                    } else if let Some(argv) = start_llm_run(
+                        terminal, &mut app, prompt, force_edit, requested, None, None,
+                    )? {
                         return Ok(Some(argv));
                     }
                 }
@@ -1343,13 +1358,7 @@ fn run_app(
                         crate::llm::BackendRef::Api { .. } => (None, Some(key.as_str())),
                     };
                     if let Some(argv) = start_llm_run(
-                        terminal,
-                        &mut app,
-                        prompt,
-                        force_edit,
-                        requested,
-                        harness,
-                        api,
+                        terminal, &mut app, prompt, force_edit, requested, harness, api,
                     )? {
                         return Ok(Some(argv));
                     }
@@ -1357,7 +1366,9 @@ fn run_app(
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
             },
-            Mode::LlmDispatch { options, selected, .. } => match key.code {
+            Mode::LlmDispatch {
+                options, selected, ..
+            } => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => {
                     *selected = (*selected + 1).min(options.len().saturating_sub(1));
                 }
@@ -1423,14 +1434,10 @@ fn run_app(
                 }
                 KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
                 KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                KeyCode::Char('d')
-                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     *scroll = scroll.saturating_add(10)
                 }
-                KeyCode::Char('u')
-                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     *scroll = scroll.saturating_sub(10)
                 }
                 // Copy and insert are meaningless mid-stream: there's no finished
@@ -1454,107 +1461,100 @@ fn run_app(
                 _ => {}
             },
             Mode::BulkDelete => match app.bulk.editing {
-                BulkInput::Filter => {
-                    match key.code {
-                        KeyCode::Enter => {
-                            apply_filter_tokens(
-                                &mut app.filter,
-                                &app.bulk.filter_buf.clone(),
-                                &app.tabs[app.tab].categories.clone(),
-                            );
-                            app.bulk.editing = BulkInput::None;
-                            app.reload(conn)?;
-                        }
-                        KeyCode::Esc => app.bulk.editing = BulkInput::None,
-                        KeyCode::Backspace => {
-                            app.bulk.filter_buf.pop();
-                        }
-                        KeyCode::Char(c) => app.bulk.filter_buf.push(c),
-                        _ => {}
+                BulkInput::Filter => match key.code {
+                    KeyCode::Enter => {
+                        apply_filter_tokens(
+                            &mut app.filter,
+                            &app.bulk.filter_buf.clone(),
+                            &app.tabs[app.tab].categories.clone(),
+                        );
+                        app.bulk.editing = BulkInput::None;
+                        app.reload(conn)?;
                     }
-                }
+                    KeyCode::Esc => app.bulk.editing = BulkInput::None,
+                    KeyCode::Backspace => {
+                        app.bulk.filter_buf.pop();
+                    }
+                    KeyCode::Char(c) => app.bulk.filter_buf.push(c),
+                    _ => {}
+                },
                 // Narrows the same `app.filter.query` the main list uses, so `d` (selected ids)
                 // and `D` (everything matching the filter, via `build_where`) both respect it.
-                BulkInput::Search => {
-                    match key.code {
-                        KeyCode::Enter => {
-                            app.filter.query = if app.bulk.search_buf.trim().is_empty() {
-                                None
-                            } else {
-                                Some(app.bulk.search_buf.clone())
-                            };
-                            app.bulk.editing = BulkInput::None;
-                            app.reload(conn)?;
-                        }
-                        KeyCode::Esc => app.bulk.editing = BulkInput::None,
-                        KeyCode::Backspace => {
-                            app.bulk.search_buf.pop();
-                        }
-                        KeyCode::Char(c) => app.bulk.search_buf.push(c),
-                        _ => {}
+                BulkInput::Search => match key.code {
+                    KeyCode::Enter => {
+                        app.filter.query = if app.bulk.search_buf.trim().is_empty() {
+                            None
+                        } else {
+                            Some(app.bulk.search_buf.clone())
+                        };
+                        app.bulk.editing = BulkInput::None;
+                        app.reload(conn)?;
                     }
-                }
-                BulkInput::None => {
-                    match key.code {
-                        KeyCode::Esc => {
-                            app.bulk = BulkDeleteState::default();
-                            app.mode = Mode::Normal;
-                        }
-                        KeyCode::Char('j') | KeyCode::Down => app.move_cursor(1),
-                        KeyCode::Char('k') | KeyCode::Up => app.move_cursor(-1),
-                        KeyCode::Char('f') => app.bulk.editing = BulkInput::Filter,
-                        KeyCode::Char('/') => {
-                            app.bulk.search_buf =
-                                app.filter.query.clone().unwrap_or_default();
-                            app.bulk.editing = BulkInput::Search;
-                        }
-                        KeyCode::Char(' ') => {
-                            if let Some(e) = app.selected_entry() {
-                                let id = e.id;
-                                if !app.bulk.selected.remove(&id) {
-                                    app.bulk.selected.insert(id);
-                                }
-                            }
-                        }
-                        KeyCode::Char('a') => {
-                            for row in &app.rows {
-                                if let Row::Item(i) = row {
-                                    app.bulk.selected.insert(app.entries[*i].id);
-                                }
-                            }
-                        }
-                        KeyCode::Char('A') => app.bulk.selected.clear(),
-                        KeyCode::Char('d') | KeyCode::Enter => {
-                            if !app.bulk.selected.is_empty() {
-                                let ids: Vec<i64> = app.bulk.selected.iter().copied().collect();
-                                let n = ids.len();
-                                app.mode = Mode::ConfirmDelete {
-                                    ids,
-                                    label: format!("delete {n} selected entries?"),
-                                };
-                            }
-                        }
-                        KeyCode::Char('D') => {
-                            let filter = DeleteFilter {
-                                list: app.filter.clone(),
-                                all: true,
-                                ..Default::default()
-                            };
-                            let count = db::delete_candidates(conn, &filter)?.len();
-                            if count == 0 {
-                                app.status = "nothing matches current filter".into();
-                            } else {
-                                app.mode = Mode::ConfirmDeleteAll {
-                                    filter,
-                                    count,
-                                    typed: String::new(),
-                                };
-                            }
-                        }
-                        _ => {}
+                    KeyCode::Esc => app.bulk.editing = BulkInput::None,
+                    KeyCode::Backspace => {
+                        app.bulk.search_buf.pop();
                     }
-                }
-            }
+                    KeyCode::Char(c) => app.bulk.search_buf.push(c),
+                    _ => {}
+                },
+                BulkInput::None => match key.code {
+                    KeyCode::Esc => {
+                        app.bulk = BulkDeleteState::default();
+                        app.mode = Mode::Normal;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => app.move_cursor(1),
+                    KeyCode::Char('k') | KeyCode::Up => app.move_cursor(-1),
+                    KeyCode::Char('f') => app.bulk.editing = BulkInput::Filter,
+                    KeyCode::Char('/') => {
+                        app.bulk.search_buf = app.filter.query.clone().unwrap_or_default();
+                        app.bulk.editing = BulkInput::Search;
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(e) = app.selected_entry() {
+                            let id = e.id;
+                            if !app.bulk.selected.remove(&id) {
+                                app.bulk.selected.insert(id);
+                            }
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        for row in &app.rows {
+                            if let Row::Item(i) = row {
+                                app.bulk.selected.insert(app.entries[*i].id);
+                            }
+                        }
+                    }
+                    KeyCode::Char('A') => app.bulk.selected.clear(),
+                    KeyCode::Char('d') | KeyCode::Enter => {
+                        if !app.bulk.selected.is_empty() {
+                            let ids: Vec<i64> = app.bulk.selected.iter().copied().collect();
+                            let n = ids.len();
+                            app.mode = Mode::ConfirmDelete {
+                                ids,
+                                label: format!("delete {n} selected entries?"),
+                            };
+                        }
+                    }
+                    KeyCode::Char('D') => {
+                        let filter = DeleteFilter {
+                            list: app.filter.clone(),
+                            all: true,
+                            ..Default::default()
+                        };
+                        let count = db::delete_candidates(conn, &filter)?.len();
+                        if count == 0 {
+                            app.status = "nothing matches current filter".into();
+                        } else {
+                            app.mode = Mode::ConfirmDeleteAll {
+                                filter,
+                                count,
+                                typed: String::new(),
+                            };
+                        }
+                    }
+                    _ => {}
+                },
+            },
         }
     }
 }
@@ -1813,7 +1813,10 @@ fn start_llm_run(
     let Some(entry) = app.selected_entry().cloned() else {
         return Ok(None);
     };
-    let backend = match app.llm.effective_backend(&prompt, harness_override, api_override) {
+    let backend = match app
+        .llm
+        .effective_backend(&prompt, harness_override, api_override)
+    {
         Ok(b) => b,
         Err(e) => {
             app.status = format!("llm: {e:#}");
@@ -2575,7 +2578,12 @@ STORAGE
         .border_style(Style::default().fg(theme.border))
         .title(Line::from(vec![
             Span::raw(" "),
-            Span::styled(BRAND, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                BRAND,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" │ ", Style::default().fg(theme.border)),
             Span::raw(format!(
                 "{} — help (j/k ^d/^u scroll, Esc) ",
@@ -2600,7 +2608,12 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let mut items = Vec::with_capacity(app.rows.len());
     for row in &app.rows {
         match row {
-            Row::AppHeader { label, collapsed, count, .. } => {
+            Row::AppHeader {
+                label,
+                collapsed,
+                count,
+                ..
+            } => {
                 let arrow = if *collapsed { "▸" } else { "▾" };
                 // In tree view the app header carries the app glyph; the item rows
                 // nested under it don't repeat it (same split as the quickshell dialog).
@@ -2617,14 +2630,24 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                         .add_modifier(Modifier::BOLD),
                 ))));
             }
-            Row::WindowHeader { label, collapsed, count, .. } => {
+            Row::WindowHeader {
+                label,
+                collapsed,
+                count,
+                ..
+            } => {
                 let arrow = if *collapsed { "▸" } else { "▾" };
                 items.push(ListItem::new(Line::from(Span::styled(
                     format!("  {arrow} {label} ({count})"),
                     Style::default().fg(theme.subtext),
                 ))));
             }
-            Row::GroupHeader { label, collapsed, count, .. } => {
+            Row::GroupHeader {
+                label,
+                collapsed,
+                count,
+                ..
+            } => {
                 let arrow = if *collapsed { "▸" } else { "▾" };
                 items.push(ListItem::new(Line::from(Span::styled(
                     format!("{arrow} 🔗 {label} ({count})"),
@@ -2651,14 +2674,22 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                         g => format!("{g} "),
                     }
                 };
-                let (row_title, row_tags) =
-                    row_text(e.title().unwrap_or(&e.preview), &e.tags);
+                let (row_title, row_tags) = row_text(e.title().unwrap_or(&e.preview), &e.tags);
                 let line = Line::from(vec![
                     Span::styled(
-                        if app.bulk_active_for(*i) { "[x] " } else if matches!(app.mode, Mode::BulkDelete) { "[ ] " } else { "" },
+                        if app.bulk_active_for(*i) {
+                            "[x] "
+                        } else if matches!(app.mode, Mode::BulkDelete) {
+                            "[ ] "
+                        } else {
+                            ""
+                        },
                         Style::default().fg(theme.accent),
                     ),
-                    Span::styled(format!("{indent}{pin}{src}{glyph} "), Style::default().fg(theme.fg)),
+                    Span::styled(
+                        format!("{indent}{pin}{src}{glyph} "),
+                        Style::default().fg(theme.fg),
+                    ),
                     // A title of the entry's own (or a fetched page title) reads better than
                     // the head of a URL.
                     Span::styled(row_title, Style::default().fg(theme.fg)),
@@ -2702,12 +2733,21 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     }
     let title = Line::from(vec![
         Span::raw(" "),
-        Span::styled(BRAND, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            BRAND,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(" │ ", Style::default().fg(theme.border)),
         Span::raw(status),
         Span::raw(" "),
     ]);
-    let border_color = if app.focus == Pane::List { theme.accent } else { theme.border };
+    let border_color = if app.focus == Pane::List {
+        theme.accent
+    } else {
+        theme.border
+    };
     let list = List::new(items)
         .block(
             Block::default()
@@ -2721,7 +2761,8 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
 impl App {
     fn bulk_active_for(&self, entry_idx: usize) -> bool {
-        matches!(self.mode, Mode::BulkDelete) && self.bulk.selected.contains(&self.entries[entry_idx].id)
+        matches!(self.mode, Mode::BulkDelete)
+            && self.bulk.selected.contains(&self.entries[entry_idx].id)
     }
 
     /// Scroll the detail pane by `delta` lines, clamped into `0..=detail_max_scroll`.
@@ -2843,7 +2884,10 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(header_height), Constraint::Min(0)])
             .split(inner);
-        f.render_widget(Paragraph::new(lines).style(Style::default().fg(fg)), chunks[0]);
+        f.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(fg)),
+            chunks[0],
+        );
 
         // The decode runs on a worker thread, so the first frame after selecting an image
         // shows "loading…" and the image itself lands a frame or two later.
@@ -2952,11 +2996,12 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         },
         Mode::Normal => app.status.clone(),
     };
-    let fg = if urgent { app.theme.urgent } else { app.theme.fg };
-    f.render_widget(
-        Paragraph::new(line).style(Style::default().fg(fg)),
-        area,
-    );
+    let fg = if urgent {
+        app.theme.urgent
+    } else {
+        app.theme.fg
+    };
+    f.render_widget(Paragraph::new(line).style(Style::default().fg(fg)), area);
 }
 
 /// Single-line, mode- and focus-aware key hints. It is deliberately *not* the full keymap —
@@ -3104,7 +3149,10 @@ fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
 
 fn truncated_notice(total_bytes: usize) -> Line<'static> {
     Line::styled(
-        format!("… preview truncated ({} total)", humanize_bytes(total_bytes)),
+        format!(
+            "… preview truncated ({} total)",
+            humanize_bytes(total_bytes)
+        ),
         Style::default().add_modifier(Modifier::ITALIC),
     )
 }
@@ -3195,7 +3243,12 @@ mod tests {
             url(1, "https://example.com/a"),
             url(2, "https://www.example.com/b"),
             url(3, "https://rust-lang.org/x"),
-            Entry { id: 4, category: "url".into(), preview: "mailto:nope".into(), ..Default::default() },
+            Entry {
+                id: 4,
+                category: "url".into(),
+                preview: "mailto:nope".into(),
+                ..Default::default()
+            },
         ]
     }
 
@@ -3253,15 +3306,14 @@ mod tests {
     #[test]
     fn tree_headers_carry_group_counts() {
         let rows = build_rows(&sample(), Grouping::AppWindow, &TreeState::default());
-        let counts: Vec<(&str, usize)> = rows
-            .iter()
-            .filter_map(|r| match r {
-                Row::AppHeader { label, count, .. } | Row::WindowHeader { label, count, .. } => {
-                    Some((label.as_str(), *count))
-                }
-                _ => None,
-            })
-            .collect();
+        let counts: Vec<(&str, usize)> =
+            rows.iter()
+                .filter_map(|r| match r {
+                    Row::AppHeader { label, count, .. }
+                    | Row::WindowHeader { label, count, .. } => Some((label.as_str(), *count)),
+                    _ => None,
+                })
+                .collect();
         assert_eq!(
             counts,
             vec![
@@ -3289,10 +3341,7 @@ mod tests {
             .unwrap();
         assert_eq!(firefox, 3);
         // ...and its 3 entries contribute no item rows while collapsed.
-        assert_eq!(
-            rows.iter().filter(|r| matches!(r, Row::Item(_))).count(),
-            1
-        );
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item(_))).count(), 1);
     }
 
     #[test]

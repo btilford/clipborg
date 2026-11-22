@@ -160,15 +160,19 @@ fn stream_llm(
         let conn = db::open(db_path)?;
         let entry = db::get(&conn, id)?;
         let prompt = config.llm.prompt(&prompt_id)?.clone();
-        let backend = config
-            .llm
-            .effective_backend(&prompt, r.harness.as_deref(), r.api.as_deref())?;
+        let backend =
+            config
+                .llm
+                .effective_backend(&prompt, r.harness.as_deref(), r.api.as_deref())?;
         // A harness pinned to tmux or foreground has nothing to stream. Say so
         // rather than silently running it as a capture.
         if let crate::llm::Backend::Harness(_) = &backend
             && config.llm.effective_mode(&prompt, None) != crate::llm::LlmMode::Capture
         {
-            anyhow::bail!("prompt {} does not run in capture mode; use the `llm` op", prompt.id);
+            anyhow::bail!(
+                "prompt {} does not run in capture mode; use the `llm` op",
+                prompt.id
+            );
         }
         let composed = crate::llm::compose_for(&prompt, &entry)?;
         Ok((entry, prompt, backend, composed))
@@ -177,7 +181,10 @@ fn stream_llm(
     let (_entry, prompt, backend, composed) = match prepared {
         Ok(v) => v,
         Err(e) => {
-            write_line(stream, &json!({"event": "error", "message": format!("{e:#}")}))?;
+            write_line(
+                stream,
+                &json!({"event": "error", "message": format!("{e:#}")}),
+            )?;
             return write_line(stream, &done);
         }
     };
@@ -235,7 +242,10 @@ fn stream_llm(
                 done["copied"] = json!(outcome.copied);
             }
             Err(e) => {
-                write_line(stream, &json!({"event": "error", "message": format!("{e:#}")}))?;
+                write_line(
+                    stream,
+                    &json!({"event": "error", "message": format!("{e:#}")}),
+                )?;
             }
         }
     }

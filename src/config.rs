@@ -234,7 +234,10 @@ impl Remote {
             );
         }
         if !(144..=4320).contains(&self.media_height) {
-            anyhow::bail!("remote.media_height must be 144..=4320, got {}", self.media_height);
+            anyhow::bail!(
+                "remote.media_height must be 144..=4320, got {}",
+                self.media_height
+            );
         }
         if !(5..=1800).contains(&self.media_timeout_secs) {
             anyhow::bail!(
@@ -778,7 +781,10 @@ impl Config {
         // governs the user's own blocklists, and a token is not something anyone meant to
         // keep. `skip_secrets = false` is the way to turn this off.
         let secrets = if self.filters.skip_secrets {
-            crate::secrets::PATTERNS.iter().map(LazySecret::new).collect()
+            crate::secrets::PATTERNS
+                .iter()
+                .map(LazySecret::new)
+                .collect()
         } else {
             Vec::new()
         };
@@ -876,7 +882,10 @@ impl LazySecret {
             .get_or_init(|| match Regex::new(self.pattern.regex) {
                 Ok(re) => Some(re),
                 Err(e) => {
-                    tracing::warn!(rule = self.pattern.id, "built-in secret pattern is invalid: {e}");
+                    tracing::warn!(
+                        rule = self.pattern.id,
+                        "built-in secret pattern is invalid: {e}"
+                    );
                     None
                 }
             })
@@ -1847,10 +1856,7 @@ mod tests {
             "/data/clipborg"
         );
         // Two levels deep.
-        assert_eq!(
-            expand("${A:-${B:-${C}}}", &[("C", "c")]).unwrap(),
-            "c"
-        );
+        assert_eq!(expand("${A:-${B:-${C}}}", &[("C", "c")]).unwrap(), "c");
         // Not used, so an unset variable in it isn't recorded.
         let (out, unset) = expand_recording("${S:-${NOPE}}", &[("S", "v")]).unwrap();
         assert_eq!(out, "v");

@@ -130,11 +130,11 @@ fn default_max_tokens() -> u32 {
 
 /// What `discover = true` providers have told us, this process. Not persisted:
 /// a cache on disk would need invalidating, and the answer is one cheap GET.
-static DISCOVERED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
-    std::sync::OnceLock::new();
+static DISCOVERED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+> = std::sync::OnceLock::new();
 
-fn discovered_cache()
--> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+fn discovered_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
     DISCOVERED.get_or_init(Default::default)
 }
 
@@ -575,8 +575,12 @@ impl LlmConfig {
                     );
                 }
                 let id = spec.split_once('/').map(|(id, _)| id).unwrap_or(spec);
-                (!self.providers.iter().any(|p| p.id == id))
-                    .then(|| Unavailable::NoProvider { provider: id.into() }.reason())
+                (!self.providers.iter().any(|p| p.id == id)).then(|| {
+                    Unavailable::NoProvider {
+                        provider: id.into(),
+                    }
+                    .reason()
+                })
             }
             None => {
                 if !self.features.harnesses {
@@ -736,7 +740,10 @@ impl LlmConfig {
                 self.harnesses.is_empty().then_some(Unavailable::NoHarness)
             }
         };
-        Some(PromptOffer { prompt, unavailable })
+        Some(PromptOffer {
+            prompt,
+            unavailable,
+        })
     }
 }
 
@@ -1909,8 +1916,14 @@ mod tests {
             ..Default::default()
         };
         let p = &cfg.prompts[0];
-        let err = cfg.effective_backend(p, None, None).unwrap_err().to_string();
-        assert!(err.contains("anthropic") && err.contains("[[llm.providers]]"), "{err}");
+        let err = cfg
+            .effective_backend(p, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("anthropic") && err.contains("[[llm.providers]]"),
+            "{err}"
+        );
         // Overriding to a configured harness runs — the block is only on the prompt's own
         // backend.
         assert!(matches!(
@@ -1927,7 +1940,10 @@ mod tests {
             .effective_backend(&no_harness.prompts[0], None, None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("clipborg init") || err.contains("[[llm.harnesses]]"), "{err}");
+        assert!(
+            err.contains("clipborg init") || err.contains("[[llm.harnesses]]"),
+            "{err}"
+        );
     }
 
     /// A disabled backend blocks a direct run with a message that names the toggle.

@@ -180,8 +180,14 @@ mod tests {
 
     #[test]
     fn hosts() {
-        assert_eq!(host_of("https://www.Example.com/a?b=c").as_deref(), Some("example.com"));
-        assert_eq!(host_of("http://u:p@example.com:8080/x").as_deref(), Some("example.com"));
+        assert_eq!(
+            host_of("https://www.Example.com/a?b=c").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            host_of("http://u:p@example.com:8080/x").as_deref(),
+            Some("example.com")
+        );
         assert_eq!(host_of("https://[::1]:9000/x").as_deref(), Some("[::1]"));
         assert_eq!(host_of("not a url"), None);
     }

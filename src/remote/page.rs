@@ -1144,10 +1144,8 @@ mod tests {
 
     /// A stand-in browser (a shell script) writes the PNG, hangs, or writes junk.
     fn fake_browser(dir: &Path, body: &str) -> Remote {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("fake-browser");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::remote::write_test_script(&script, body);
         Remote {
             screenshot_browser: Some(script.to_string_lossy().into_owned()),
             screenshot_args: vec!["{out}".into(), "{url}".into()],

@@ -291,7 +291,10 @@ mod tests {
     #[test]
     fn an_ordinary_clip_picks_its_mime() {
         let sel = FakeSelection::text("hello");
-        assert_eq!(chosen(&sel, &cfg()).as_deref(), Some("text/plain;charset=utf-8"));
+        assert_eq!(
+            chosen(&sel, &cfg()).as_deref(),
+            Some("text/plain;charset=utf-8")
+        );
     }
 
     #[test]
@@ -307,10 +310,13 @@ mod tests {
     fn a_disabled_kind_falls_back_to_the_text_the_offer_also_carried() {
         let mut config = cfg();
         config.capture.images = false;
-        let sel = FakeSelection::text("a caption")
-            .with_mimes(&["image/png", "text/plain;charset=utf-8"]);
+        let sel =
+            FakeSelection::text("a caption").with_mimes(&["image/png", "text/plain;charset=utf-8"]);
         // Not None: the image is dropped, but the offer's text fallback still captures.
-        assert_eq!(chosen(&sel, &config).as_deref(), Some("text/plain;charset=utf-8"));
+        assert_eq!(
+            chosen(&sel, &config).as_deref(),
+            Some("text/plain;charset=utf-8")
+        );
     }
 
     #[test]

@@ -9,9 +9,9 @@ use crate::platform;
 /// Display order for the register browser: unnamed first, then the numbered yank/delete
 /// history, then named registers, then the two clipboard-backed registers.
 const REGISTER_ORDER: &[&str] = &[
-    "\"", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "g",
-    "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
-    "+", "*",
+    "\"", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "g", "h",
+    "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "+",
+    "*",
 ];
 
 /// Single Lua round-trip: builds `{register -> content}` for every register we care about,

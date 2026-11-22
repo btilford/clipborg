@@ -80,7 +80,10 @@ impl Entry {
 
     /// One metadata value, if set and not empty.
     pub fn meta(&self, key: &str) -> Option<&str> {
-        self.meta.get(key).map(String::as_str).filter(|v| !v.is_empty())
+        self.meta
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
     }
 
     /// True if under any protection level (favorite, session, or a not-yet-expired

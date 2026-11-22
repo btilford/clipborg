@@ -71,9 +71,7 @@ pub fn focused_window_title(pid: i32) -> Option<String> {
 unsafe fn copy_attribute(element: &AXUIElement, attribute: &str) -> Option<CFRetained<CFType>> {
     let name = CFString::from_str(attribute);
     let mut value: *const CFType = std::ptr::null();
-    let err = unsafe {
-        element.copy_attribute_value(&name, NonNull::from(&mut value))
-    };
+    let err = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     if err != AXError::Success || value.is_null() {
         return None;
     }

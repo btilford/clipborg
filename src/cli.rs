@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use std::io::{Read, Write as _};
 
 use crate::config::Config;
-use crate::db::{self, DeleteFilter, ListFilter};
 use crate::copyback;
+use crate::db::{self, DeleteFilter, ListFilter};
 
 #[derive(Parser)]
 #[command(
@@ -656,9 +656,7 @@ pub fn run() -> Result<()> {
                     };
                     if effective == crate::llm::LlmMode::Tmux {
                         let session = crate::llm::run_in_tmux(&h, &composed, e.id)?;
-                        eprintln!(
-                            "llm: started tmux session {session} (tmux attach -t {session})"
-                        );
+                        eprintln!("llm: started tmux session {session} (tmux attach -t {session})");
                         return Ok(());
                     }
                     if effective == crate::llm::LlmMode::Foreground {

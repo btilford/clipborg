@@ -1,0 +1,227 @@
+# GitLab CI for clipborg — the gate that has to exist before the GitHub push mirror is
+# switched on. Once it is, every GitLab branch and tag is public, so this pipeline is
+# what stands between a commit and publication: build/lint/test for correctness, and
+# three secret scans plus a private-string sweep for "is it safe to publish".
+#
+# Mirrors .github/workflows/ci.yml (linux job) and security.yml; those stay dormant
+# until the mirror exists and are not replaced by this file.
+#
+# Images are pinned by DIGEST, never by tag. A tag is a moving pointer: an upstream
+# rebuild can turn this pipeline red (or green) with no commit here, and nothing would
+# record which build gated a given merge. To bump one:
+#   docker pull <image>:<tag>
+#   docker inspect --format='{{index .RepoDigests 0}}' <image>:<tag>
+#
+# No mise in CI: the runner's egress is restricted and mise's aqua/ubi backends need the
+# GitHub API. Tools come from the pinned images, Debian's apt mirror, or crates.io.
+#
+# Job logs are a published surface once the mirror exists. Every scan here reports the
+# location of a finding and never its value (`--redact` for betterleaks; the private-
+# string sweep prints path:line + rule only).
+
+# When pipelines run: on merge requests, and on branches with NO open MR (so a branch
+# pushed without an MR is still scanned). The middle rule is the load-bearing one —
+# without it a push to a branch with an open MR builds twice, and the gate result on the
+# MR and on the branch can disagree.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - lint
+  - test
+  - security
+  - build
+
+# A superseded pipeline is worthless; let a newer push cancel it rather than queue
+# behind it on a single shared runner.
+default:
+  interruptible: true
+
+variables:
+  CARGO_TERM_COLOR: "always"
+  # GitLab can only cache paths inside the project directory.
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  # rust:1.97.1-bookworm — the toolchain the dev box runs.
+  RUST_IMAGE: "rust@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97"
+  # ghcr.io/betterleaks/betterleaks:v1.8.1 — same digest security.yml pins.
+  BETTERLEAKS_IMAGE: "ghcr.io/betterleaks/betterleaks@sha256:8b9d12db5e11ca798029da44923503de5d8cfff6992cffaaa6722fbeb9fc7797"
+
+# ── Rust ─────────────────────────────────────────────────────────────────────────────
+# Cargo.lock is committed, so every cargo invocation is --locked: a stale lockfile fails
+# loudly instead of CI silently resolving a different dependency set.
+.rust:
+  image: $RUST_IMAGE
+  cache:
+    key: "cargo-$CI_COMMIT_REF_SLUG"
+    fallback_keys:
+      - "cargo-$CI_DEFAULT_BRANCH"
+    paths:
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - .cargo/git/db/
+      - target/
+
+# System libraries for the whole workspace. clipborg-gui is GPUI (fontconfig/freetype,
+# xkbcommon, wayland, xcb) and its default `media` feature links GStreamer; the vp8
+# encoder/decoder and webm muxer (plugins-good) are for its decode test, which panics
+# under CI (`CI` is set) if they are missing — so check for them first and fail here,
+# with a clear message, instead.
+.rust-sys:
+  extends: .rust
+  before_script:
+    - apt-get update -qq
+    - >-
+      apt-get install -y -qq --no-install-recommends
+      pkg-config libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
+      libwayland-dev libxcb1-dev libx11-xcb-dev
+      libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools
+    - gst-inspect-1.0 vp8enc webmmux vp8dec > /dev/null
+    - rustc --version && cargo --version
+
+fmt:
+  extends: .rust
+  stage: lint
+  # Needs no compiled state; don't download or upload target/ for it.
+  cache: []
+  script:
+    - rustup component add rustfmt
+    - cargo fmt --all --check
+
+# No `-D warnings`, matching ci.yml and the hk pre-commit hook: the tree carries 7
+# pre-existing clippy warnings, and denying them would fail every MR from day one.
+# Instead this is a RATCHET: the job fails if the count goes above the current backlog.
+# Lower CLIPPY_MAX_WARNINGS as warnings are fixed; never raise it.
+clippy:
+  extends: .rust-sys
+  stage: lint
+  variables:
+    CLIPPY_MAX_WARNINGS: "7"
+  script:
+    - rustup component add clippy
+    # --color never: CARGO_TERM_COLOR=always wraps `warning:` in ANSI escapes, and the
+    # count below then reads 0 — a ratchet that can never trip.
+    - cargo clippy --workspace --all-targets --locked --color never 2> clippy.log || { cat clippy.log; exit 1; }
+    - cat clippy.log
+    # One line per distinct warning; cargo's own "generated N warnings" summaries
+    # excluded, and a warning shared by the bin and its test target is reported once.
+    - "count=$(grep -E '^warning: ' clippy.log | grep -vcE 'generated [0-9]+ warnings?' || true)"
+    - 'echo "clippy warnings: $count (max $CLIPPY_MAX_WARNINGS)"'
+    - test "$count" -le "$CLIPPY_MAX_WARNINGS"
+
+test:
+  extends: .rust-sys
+  stage: test
+  script:
+    - cargo test --workspace --locked
+
+build:
+  extends: .rust-sys
+  stage: build
+  script:
+    - cargo build --workspace --locked
+    # The popup without the media player must keep building too (ci.yml does the same).
+    - cargo check -p clipborg-gui --no-default-features --locked
+
+# Advisories, bans, licenses, sources — deny.toml. Same command security.yml runs.
+# cargo-deny is built from crates.io at a pinned version (the GitHub action's container
+# is not reachable from here, and there is no official image) and reused from the cache
+# when the cached binary is already that version.
+deny:
+  extends: .rust
+  stage: security
+  variables:
+    CARGO_DENY_VERSION: "0.22.0"
+  cache:
+    key: "cargo-deny-$CARGO_DENY_VERSION"
+    paths:
+      - .cargo/bin/
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+  script:
+    - >-
+      cargo deny --version 2>/dev/null | grep -qx "cargo-deny $CARGO_DENY_VERSION"
+      || cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked --force
+    - cargo deny check advisories bans licenses sources
+
+# ── Secrets ──────────────────────────────────────────────────────────────────────────
+# Three passes, because each sees something the others cannot. All read the same
+# .betterleaks.toml the hk pre-commit hook uses, so CI and the dev box cannot disagree.
+#
+# NEVER add --verbose. --redact masks the matched secret only: verbose output prints the
+# surrounding line as context, and a second secret on or next to that line (an AWS key
+# id beside its secret key, say) is printed in the clear. Verified with a fake pair. So
+# a failing job says how many leaks, not where — find them locally with
+# `mise run lint:history` / `mise run lint:secrets`, which never publish their output.
+#
+# `betterleaks git` also needs --log-level=warn --platform=none. By default it logs an
+# INF "Unknown SCM platform" line carrying `host=` + the origin's hostname — the private
+# forge host, in a public log. --platform=none drops the link lookup that produces it,
+# and warn keeps any future INF chatter out; "leaks found" is WRN and still prints, and
+# the exit code is unchanged. Verified locally with a fake secret.
+.betterleaks:
+  stage: security
+  image:
+    name: $BETTERLEAKS_IMAGE
+    # The image's ENTRYPOINT is `betterleaks`, which would swallow the runner's shell.
+    entrypoint: [""]
+  # Full clone. A secret committed months ago and deleted from the tip is still
+  # published; a shallow clone would scan a few commits and report clean.
+  variables:
+    GIT_DEPTH: "0"
+    # Fresh clone: a reused workspace keeps refs to branches since deleted (it kept
+    # the negative-control commit), so `--all` would scan history no remote has.
+    GIT_STRATEGY: clone
+  cache: []
+
+# Every commit on every ref this clone has. `--not --glob=refs/spice/*` drops
+# git-spice's local-only state ref (it trips generic-api-key on a cache key, and no
+# clone can ever reach it) — excluded by REF, not allowlisted, so the rule stays live.
+secrets:history:
+  extends: .betterleaks
+  script:
+    - betterleaks git . -c .betterleaks.toml --no-banner --redact --log-level=warn --platform=none --log-opts='--all --not --glob=refs/spice/*'
+
+# `git log -p`, which the history pass is built on, prints NO patch for a merge commit,
+# so content introduced in a merge (a conflict resolution, an evil merge) is invisible
+# to it. This pass diffs each merge against its first parent: what the merge brought in.
+secrets:merges:
+  extends: .betterleaks
+  script:
+    - betterleaks git . -c .betterleaks.toml --no-banner --redact --log-level=warn --platform=none --log-opts='--all --not --glob=refs/spice/* --merges --diff-merges=first-parent'
+
+# The tree as it would be published: an export of HEAD, not the checkout. Untracked
+# build output never enters the scan, so it needs no path allowlist — and a path
+# allowlist would also hide that path's history. Same as `mise run lint:secrets`.
+secrets:tree:
+  extends: .betterleaks
+  variables:
+    GIT_DEPTH: "1"
+  script:
+    - tree="$(mktemp -d)"
+    - git archive HEAD | tar -x -C "$tree"
+    # -c points at the EXPORTED config, as the mise task does: betterleaks skips the
+    # config file it was given, and .betterleaks.toml's comments quote the literal
+    # detector prefix its allowlist explains. Its content is still covered by the
+    # history pass, which sees every version of it.
+    - betterleaks dir "$tree" -c "$tree/.betterleaks.toml" --no-banner --redact
+
+# ── Private strings ──────────────────────────────────────────────────────────────────
+# Private hostname, private IPv4 ranges, home-directory paths and the personal mail
+# provider, in the tracked tree AND in every commit message. See the script header for
+# why identities are matched by digest (so this file and the script leak nothing).
+private-content:
+  stage: security
+  # Perl and git are both in the rust image; reuse it rather than pin another.
+  image: $RUST_IMAGE
+  variables:
+    GIT_DEPTH: "0"
+    GIT_STRATEGY: clone
+  cache: []
+  script:
+    - perl scripts/check-private-strings.pl
