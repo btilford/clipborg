@@ -34,7 +34,7 @@ libc = "0.2"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 ratatui-image = { version = "11.0.6", default-features = false, features = ["crossterm"] }
 regex = "1.13.0"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 syntect = "5.3.0"
