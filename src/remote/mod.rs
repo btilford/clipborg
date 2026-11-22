@@ -180,13 +180,63 @@ fn entry_exists(conn: &Connection, id: i64) -> bool {
         .map_or(true, |row| row.is_some())
 }
 
-/// Drop the downloads of clips that are gone. Called wherever clips are deleted — the IPC
-/// `delete`, retention pruning, the CLI — so a clip's cache goes with it, and a reused entry
-/// id never inherits an old clip's files.
-pub fn clear_deleted(conn: &Connection, config: &Config) {
+/// Drop the downloads of clips that are gone, so a clip's cache goes with it and a reused
+/// entry id never inherits an old clip's files. Not called directly: every delete path goes
+/// through [`delete_ids`] / [`prune`], which pair the db call with this. (The IPC `delete`
+/// op removes its victims' downloads itself, by id.)
+fn clear_deleted(conn: &Connection, config: &Config) {
     if let Ok(dir) = config.image_dir() {
         Cache::new(&dir).sweep_orphans(|id| entry_exists(conn, id));
     }
+}
+
+// The db calls that create, change or remove clips, each paired with the remote-content
+// bookkeeping it owes. Use these, not `db::` directly, so a new insert/delete path can't forget
+// the half that lives here.
+
+/// [`db::insert_or_merge`], and a newly stored clip is classified (and, with `metadata = "on"`,
+/// queued for a page read) like any other URL clip.
+pub fn insert_or_merge(
+    conn: &Connection,
+    config: &Config,
+    entry: &db::NewEntry,
+) -> anyhow::Result<db::InsertOutcome> {
+    let outcome = db::insert_or_merge(conn, entry, config.capture.dedup_window_secs)?;
+    if let db::InsertOutcome::Inserted(id) = outcome {
+        metadata::on_inserted(conn, config, id);
+    }
+    Ok(outcome)
+}
+
+/// [`db::edit_content`], and the new content is classified again.
+pub fn edit_content(
+    conn: &Connection,
+    config: &Config,
+    id: i64,
+    content: &str,
+) -> anyhow::Result<()> {
+    db::edit_content(conn, id, content)?;
+    metadata::on_inserted(conn, config, id);
+    Ok(())
+}
+
+/// [`db::delete_ids`], and the victims' downloads go too. Returns the image files to unlink.
+pub fn delete_ids(
+    conn: &Connection,
+    config: &Config,
+    victims: &[db::Entry],
+) -> anyhow::Result<Vec<String>> {
+    let images = db::delete_ids(conn, victims)?;
+    clear_deleted(conn, config);
+    Ok(images)
+}
+
+/// [`db::prune`] by the configured retention, and the pruned clips' downloads go too. Returns
+/// the image files to unlink.
+pub fn prune(conn: &Connection, config: &Config) -> anyhow::Result<Vec<String>> {
+    let images = db::prune(conn, &config.retention)?;
+    clear_deleted(conn, config);
+    Ok(images)
 }
 
 fn refused(url: String, why: impl Into<String>) -> FetchItem {

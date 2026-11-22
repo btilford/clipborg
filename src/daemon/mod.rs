@@ -221,25 +221,21 @@ fn capture(
         }
     };
 
-    let outcome = db::insert_or_merge(conn_db, &entry, config.capture.dedup_window_secs)?;
+    let outcome = crate::remote::insert_or_merge(conn_db, config, &entry)?;
     match outcome {
-        InsertOutcome::Inserted(id) => {
-            debug!(id, kind = entry.kind, app, "captured");
-            crate::remote::metadata::on_inserted(conn_db, config, id);
-        }
+        InsertOutcome::Inserted(id) => debug!(id, kind = entry.kind, app, "captured"),
         InsertOutcome::Merged(id) => debug!(id, "merged"),
         InsertOutcome::Bumped(id) => debug!(id, "bumped"),
     }
 
-    for img in db::prune(conn_db, &config.retention)? {
+    // (which also drops the downloads of whatever retention just removed)
+    for img in crate::remote::prune(conn_db, config)? {
         if let Err(e) = std::fs::remove_file(&img)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             warn!(img, "failed to unlink pruned image: {e}");
         }
     }
-    // and the downloads of whatever retention just removed
-    crate::remote::clear_deleted(conn_db, config);
     Ok(())
 }
 

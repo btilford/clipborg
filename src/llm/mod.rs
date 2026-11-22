@@ -1102,14 +1102,12 @@ pub fn route_result(
             source: "llm".into(),
             ..Default::default()
         };
-        let outcome = crate::db::insert_or_merge(conn, &entry, config.capture.dedup_window_secs)?;
+        // (a URL the model returned is a URL clip like any other)
+        let outcome = crate::remote::insert_or_merge(conn, config, &entry)?;
         Some(match outcome {
-            crate::db::InsertOutcome::Inserted(id) => {
-                // a URL the model returned is a URL clip like any other
-                crate::remote::metadata::on_inserted(conn, config, id);
-                id
-            }
-            crate::db::InsertOutcome::Merged(id) | crate::db::InsertOutcome::Bumped(id) => id,
+            crate::db::InsertOutcome::Inserted(id)
+            | crate::db::InsertOutcome::Merged(id)
+            | crate::db::InsertOutcome::Bumped(id) => id,
         })
     } else {
         None
