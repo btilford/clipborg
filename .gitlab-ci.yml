@@ -158,6 +158,12 @@ deny:
 # id beside its secret key, say) is printed in the clear. Verified with a fake pair. So
 # a failing job says how many leaks, not where — find them locally with
 # `mise run lint:history` / `mise run lint:secrets`, which never publish their output.
+#
+# `betterleaks git` also needs --log-level=warn --platform=none. By default it logs an
+# INF "Unknown SCM platform" line carrying `host=` + the origin's hostname — the private
+# forge host, in a public log. --platform=none drops the link lookup that produces it,
+# and warn keeps any future INF chatter out; "leaks found" is WRN and still prints, and
+# the exit code is unchanged. Verified locally with a fake secret.
 .betterleaks:
   stage: security
   image:
@@ -179,7 +185,7 @@ deny:
 secrets:history:
   extends: .betterleaks
   script:
-    - betterleaks git . -c .betterleaks.toml --no-banner --redact --log-opts='--all --not --glob=refs/spice/*'
+    - betterleaks git . -c .betterleaks.toml --no-banner --redact --log-level=warn --platform=none --log-opts='--all --not --glob=refs/spice/*'
 
 # `git log -p`, which the history pass is built on, prints NO patch for a merge commit,
 # so content introduced in a merge (a conflict resolution, an evil merge) is invisible
@@ -187,7 +193,7 @@ secrets:history:
 secrets:merges:
   extends: .betterleaks
   script:
-    - betterleaks git . -c .betterleaks.toml --no-banner --redact --log-opts='--all --not --glob=refs/spice/* --merges --diff-merges=first-parent'
+    - betterleaks git . -c .betterleaks.toml --no-banner --redact --log-level=warn --platform=none --log-opts='--all --not --glob=refs/spice/* --merges --diff-merges=first-parent'
 
 # The tree as it would be published: an export of HEAD, not the checkout. Untracked
 # build output never enters the scan, so it needs no path allowlist — and a path
