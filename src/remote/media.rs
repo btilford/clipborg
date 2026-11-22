@@ -114,12 +114,11 @@ pub(super) fn fetch_media(remote: &Remote, cache: &Cache, entry_id: i64, url: &s
     };
     let limit = Duration::from_secs(remote.media_timeout_secs);
     let outcome = match remote.media_delivery {
-        MediaDelivery::Download => {
-            download(remote, cache, entry_id, url, &ytdlp, limit)
-                .map(|p| FetchItem::fetched(url, p.to_string_lossy()))
+        MediaDelivery::Download => download(remote, cache, entry_id, url, &ytdlp, limit)
+            .map(|p| FetchItem::fetched(url, p.to_string_lossy())),
+        MediaDelivery::Stream => {
+            resolve_stream(remote, url, &ytdlp, limit).map(|s| FetchItem::streaming(url, s))
         }
-        MediaDelivery::Stream => resolve_stream(remote, url, &ytdlp, limit)
-            .map(|s| FetchItem::streaming(url, s)),
     };
     one(outcome.unwrap_or_else(|why| refused(url.into(), why)))
 }

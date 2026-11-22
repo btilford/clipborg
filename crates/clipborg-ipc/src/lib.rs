@@ -368,8 +368,8 @@ pub struct FetchReq {
     pub viewport: Option<Viewport>,
 }
 
-/// One URL's outcome: a local `path`, or the reason it was `refused` (policy, size, timeout,
-/// HTTP status, not an image, …). Exactly one of the two is set.
+/// One URL's outcome: a local `path`, the reason it was `refused` (policy, size, timeout,
+/// HTTP status, not an image, …), or a `stream` URL. Exactly one of the three is set.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct FetchItem {
     pub url: String,
