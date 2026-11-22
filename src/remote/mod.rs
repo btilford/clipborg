@@ -98,7 +98,12 @@ pub fn handle_fetch(
     };
     cache.sweep_orphans(|id| entry_exists(conn, id));
     cache.sweep_stale_work();
-    cache.enforce_cap(config.remote.cache_max_bytes);
+    let fresh: Vec<PathBuf> = resp
+        .items
+        .iter()
+        .filter_map(|i| i.path.as_deref().map(PathBuf::from))
+        .collect();
+    cache.enforce_cap_keeping(config.remote.cache_max_bytes, &fresh);
     Ok(resp)
 }
 
@@ -733,7 +738,16 @@ impl Cache {
     }
 
     /// Evict the least recently used files until the cache fits in `cap` bytes.
+    // used by the metadata fetch, further up the stack
+    #[allow(dead_code)]
     pub fn enforce_cap(&self, cap: u64) {
+        self.enforce_cap_keeping(cap, &[]);
+    }
+
+    /// [`Cache::enforce_cap`], but never evicts `keep`: the files this very request just produced (a fetch must not delete
+    /// its own answer). `media_max_bytes` is validated to be at most the cap, so everything
+    /// else can always be evicted to make room.
+    pub fn enforce_cap_keeping(&self, cap: u64, keep: &[PathBuf]) {
         let Ok(dirs) = std::fs::read_dir(&self.root) else {
             return;
         };
@@ -751,6 +765,9 @@ impl Cache {
         for (_, len, path) in files {
             if total <= cap {
                 break;
+            }
+            if keep.contains(&path) {
+                continue;
             }
             if std::fs::remove_file(&path).is_ok() {
                 total -= len;
@@ -1279,11 +1296,20 @@ mod tests {
         f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
             .unwrap();
         let new = cache.store(2, "bbb", "png", &[0; 600]).unwrap();
-        cache.enforce_cap(1000);
+        cache.enforce_cap_keeping(1000, &[]);
         assert!(!old.exists());
         assert!(new.exists());
         cache.remove_entry(2);
         assert!(!new.exists());
+        // the file just produced survives even when it is the least recently used
+        let fresh = cache.store(3, "ccc", "png", &[0; 600]).unwrap();
+        let f = std::fs::File::options().append(true).open(&fresh).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+        let other = cache.store(4, "ddd", "png", &[0; 600]).unwrap();
+        cache.enforce_cap_keeping(1000, std::slice::from_ref(&fresh));
+        assert!(fresh.exists());
+        assert!(!other.exists());
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -483,13 +483,28 @@ pub(super) fn run_bounded_in(
     run_group(bin, argv, limit, false, Some((dir, cap))).map(drop)
 }
 
-/// Bytes in the regular files directly inside `dir`.
+/// Bytes in the regular files under `dir`, sub-directories included (symlinks are neither
+/// followed nor counted), so a temp file or a nested directory counts against the cap too.
 fn dir_bytes(dir: &Path) -> u64 {
+    dir_bytes_at(dir, 0)
+}
+
+fn dir_bytes_at(dir: &Path, depth: u8) -> u64 {
+    if depth > 8 {
+        return 0;
+    }
     std::fs::read_dir(dir).map_or(0, |it| {
         it.flatten()
-            .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
+            .filter_map(|e| Some((e.path(), e.path().symlink_metadata().ok()?)))
+            .map(|(p, m)| {
+                if m.is_file() {
+                    m.len()
+                } else if m.is_dir() {
+                    dir_bytes_at(&p, depth + 1)
+                } else {
+                    0
+                }
+            })
             .sum()
     })
 }
@@ -543,7 +558,7 @@ fn run_group(
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     match status {
-        _ if too_big => Err("larger than media_max_bytes".into()),
+        _ if too_big => Err(super::media::TOO_BIG.into()),
         _ if timed_out => Err("the browser timed out".into()),
         s if s.success() => {
             let mut out = String::new();

@@ -38,8 +38,13 @@ pub(crate) const MEDIA_EXTS: &[&str] = &[
     "mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "ogg", "oga", "opus", "flac", "wav", "aac",
 ];
 
+/// The one wording for "over `media_max_bytes`", whichever path noticed.
+pub(super) const TOO_BIG: &str = "larger than media_max_bytes";
+
+/// One file with audio and video, no taller than `height` (a real limit: there is no uncapped
+/// video fallback), else the best audio-only format.
 fn format(height: u32) -> String {
-    format!("b[height<={height}][acodec!=none][vcodec!=none]/b[acodec!=none][vcodec!=none]/ba/b")
+    format!("b[height<={height}][acodec!=none][vcodec!=none]/ba")
 }
 
 /// The `yt-dlp` to run.
@@ -155,10 +160,10 @@ fn download(
             .flatten()
             .map(|e| e.path())
             .find(|p| has_media_ext(p))
-            .ok_or("yt-dlp produced no playable file (or it was over media_max_bytes)")?;
+            .ok_or_else(|| format!("yt-dlp produced no playable file (or it was {TOO_BIG})"))?;
         let len = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
         if len > remote.media_max_bytes {
-            return Err(format!("larger than media_max_bytes ({len} bytes)"));
+            return Err(TOO_BIG.into());
         }
         // by its bytes, not its name: a playlist or manifest saved as `media.mp4` would make
         // the player go out to the network on its own
@@ -193,14 +198,23 @@ fn resolve_stream(
 ) -> Result<String, String> {
     let out = super::page::run_capture(ytdlp, &stream_argv(remote, url), limit)
         .map_err(|e| e.replace("the browser", "yt-dlp"))?;
-    let stream = out
+    let urls: Vec<&str> = out
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .ok_or("yt-dlp found no stream")?
-        .to_string();
-    check_url(remote, &stream).map_err(|why| format!("stream URL refused: {why}"))?;
-    Ok(stream)
+        .filter(|l| !l.is_empty())
+        .collect();
+    // every URL is checked, even though only one can be played
+    for u in &urls {
+        check_url(remote, u).map_err(|why| format!("stream URL refused: {why}"))?;
+    }
+    match urls.as_slice() {
+        [] => Err("yt-dlp found no stream".into()),
+        [one] => Ok((*one).to_string()),
+        many => Err(format!(
+            "yt-dlp returned {} stream URLs (separate audio and video); the player takes one",
+            many.len()
+        )),
+    }
 }
 
 fn has_media_ext(p: &Path) -> bool {
@@ -244,8 +258,7 @@ mod tests {
         }
         assert!(
             d.contains(
-                &"b[height<=720][acodec!=none][vcodec!=none]/b[acodec!=none][vcodec!=none]/ba/b"
-                    .to_string()
+                &"b[height<=720][acodec!=none][vcodec!=none]/ba".to_string()
             )
         );
         assert_eq!(&d[d.len() - 2..], ["--", url]);
@@ -341,7 +354,16 @@ mod tests {
         };
         assert_eq!(
             fetch_media(&huge, &cache, 6, url).items[0].refused.as_deref(),
-            Some("larger than media_max_bytes")
+            Some(TOO_BIG)
+        );
+        // the same wording when the file is whole but over the cap
+        let big = Remote {
+            media_max_bytes: 4,
+            ..fake(&dir, WRITE_MP4)
+        };
+        assert_eq!(
+            fetch_media(&big, &cache, 8, url).items[0].refused.as_deref(),
+            Some(TOO_BIG)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
         // rules first: no yt-dlp runs for a private address
@@ -417,6 +439,28 @@ mod tests {
         let r = fetch_media(&elsewhere, &cache, 1, "http://127.0.0.1:9/page");
         assert!(
             r.items[0]
+                .refused
+                .as_deref()
+                .unwrap()
+                .starts_with("stream URL refused")
+        );
+        // split audio+video: two URLs, and the player takes one
+        let split = Remote {
+            media_delivery: MediaDelivery::Stream,
+            ..fake(&dir, "echo http://127.0.0.1:9/v.mp4; echo http://127.0.0.1:9/a.m4a")
+        };
+        let why = fetch_media(&split, &cache, 1, "http://127.0.0.1:9/page").items[0]
+            .refused
+            .clone()
+            .unwrap();
+        assert!(why.contains("2 stream URLs"), "{why}");
+        // a bad second URL is refused as such, not silently dropped
+        let bad_second = Remote {
+            media_delivery: MediaDelivery::Stream,
+            ..fake(&dir, "echo http://127.0.0.1:9/v.mp4; echo http://10.0.0.1/a.m4a")
+        };
+        assert!(
+            fetch_media(&bad_second, &cache, 1, "http://127.0.0.1:9/page").items[0]
                 .refused
                 .as_deref()
                 .unwrap()

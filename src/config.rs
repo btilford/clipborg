@@ -84,7 +84,7 @@ pub struct Remote {
     pub ytdlp: String,
     /// Largest media file downloaded (and cached); at most `cache_max_bytes`.
     pub media_max_bytes: u64,
-    /// Tallest video format picked.
+    /// Tallest video format allowed (a hard limit; with none that short, audio only).
     pub media_height: u32,
     /// Kill `yt-dlp` after this long.
     pub media_timeout_secs: u64,

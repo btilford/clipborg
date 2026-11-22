@@ -57,8 +57,8 @@ pub fn page_url(entry: &crate::Entry) -> Option<String> {
 /// MOV / M4A (ISO BMFF), Matroska / WebM, Ogg, FLAC, WAV, MP3 (ID3 or a frame sync) or ADTS
 /// AAC. Anything else is refused — above all a text playlist or manifest (HLS `#EXTM3U`, DASH
 /// `<MPD`) saved under a media name, which a player would follow out to the network.
-/// Checked by the daemon before it caches a download, and by the GPUI popup before it opens a
-/// local file.
+/// In this change the daemon uses it before it caches a download; the GPUI popup will use it
+/// too, before opening a local file.
 pub fn is_media_container(head: &[u8]) -> bool {
     let at = |i: usize, sig: &[u8]| head.get(i..i + sig.len()) == Some(sig);
     (head.len() >= 12

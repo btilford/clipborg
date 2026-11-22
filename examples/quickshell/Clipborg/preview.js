@@ -585,7 +585,9 @@ function isMediaPath(p) {
     return !!m && MEDIA_EXTS.indexOf(m[1].toLowerCase()) >= 0;
 }
 
-// A copied path to a local media file (an absolute path or a file:// URI), or "".
+// A copied path to a local media file (an absolute path or a file:// URI), or "". Judged by
+// extension alone: QML does not read the file, so the player (not clipborg) validates what
+// it is actually handed.
 function localMedia(e) {
     if (!e || (e.category !== "file-path" && e.category !== "text"))
         return "";

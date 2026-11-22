@@ -168,7 +168,7 @@ media_delivery = "download"  # download: the daemon downloads into the cache, th
                              #   fetches it — quicker, but outside the address rules above.
 ytdlp = "yt-dlp"             # a name on PATH or an absolute path
 media_max_bytes = 104857600  # 100 MiB; at most cache_max_bytes
-media_height = 720           # tallest format picked (one file with both audio and video)
+media_height = 720           # tallest format allowed; none that short = audio only (one file with both audio and video)
 media_timeout_secs = 120
 
 [theme]
