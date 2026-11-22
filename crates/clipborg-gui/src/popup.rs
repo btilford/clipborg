@@ -2860,14 +2860,22 @@ impl Popup {
                 // What the clip is called and what was said about it: its own title, note and
                 // tags (`:title`, `:note`, `:tag`), or a fetched page title.
                 let note = e.meta("note").map(String::from);
-                let annotations = (e.title().is_some() || note.is_some() || !e.tags.is_empty())
-                    .then(|| {
+                // a URL clip's card shows the title itself
+                let card_meta = clipborg_ipc::remote::page_url(e).and_then(|_| {
+                    preview::card_meta(
+                        e,
+                        self.remote_images_for(e.id).and_then(|r| r.page.as_ref()),
+                    )
+                });
+                let title = e.title().filter(|_| card_meta.is_none());
+                let annotations =
+                    (title.is_some() || note.is_some() || !e.tags.is_empty()).then(|| {
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .mb(px(6.))
-                            .children(e.title().map(|title| {
+                            .children(title.map(|title| {
                                 div()
                                     .font_weight(FontWeight::BOLD)
                                     .whitespace_normal()
@@ -2961,14 +2969,22 @@ impl Popup {
                 // A URL clip's card: the page's first screen (taken by the daemon's headless
                 // browser), then what the page says about itself. Opening it is Ctrl-A.
                 let thumb_h = (self.preview_scroll.bounds().size.height * 0.5).max(px(120.));
-                let card = page_url.as_ref().zip(fetched).map(|(url, r)| {
-                    let meta = r.page.clone().unwrap_or_default();
+                // Before a fetch, the card is what the entry has saved (`[remote] metadata`);
+                // the thumbnail only ever comes from a fetch.
+                let thumb = fetched
+                    .and_then(|r| r.items.first())
+                    .and_then(|i| i.path.clone());
+                let card = page_url.as_ref().and_then(|url| {
+                    let meta = card_meta.clone();
+                    (meta.is_some() || fetched.is_some()).then_some((url, meta.unwrap_or_default()))
+                });
+                let card = card.map(|(url, meta)| {
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(4.))
                         .mb(px(8.))
-                        .children(r.items.first().and_then(|i| i.path.clone()).map(|p| {
+                        .children(thumb.map(|p| {
                             img(PathBuf::from(p))
                                 .w_full()
                                 // an explicit box: the thumbnail has the pane's shape, so half the

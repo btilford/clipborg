@@ -1097,9 +1097,12 @@ pub fn route_result(
         };
         let outcome = crate::db::insert_or_merge(conn, &entry, config.capture.dedup_window_secs)?;
         Some(match outcome {
-            crate::db::InsertOutcome::Inserted(id)
-            | crate::db::InsertOutcome::Merged(id)
-            | crate::db::InsertOutcome::Bumped(id) => id,
+            crate::db::InsertOutcome::Inserted(id) => {
+                // a URL the model returned is a URL clip like any other
+                crate::remote::metadata::on_inserted(conn, config, id);
+                id
+            }
+            crate::db::InsertOutcome::Merged(id) | crate::db::InsertOutcome::Bumped(id) => id,
         })
     } else {
         None

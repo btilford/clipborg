@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
 // Request shapes live in `clipborg-ipc` so clients serialize exactly what this decodes.
-use clipborg_ipc::{DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq, MetaEditReq};
+use clipborg_ipc::{
+    DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq, MetaEditReq, MetaRefetchReq,
+    MetaRefetchResp, MetaRefetchResult,
+};
 
 use crate::config::Config;
 use crate::db::{self, DeleteFilter, ListFilter};
@@ -277,6 +280,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                     "preview_images": config.remote.preview_images,
                     "page_thumbnails": config.remote.page_thumbnails,
                     "media": config.remote.media,
+                    "metadata": config.remote.metadata,
                 },
             }),
             false,
@@ -298,6 +302,7 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 group_by: r.group_by,
                 sort: r.sort,
                 tag: r.tag,
+                subcategory: r.subcategory,
             };
             match db::list(&conn, &filter) {
                 Ok(mut entries) => {
@@ -662,8 +667,23 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(r) => r,
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
+            let (id, kind) = (r.id, r.kind);
+            // the content the card is fetched for: a screenshot takes seconds, and the entry
+            // may be edited or deleted (and its id reused) meanwhile
+            let hash = id.and_then(|id| db::get(&conn, id).ok()).map(|e| e.hash);
             match crate::remote::handle_fetch(&conn, config, r) {
-                Ok(resp) => (json!(resp), false),
+                Ok(resp) => {
+                    // the card's metadata is saved on the entry (`[remote] metadata`), and the
+                    // front-ends requery when that changed it
+                    let saved = kind == clipborg_ipc::FetchKind::PageThumb
+                        && match (id, hash.as_deref()) {
+                            (Some(id), Some(hash)) => {
+                                crate::remote::metadata::save_card(&conn, config, id, hash, &resp)
+                            }
+                            _ => false,
+                        };
+                    (json!(resp), saved)
+                }
                 Err(e) => (json!({"error": e}), false),
             }
         }
@@ -691,6 +711,34 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(()) => (json!({"ok": true}), true),
                 Err(e) => (json!({"error": e.to_string()}), false),
             }
+        }
+        // URL metadata read now, here: the CLI and TUI ask the daemon rather than fetch
+        // themselves. Without `queue` this answers after every page was read (seconds each).
+        // Every connection has its own thread and database handle, so only the asking
+        // connection waits; other clients' requests are not held up. A client still sends it
+        // on a connection of its own so its other requests don't queue behind it.
+        "meta_refetch" => {
+            let r: MetaRefetchReq = match serde_json::from_value(req.clone()) {
+                Ok(r) => r,
+                Err(e) => return (json!({"error": e.to_string()}), false),
+            };
+            if r.queue {
+                for id in r.ids {
+                    crate::remote::metadata::enqueue(config, id);
+                }
+                return (json!({"ok": true}), false);
+            }
+            let mut results = Vec::with_capacity(r.ids.len());
+            for id in r.ids {
+                let (changed, error) =
+                    match crate::remote::metadata::refetch(&conn, config, id, true) {
+                        Ok(c) => (c, None),
+                        Err(e) => (false, Some(e)),
+                    };
+                results.push(MetaRefetchResult { id, changed, error });
+            }
+            let changed = results.iter().any(|r| r.changed);
+            (json!(MetaRefetchResp { results }), changed)
         }
         other => {
             warn!(op = other, "ipc: unknown op");

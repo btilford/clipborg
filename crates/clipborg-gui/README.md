@@ -186,7 +186,7 @@ name, and `↑`/`↓` recall this session's history. Errors use vim's wording (`
 | `:fetch`, `:fe` | load the clip's remote images now (Ctrl-I); see Remote images |
 | `:play`, `:pl` | play / pause the clip's media (Space in the preview); see Media |
 | `:title [text]`, `:ti` / `:note [text]` / `:category [cat]`, `:cat` | the clip's own title, note or category override; no argument unsets it (a fetched title shows again). Stored by the daemon (`meta_edit`), the same values as `clipborg meta` and the TUI's `m` |
-| `:tag TAG…` / `:untag TAG…` | add / remove tags (no spaces or commas; a leading `#` is dropped). `tag:X` in the search box filters by tag (`tag:a,b` = either) |
+| `:tag TAG…` / `:untag TAG…` | add / remove tags (no spaces or commas; a leading `#` is dropped). `tag:X` in the search box filters by tag (`tag:a,b` = either), `sub:X` by subcategory (`sub:video` = every video site) |
 | `:help` | one-line summary |
 
 Options: `opacity`, `backdrop`, `fontsize` (`fs`), `radius`, `padding`, `font`, `mono`,
@@ -374,8 +374,10 @@ address the rules checked, at `screenshot_width` CSS pixels by the pane's shape.
 browser the card uses the page's `og:image`. The page's own subresources, and any further
 navigation it makes (a script or meta redirect), are the browser's, as in any browser; the
 rules cover the page URL and its redirects. Open the page
-with Ctrl-A. The metadata is fetched on demand and cached with the clip; storing it on the
-entry (search by title, background fetch) is a separate, later change.
+with Ctrl-A. With `[remote] metadata = "ask"` or `"on"` the card's title, site and
+description are also saved on the entry: the list row shows the title, search finds it, and
+the card shows them before any fetch (the thumbnail still needs Ctrl-I). `"on"` also reads a
+newly copied URL's page in the background. A title you set (`:title`) is never replaced.
 
 Video pages are different: a screenshot of a player (or a consent wall) is the wrong picture.
 YouTube, Rumble and Vimeo cards come from their oEmbed endpoints (title, channel, thumbnail),
@@ -561,4 +563,5 @@ they differ, it is on purpose and listed here; keep this table identical in
 | Animated GIF / WebP previews: image clips, fetched remote images (from the daemon's cache) and card thumbnails | ✅ `AnimatedImage` (laid over each remote image in the text layout) | ✅ `img()` frames |
 | Media player for local media files and `[remote] media = "ask"` URL clips (yt-dlp via the daemon; never autoplays): Space play/pause, ←/→ seek, m mute, `:play` | ✅ QtMultimedia, optional | ✅ GStreamer, the `media` feature (default on) |
 | Entry metadata: `:title`, `:note`, `:category`, `:tag` / `:untag`; list rows show the title and `#tags`, the preview leads with them; `tag:X` in the search filters by tag (`meta_edit` op) | ✅ | ✅ |
+| URL metadata (`[remote] metadata = off\|ask\|on`): the card's title / site / description saved on the entry and shown before any fetch; rows show the subcategory (`video/youtube`); `sub:X` in the search filters by it | ✅ | ✅ |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |

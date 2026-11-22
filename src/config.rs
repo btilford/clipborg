@@ -88,6 +88,27 @@ pub struct Remote {
     pub media_height: u32,
     /// Kill `yt-dlp` after this long.
     pub media_timeout_secs: u64,
+    /// URL clips: save the page's title / site / description on the entry (fetched metadata:
+    /// it never overwrites a value you set). `ask` = when you load the card (Ctrl+I /
+    /// `:fetch`) or run `clipborg meta refetch`; `on` = also in the background when a URL is
+    /// copied. HTML (or a video host's oEmbed) only: no browser, no images.
+    pub metadata: RemoteMode,
+    /// Extra site rules for the subcategory (`video/youtube`, …), checked before the built-in
+    /// video hosts. No network: the URL alone decides.
+    pub sites: Vec<SiteRule>,
+}
+
+/// `[[remote.sites]] host = "tube.example.org", path = "/w/", subcategory = "video/peertube"`
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SiteRule {
+    /// Matches the host and its subdomains.
+    pub host: String,
+    /// Only URLs whose path starts with this.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// `kind/site`: lowercase letters, digits, `-` and `.`, at most one `/`.
+    pub subcategory: String,
 }
 
 /// How remote media reaches the GUI's player.
@@ -119,6 +140,8 @@ impl Default for Remote {
             media_max_bytes: 100 * 1024 * 1024,
             media_height: 720,
             media_timeout_secs: 120,
+            metadata: RemoteMode::Off,
+            sites: Vec::new(),
         }
     }
 }
@@ -178,6 +201,28 @@ impl Remote {
             anyhow::bail!(
                 "remote.media = \"on\" is not a mode: media is only ever fetched when you ask (Space or :play in the preview), so use \"ask\""
             );
+        }
+        for s in &self.sites {
+            let host_ok = !s.host.is_empty()
+                && s.host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                && !s.host.starts_with('.');
+            if !host_ok {
+                anyhow::bail!(
+                    "remote.sites: {:?} is not a host name (write `example.com`, no scheme or path)",
+                    s.host
+                );
+            }
+            if s.path.as_deref().is_some_and(|p| !p.starts_with('/')) {
+                anyhow::bail!("remote.sites: path {:?} must start with /", s.path);
+            }
+            if !crate::sites::valid_subcategory(&s.subcategory) {
+                anyhow::bail!(
+                    "remote.sites: subcategory {:?} must look like video/example (lowercase, one /)",
+                    s.subcategory
+                );
+            }
         }
         if self.ytdlp.trim().is_empty() {
             anyhow::bail!("remote.ytdlp is empty (the default is \"yt-dlp\")");

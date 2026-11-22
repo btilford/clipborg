@@ -616,7 +616,7 @@ function mediaHint(mode, fetched, fetching) {
 var LOCAL_MEDIA_HINT = "\u25B6 media · Space in the preview or :play to play";
 
 // ---- entry metadata ------------------------------------------------------------------------
-// Ports of `clipborg_ipc::Entry::title` and the GPUI popup's `model::split_tag` /
+// Ports of `clipborg_ipc::Entry::title` and the GPUI popup's `model::split_search` /
 // `preview::tag_line`, so a clip is named and searched the same way in both front-ends.
 
 // The clip's own title (or a fetched page title), trimmed; "" when it has none.
@@ -636,4 +636,22 @@ function tagLine(tags) {
     return (tags || []).map(function (t) { return "#" + t; }).join("  ");
 }
 
-// (`splitTag`, the search box's `tag:` word, lives in command.js beside `normalizeTag`.)
+// A URL clip's card text: the clip's title (its own over the page's), and the page's site and
+// description from this fetch or, before one, from what the entry has saved ([remote]
+// metadata). null when there is nothing to say. Port of the GPUI popup's `preview::card_meta`.
+function cardMeta(e, fetchedPage) {
+    var f = fetchedPage || {};
+    function pick(key) {
+        // a value the user hid (:title set to "") stays hidden, whatever the page says now
+        if (e && e.meta && Object.prototype.hasOwnProperty.call(e.meta, key) && e.meta[key] === "")
+            return "";
+        var v = typeof f[key] === "string" ? f[key].trim() : "";
+        return v.length ? f[key] : metaValue(e, key);
+    }
+    var m = {
+        title: entryTitle(e) || pick("title"),
+        site: pick("site"),
+        description: pick("description")
+    };
+    return m.title || m.site || m.description ? m : null;
+}

@@ -1036,11 +1036,11 @@ fn run_app(
                                 Err(err) => app.status = format!("edit failed: {err:#}"),
                             }
                         }
-                        None => edit_entry_content(terminal, &mut app, conn)?,
+                        None => edit_entry_content(terminal, &mut app, conn, config)?,
                     }
                 }
                 KeyCode::Char('E') if app.focus == Pane::List => {
-                    edit_entry_content(terminal, &mut app, conn)?;
+                    edit_entry_content(terminal, &mut app, conn, config)?;
                 }
                 KeyCode::Char('m') => {
                     edit_entry_meta(terminal, &mut app, conn)?;
@@ -1587,6 +1587,9 @@ fn active_filter_summary(f: &ListFilter, now: i64, tab_categories: &str) -> Opti
     if let Some(tag) = &f.tag {
         parts.push(format!("tag:{tag}"));
     }
+    if let Some(sub) = &f.subcategory {
+        parts.push(format!("sub:{sub}"));
+    }
     if let Some(before) = f.expiring_before {
         parts.push(format!("expiring:{}", humanize_secs(before - now)));
     }
@@ -1624,6 +1627,7 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
     filter.pin_mode = None;
     filter.expiring_before = None;
     filter.tag = None;
+    filter.subcategory = None;
     let mut tags: Vec<String> = Vec::new();
     let mut bad_tag: Option<String> = None;
     for tok in buf.split_whitespace() {
@@ -1645,6 +1649,8 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
                     None => bad_tag = Some(part.to_string()),
                 }
             }
+        } else if let Some(v) = tok.strip_prefix("sub:") {
+            filter.subcategory = Some(v.to_string());
         } else if let Some(v) = tok.strip_prefix("expiring:") {
             if let Ok(secs) = crate::cli::parse_duration(v) {
                 filter.expiring_before = Some(db::now() + secs);
@@ -1669,6 +1675,7 @@ fn edit_entry_content(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
     conn: &Connection,
+    config: &Config,
 ) -> Result<()> {
     let Some(e) = app.selected_entry() else {
         return Ok(());
@@ -1688,6 +1695,9 @@ fn edit_entry_content(
     match edit_result {
         Ok(new_content) => {
             db::edit_content(conn, id, &new_content)?;
+            // classify the new content (and with `metadata = "on"`, have the daemon read its
+            // page)
+            crate::remote::metadata::on_inserted(conn, config, id);
             app.status = format!("edited #{id}");
             app.reload(conn)?;
         }
@@ -2442,7 +2452,7 @@ NAVIGATION
 
 SEARCH + FILTER
   /                 full-text search (FTS5)
-  f                 filter: app:X cat:X kind:X pin:X tag:X expiring:24h
+  f                 filter: app:X cat:X kind:X pin:X tag:X sub:X expiring:24h
   r                 reload from the db
   Whatever is active shows in the list title. Esc (in the
   list) clears search and filters together — there is no way
@@ -2652,6 +2662,13 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     // A title of the entry's own (or a fetched page title) reads better than
                     // the head of a URL.
                     Span::styled(row_title, Style::default().fg(theme.fg)),
+                    // `video/youtube`, as the GUIs' rows show it
+                    Span::styled(
+                        e.meta("subcategory")
+                            .map(|s| format!("  {s}"))
+                            .unwrap_or_default(),
+                        Style::default().fg(theme.subtext),
+                    ),
                     Span::styled(row_tags, Style::default().fg(theme.accent)),
                     Span::styled(
                         format!("  (x{})", e.use_count),
@@ -2774,7 +2791,13 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         other => other.to_string(),
     };
     let mut lines = vec![
-        Line::from(format!("id: {}  kind: {}  category: {}", e.id, kind, category)),
+        Line::from(match e.meta("subcategory") {
+            Some(sub) => format!(
+                "id: {}  kind: {}  category: {} ({sub})",
+                e.id, kind, category
+            ),
+            None => format!("id: {}  kind: {}  category: {}", e.id, kind, category),
+        }),
         Line::from(format!("app: {}", display_app_class(e))),
         Line::from(format!("window: {}", display_window_title(e))),
         Line::from(format!("source: {}  pin: {}", e.source, pin_desc)),
@@ -2887,7 +2910,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::PendingZ => "z…  a=toggle fold  R=open all  M=close all".into(),
         Mode::Search(buf) => format!("search: {buf}"),
         Mode::Filter(buf) => {
-            format!("filter (app:X cat:X kind:X pin:X tag:X expiring:24h): {buf}")
+            format!("filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h): {buf}")
         }
         Mode::PinDuration { buf, .. } => format!("pin until (e.g. 24h, 30m): {buf}"),
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
@@ -2917,7 +2940,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         },
         Mode::BulkDelete => match app.bulk.editing {
             BulkInput::Filter => format!(
-                "filter (app:X cat:X kind:X pin:X tag:X expiring:24h): {}",
+                "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h): {}",
                 app.bulk.filter_buf
             ),
             BulkInput::Search => format!("search: {}", app.bulk.search_buf),
@@ -3302,11 +3325,12 @@ mod tests {
     #[test]
     fn tag_filter_token() {
         let mut f = ListFilter::default();
-        apply_filter_tokens(&mut f, "tag:work app:x", "");
+        apply_filter_tokens(&mut f, "tag:work app:x sub:video", "");
         assert_eq!(f.tag.as_deref(), Some("work"));
+        assert_eq!(f.subcategory.as_deref(), Some("video"));
         assert_eq!(
             active_filter_summary(&f, 0, "").as_deref(),
-            Some("app:x tag:work")
+            Some("app:x tag:work sub:video")
         );
         apply_filter_tokens(&mut f, "app:x", "");
         assert_eq!(f.tag, None);

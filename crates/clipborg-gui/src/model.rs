@@ -93,7 +93,8 @@ fn clip_row(e: &Entry) -> Row {
         sub.push_str(badge);
         sub.push_str("  ");
     }
-    sub.push_str(&e.category);
+    // `video/youtube` says more than `url`
+    sub.push_str(e.meta("subcategory").unwrap_or(&e.category));
     if e.use_count > 1 {
         sub.push_str(&format!("  ·  x{}", e.use_count));
     }
@@ -111,36 +112,49 @@ fn clip_row(e: &Entry) -> Row {
     }
 }
 
-/// `tag:work rust docs` → (`"rust docs"`, `Some("work")`): a `tag:` word in the search box
-/// filters by tag, the rest is the text search. The same rules as the TUI's `tag:` filter and
-/// `list --tag`: each tag is normalised (`#` dropped, lowercased), several `tag:` words
+/// The search box's filter words, and the text search that is left.
+#[derive(Debug, Default, PartialEq)]
+pub struct Search {
+    pub query: String,
+    pub tag: Option<String>,
+    pub subcategory: Option<String>,
+}
+
+/// `tag:work sub:video rust docs` → query `"rust docs"`, tag `work`, subcategory `video`: a
+/// `tag:` / `sub:` word filters, the rest is the text search. `tag:` follows the TUI's filter
+/// and `list --tag`: each tag is normalised (`#` dropped, lowercased), several `tag:` words
 /// accumulate, `tag:a,b` matches either, and when no tag is valid (a bare `tag:`) the filter
-/// is still sent so it matches nothing, never everything. The QuickShell dialog's
-/// `splitTag` (preview.js) mirrors this.
-pub fn split_tag(text: &str) -> (String, Option<String>) {
+/// is still sent so it matches nothing, never everything. `sub:` is last-wins. The
+/// QuickShell dialog's `splitSearch` (command.js) mirrors this.
+pub fn split_search(text: &str) -> Search {
+    let mut s = Search::default();
     let mut tags: Vec<String> = Vec::new();
     let mut bad: Option<String> = None;
     let mut words = Vec::new();
     for w in text.split_whitespace() {
-        match w.strip_prefix("tag:") {
-            Some(v) => {
-                for part in v.split(',') {
-                    match clipborg_ipc::meta::normalize_tag(part) {
-                        Some(t) if !tags.contains(&t) => tags.push(t),
-                        Some(_) => {}
-                        None => bad = Some(part.to_string()),
-                    }
+        if let Some(v) = w.strip_prefix("tag:") {
+            for part in v.split(',') {
+                match clipborg_ipc::meta::normalize_tag(part) {
+                    Some(t) if !tags.contains(&t) => tags.push(t),
+                    Some(_) => {}
+                    None => bad = Some(part.to_string()),
                 }
             }
-            None => words.push(w),
+        } else if let Some(t) = w.strip_prefix("sub:") {
+            if !t.is_empty() {
+                s.subcategory = Some(t.to_string());
+            }
+        } else {
+            words.push(w);
         }
     }
-    let tag = if tags.is_empty() {
+    s.tag = if tags.is_empty() {
         bad
     } else {
         Some(tags.join(","))
     };
-    (words.join(" "), tag)
+    s.query = words.join(" ");
+    s
 }
 
 fn register_row(r: &Register) -> Row {
@@ -309,10 +323,11 @@ impl Model {
         if tab.registers {
             return Request::Registers;
         }
-        let (q, tag) = split_tag(text);
+        let s = split_search(text);
         Request::List(ListReq {
-            query: (!q.is_empty()).then_some(q),
-            tag,
+            query: (!s.query.is_empty()).then_some(s.query),
+            tag: s.tag,
+            subcategory: s.subcategory,
             category: (!tab.categories.is_empty()).then(|| tab.categories.to_string()),
             limit: Some(100),
             group_by: self
@@ -777,17 +792,26 @@ mod tests {
 
     #[test]
     fn tag_word_in_search() {
-        assert_eq!(split_tag("  rust  docs "), ("rust docs".into(), None));
         assert_eq!(
-            split_tag("tag:work rust tag:"),
-            ("rust".into(), Some("work".into()))
+            split_search("  rust  docs "),
+            Search {
+                query: "rust docs".into(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            split_search("tag:work rust tag: sub:video"),
+            Search {
+                query: "rust".into(),
+                tag: Some("work".into()),
+                subcategory: Some("video".into()),
+            }
         );
         // normalised like `:tag`, accumulated across words, and a bare `tag:` matches nothing
-        assert_eq!(
-            split_tag("tag:#Work x tag:Rust,work"),
-            ("x".into(), Some("work,rust".into()))
-        );
-        assert_eq!(split_tag("tag:"), ("".into(), Some("".into())));
+        let s = split_search("tag:#Work x tag:Rust,work");
+        assert_eq!(s.query, "x");
+        assert_eq!(s.tag.as_deref(), Some("work,rust"));
+        assert_eq!(split_search("tag:").tag.as_deref(), Some(""));
         let m = Model::new();
         match m.query("tag:a,b x") {
             Request::List(r) => {

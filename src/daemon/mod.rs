@@ -32,6 +32,7 @@ pub fn run(config: &Config) -> Result<()> {
     let mut watcher = platform::watcher(config)?;
 
     let subs = crate::ipc::Subscribers::new();
+    crate::remote::metadata::start(db_path.clone(), config.clone(), subs.clone());
     {
         let db_path = db_path.clone();
         let config = config.clone();
@@ -222,7 +223,10 @@ fn capture(
 
     let outcome = db::insert_or_merge(conn_db, &entry, config.capture.dedup_window_secs)?;
     match outcome {
-        InsertOutcome::Inserted(id) => debug!(id, kind = entry.kind, app, "captured"),
+        InsertOutcome::Inserted(id) => {
+            debug!(id, kind = entry.kind, app, "captured");
+            crate::remote::metadata::on_inserted(conn_db, config, id);
+        }
         InsertOutcome::Merged(id) => debug!(id, "merged"),
         InsertOutcome::Bumped(id) => debug!(id, "bumped"),
     }

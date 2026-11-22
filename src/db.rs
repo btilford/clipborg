@@ -358,6 +358,9 @@ pub struct ListFilter {
     pub sort: Option<String>,
     /// Comma-list of tags; matches entries carrying any of them.
     pub tag: Option<String>,
+    /// Comma-list of subcategories (`video`, `video/youtube`); `video` also matches every
+    /// `video/…`.
+    pub subcategory: Option<String>,
 }
 
 fn build_where(
@@ -377,6 +380,31 @@ fn build_where(
             );
             args.push(Box::new(fts_query(word)));
             args.push(Box::new(fts_query(word)));
+        }
+    }
+    if let Some(subs) = &f.subcategory {
+        let subs: Vec<String> = subs
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| crate::sites::valid_subcategory(s))
+            .collect();
+        if !subs.is_empty() {
+            // the effective value: the user's override, else the classified one
+            let value = "COALESCE((SELECT m.value FROM entry_meta m WHERE m.entry_id = entries.id \
+                 AND m.key = 'subcategory' AND m.source = 'user'), (SELECT m.value FROM entry_meta m \
+                 WHERE m.entry_id = entries.id AND m.key = 'subcategory' AND m.source = 'fetched'))";
+            let any: Vec<String> = subs
+                .iter()
+                .map(|_| format!("({value} = ? OR {value} LIKE ?)"))
+                .collect();
+            clauses.push(format!("({})", any.join(" OR ")));
+            for s in subs {
+                // valid_subcategory admits no `%` or `_`, so the pattern needs no escaping
+                args.push(Box::new(s.clone()));
+                args.push(Box::new(format!("{s}/%")));
+            }
+        } else {
+            clauses.push("0".into()); // like an invalid tag filter: nothing, not everything
         }
     }
     if let Some(tags) = &f.tag {
@@ -559,9 +587,6 @@ fn attach_meta(conn: &Connection, entries: &mut [Entry]) -> Result<()> {
             }
         }
     }
-    for e in entries.iter_mut() {
-        e.meta.retain(|_, v| !v.is_empty());
-    }
     Ok(())
 }
 
@@ -709,11 +734,44 @@ fn check_limits(conn: &Connection, id: i64) -> Result<()> {
 /// Replace an entry's fetched metadata with `values` (a refetch). User rows are untouched.
 /// Invalid keys are skipped, values are trimmed and cut to the length limit, and empty ones
 /// are not stored: what a page says is not trusted to be well-formed.
-// Written by the URL metadata fetch; until that lands only the tests call it.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn set_fetched(conn: &Connection, id: i64, values: &[(&str, String)]) -> Result<()> {
+    set_fetched_if(conn, id, None, values).map(|_| ())
+}
+
+/// [`set_fetched`], only while the entry still holds the content with `expected_hash`. A fetch
+/// takes seconds: in that time the entry can be edited, or deleted and its id reused by a new
+/// clip (no AUTOINCREMENT), and a page's title must not land on whatever is there now.
+/// `Ok(false)` = not written.
+/// URL entries with no fetched metadata at all: the ones a startup classification may write
+/// to without replacing anything a page said.
+pub fn url_ids_without_fetched(conn: &Connection) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM entries WHERE category = 'url' AND NOT EXISTS \
+         (SELECT 1 FROM entry_meta m WHERE m.entry_id = entries.id AND m.source = 'fetched') \
+         ORDER BY id",
+    )?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
+pub fn set_fetched_if(
+    conn: &Connection,
+    id: i64,
+    expected_hash: Option<&str>,
+    values: &[(&str, String)],
+) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     require_entry(&tx, id)?;
+    if let Some(want) = expected_hash {
+        let have: String =
+            tx.query_row("SELECT hash FROM entries WHERE id = ?1", [id], |r| r.get(0))?;
+        if have != want {
+            return Ok(false);
+        }
+    }
     tx.execute(
         "DELETE FROM entry_meta WHERE entry_id = ?1 AND source = 'fetched'",
         [id],
@@ -749,7 +807,7 @@ pub fn set_fetched(conn: &Connection, id: i64, values: &[(&str, String)]) -> Res
     }
     refresh_meta_fts(&tx, id)?;
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 /// Rewrite the entry's `meta_fts` row from its effective metadata and tags.
@@ -863,6 +921,7 @@ impl DeleteFilter {
             && self.list.expiring_before.is_none()
             && self.list.older_than_secs.is_none()
             && self.list.tag.is_none()
+            && self.list.subcategory.is_none()
     }
 }
 
@@ -1292,7 +1351,8 @@ mod tests {
         edit_meta(&conn, id, &set(&[("title", "")])).unwrap();
         let e = get(&conn, id).unwrap();
         assert_eq!(e.title(), None);
-        assert!(!e.meta.contains_key("title"));
+        // kept as "" so a front-end knows the title is hidden, not just missing
+        assert_eq!(e.meta.get("title").map(String::as_str), Some(""));
         let rows = meta_rows(&conn, id).unwrap().rows;
         assert_eq!(rows.len(), 2, "{rows:?}");
     }

@@ -62,9 +62,11 @@ pub fn insert_text(
         ..Default::default()
     };
     let id = match db::insert_or_merge(conn, &entry, config.capture.dedup_window_secs)? {
-        db::InsertOutcome::Inserted(id)
-        | db::InsertOutcome::Merged(id)
-        | db::InsertOutcome::Bumped(id) => id,
+        db::InsertOutcome::Inserted(id) => {
+            crate::remote::metadata::on_inserted(conn, config, id);
+            id
+        }
+        db::InsertOutcome::Merged(id) | db::InsertOutcome::Bumped(id) => id,
     };
     unlink_images(&db::prune(conn, &config.retention)?);
     crate::remote::clear_deleted(conn, config);

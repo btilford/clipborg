@@ -57,8 +57,9 @@ pub struct Entry {
     pub last_used_at: i64,
     pub use_count: i64,
     /// The entry's metadata (`title`, `note`, `description`, `site`, …), one value per key: a
-    /// value the user set wins over a fetched one. Empty values are left out, so a user can
-    /// hide a fetched title by setting it to `""`. `category`, when overridden, is already
+    /// value the user set wins over a fetched one. A user can hide a fetched value by setting it
+    /// to `""`, which is sent as `""` (hidden, not missing: a card must not show a live fetch's
+    /// title instead); [`Entry::title`] and [`Entry::meta`] read it as unset. `category`, when overridden, is already
     /// applied to the `category` field above.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, String>,
@@ -126,6 +127,9 @@ pub struct ListReq {
     /// Only entries carrying this tag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Only entries of this subcategory (`video`, `video/youtube`; comma-list = any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcategory: Option<String>,
 }
 
 /// The request shape shared by every single-entry op (`get`, `copy`, `actions`, `act`,
@@ -268,6 +272,36 @@ pub struct MetaEditReq {
     pub tag_remove: Vec<String>,
 }
 
+/// `meta_refetch`: read URL clips' page metadata now (`[remote] metadata` `ask` or `on`).
+/// Always done by the daemon, the one process that touches the network: `clipborg meta
+/// refetch` and a CLI / TUI content edit ask for it here. `queue` hands the ids to the
+/// background worker and answers at once (`on` only; the ids are dropped otherwise);
+/// without it each one is read in turn and answered in [`MetaRefetchResp`].
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct MetaRefetchReq {
+    pub ids: Vec<i64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub queue: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct MetaRefetchResp {
+    pub results: Vec<MetaRefetchResult>,
+}
+
+/// One entry's refetch: `changed` when its saved metadata changed, `error` when it was not
+/// fetched (a refusal names the rule or the status, never the clip).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct MetaRefetchResult {
+    pub id: i64,
+    pub changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 impl MetaEditReq {
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()
@@ -400,6 +434,8 @@ pub enum Request {
     Meta(EntryReq),
     /// Change one entry's user metadata and tags ([`MetaEditReq`]); answers [`OkResp`].
     MetaEdit(MetaEditReq),
+    /// Read URL clips' page metadata in the daemon ([`MetaRefetchReq`]).
+    MetaRefetch(MetaRefetchReq),
     Subscribe,
 }
 

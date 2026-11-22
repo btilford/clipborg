@@ -8,7 +8,7 @@
 //! otherwise from a deliberately small content sniffer. A wrong guess costs wrong colours, so
 //! the sniffer only answers when a signal is strong, and plain text is the fallback.
 
-use clipborg_ipc::Entry;
+use clipborg_ipc::{Entry, PageMeta};
 
 /// Past this, highlighting and Markdown layout cost more than a preview is worth. Plain text
 /// still renders (truncated by the caller).
@@ -336,6 +336,32 @@ pub fn page_hint(
             i.refused.as_deref().unwrap_or("nothing came back")
         )),
     }
+}
+
+/// What a URL clip's card says: the clip's title (its own over the page's), and the page's
+/// site and description from this fetch or, before one, from what the entry has saved
+/// (`[remote] metadata`). `None` when there is nothing to say.
+pub fn card_meta(e: &Entry, fetched: Option<&PageMeta>) -> Option<PageMeta> {
+    // a value the user hid (`:title` set to "") stays hidden, whatever the page says now
+    let hidden = |key: &str| e.meta.get(key).is_some_and(|v| v.is_empty());
+    let pick = |key: &str, from_fetch: Option<&String>| {
+        if hidden(key) {
+            return None;
+        }
+        from_fetch
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .or_else(|| e.meta(key).map(String::from))
+    };
+    let m = PageMeta {
+        title: e
+            .title()
+            .map(String::from)
+            .or_else(|| pick("title", fetched.and_then(|f| f.title.as_ref()))),
+        site: pick("site", fetched.and_then(|f| f.site.as_ref())),
+        description: pick("description", fetched.and_then(|f| f.description.as_ref())),
+    };
+    (m.title.is_some() || m.site.is_some() || m.description.is_some()).then_some(m)
 }
 
 /// A clip's tags as the preview shows them: `#work  #to-read`.
@@ -1213,5 +1239,46 @@ mod tests {
     fn huge_clips_stay_plain() {
         let big = "fn x() {}\n".repeat(RICH_MAX_BYTES / 10 + 1);
         assert_eq!(classify(&entry("code", Some("rust")), &big), Kind::Plain);
+    }
+
+    #[test]
+    fn card_from_saved_metadata() {
+        let mut e = entry("url", None);
+        assert_eq!(card_meta(&e, None), None);
+        e.meta.insert("title".into(), "Saved".into());
+        e.meta.insert("site".into(), "Site".into());
+        let m = card_meta(&e, None).unwrap();
+        assert_eq!(
+            (m.title.as_deref(), m.site.as_deref(), m.description),
+            (Some("Saved"), Some("Site"), None)
+        );
+        // a fetch's site and description are fresher; the clip's own title still wins
+        let fetched = PageMeta {
+            title: Some("Page".into()),
+            site: Some("New site".into()),
+            description: Some("About".into()),
+        };
+        let m = card_meta(&e, Some(&fetched)).unwrap();
+        assert_eq!(m.title.as_deref(), Some("Saved"));
+        assert_eq!(m.site.as_deref(), Some("New site"));
+        assert_eq!(m.description.as_deref(), Some("About"));
+        e.meta.clear();
+        assert_eq!(
+            card_meta(&e, Some(&fetched)).unwrap().title.as_deref(),
+            Some("Page")
+        );
+    }
+
+    #[test]
+    fn a_hidden_value_stays_hidden_on_the_card() {
+        let mut e = entry("url", None);
+        e.meta.insert("title".into(), String::new());
+        let fetched = PageMeta {
+            title: Some("Page".into()),
+            site: Some("Site".into()),
+            ..Default::default()
+        };
+        let m = card_meta(&e, Some(&fetched)).unwrap();
+        assert_eq!((m.title, m.site.as_deref()), (None, Some("Site")));
     }
 }

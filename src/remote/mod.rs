@@ -33,6 +33,7 @@ use crate::config::{Config, Remote};
 use crate::db;
 
 mod media;
+pub mod metadata;
 mod page;
 mod video;
 
@@ -1310,6 +1311,299 @@ mod tests {
         cache.enforce_cap_keeping(1000, std::slice::from_ref(&fresh));
         assert!(fresh.exists());
         assert!(!other.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- [remote] metadata ----
+
+    fn html_routes(path: &str, _port: u16) -> Vec<u8> {
+        match path {
+            "/article" => reply(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                b"<html><head><title>Local Lab</title>\
+                  <meta property=\"og:site_name\" content=\"Lab Site\">\
+                  <meta name=\"description\" content=\"About the lab\"></head></html>",
+            ),
+            "/changed" => reply(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                b"<html><head><title>Second Title</title></head></html>",
+            ),
+            "/untitled" => reply(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                b"<html><head></head><body>hi</body></html>",
+            ),
+            _ => reply("404 Not Found", "", b""),
+        }
+    }
+
+    fn with_metadata(mode: RemoteMode, allow: &[&str]) -> Remote {
+        Remote {
+            metadata: mode,
+            ..allowing(allow)
+        }
+    }
+
+    #[test]
+    fn new_url_clips_are_classified_without_the_network() {
+        let (dir, _config, conn, id) = setup(
+            Remote::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=tracker",
+        );
+        let e = db::get(&conn, id).unwrap();
+        assert_eq!(e.meta("subcategory"), Some("video/youtube"));
+        assert_eq!(e.meta("video_id"), Some("dQw4w9WgXcQ"));
+        assert_eq!(e.title(), None);
+        let only = |sub: &str| {
+            let f = db::ListFilter {
+                subcategory: Some(sub.into()),
+                ..Default::default()
+            };
+            db::list(&conn, &f).unwrap().len()
+        };
+        assert_eq!(only("video"), 1);
+        assert_eq!(only("video/youtube"), 1);
+        assert_eq!(only("video/rumble"), 0);
+        assert_eq!(only("vid"), 0, "a prefix of a word is not a parent");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn refetch_saves_the_page_and_keeps_the_users_values() {
+        let s = serve(html_routes);
+        let url = format!("http://127.0.0.1:{}/article", s.port);
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &["127.0.0.1"]), &url);
+
+        assert!(metadata::refetch(&conn, &config, id, true).unwrap());
+        let e = db::get(&conn, id).unwrap();
+        assert_eq!(e.title(), Some("Local Lab"));
+        assert_eq!(e.meta("site"), Some("Lab Site"));
+        assert_eq!(e.meta("description"), Some("About the lab"));
+        // searchable by its title
+        let f = db::ListFilter {
+            query: Some("lab".into()),
+            ..Default::default()
+        };
+        assert_eq!(db::list(&conn, &f).unwrap().len(), 1);
+        // the same answer again changes nothing
+        assert!(!metadata::refetch(&conn, &config, id, true).unwrap());
+
+        // the user's title survives a refetch
+        let edit = clipborg_ipc::MetaEditReq {
+            set: [("title".to_string(), "Mine".to_string())].into(),
+            ..Default::default()
+        };
+        db::edit_meta(&conn, id, &edit).unwrap();
+        metadata::refetch(&conn, &config, id, true).unwrap();
+        assert_eq!(db::get(&conn, id).unwrap().title(), Some("Mine"));
+        // no request carried a cookie or anything but the page
+        let seen = s.seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .all(|h| !h.to_ascii_lowercase().contains("cookie"))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_page_that_says_nothing_keeps_what_was_saved() {
+        let s = serve(html_routes);
+        let url = format!("http://127.0.0.1:{}/gone", s.port);
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &["127.0.0.1"]), &url);
+        db::set_fetched(&conn, id, &[("title", "Earlier".into())]).unwrap();
+        assert!(!metadata::refetch(&conn, &config, id, true).unwrap());
+        assert_eq!(db::get(&conn, id).unwrap().title(), Some("Earlier"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_page_with_no_metadata_keeps_what_was_saved_and_counts_as_missing() {
+        let s = serve(html_routes);
+        let url = format!("http://127.0.0.1:{}/untitled", s.port);
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &["127.0.0.1"]), &url);
+        // nothing fetched yet: missing, and a page that says nothing leaves it missing
+        assert!(!metadata::has_page_metadata(&conn, id));
+        assert!(!metadata::refetch(&conn, &config, id, true).unwrap());
+        assert!(!metadata::has_page_metadata(&conn, id));
+        // a reachable page with no title / site / description wipes nothing
+        db::set_fetched(&conn, id, &[("title", "Earlier".into())]).unwrap();
+        assert!(metadata::has_page_metadata(&conn, id));
+        assert!(!metadata::refetch(&conn, &config, id, true).unwrap());
+        assert_eq!(db::get(&conn, id).unwrap().title(), Some("Earlier"));
+        // the site classification alone is not page metadata
+        let (dir2, _c, conn2, id2) = setup(
+            with_metadata(RemoteMode::Ask, &[]),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        assert!(!metadata::has_page_metadata(&conn2, id2));
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(dir2).ok();
+    }
+
+    #[test]
+    fn refetch_obeys_the_mode_and_the_rules() {
+        let s = serve(html_routes);
+        let url = format!("http://127.0.0.1:{}/article", s.port);
+        // off: refused, nothing sent
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Off, &[]), &url);
+        let err = metadata::refetch(&conn, &config, id, true).unwrap_err();
+        assert!(err.contains("off"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+        // ask, but 127.0.0.1 is not allowlisted: the private-address rule refuses it
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &[]), &url);
+        let err = metadata::refetch(&conn, &config, id, true).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(
+            s.seen.lock().unwrap().is_empty(),
+            "the listener was contacted"
+        );
+        // a clip that looks like a credential
+        let (dir2, config2, conn2, id2) = setup(
+            with_metadata(RemoteMode::Ask, &["127.0.0.1"]),
+            &format!("{url}?ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"),
+        );
+        assert!(metadata::refetch(&conn2, &config2, id2, true).is_err());
+        assert!(s.seen.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(dir2).ok();
+    }
+
+    #[test]
+    fn the_card_saves_its_metadata_unless_off() {
+        let s = serve(html_routes);
+        let url = format!("http://127.0.0.1:{}/changed", s.port);
+        let resp = FetchResp {
+            items: Vec::new(),
+            page: Some(clipborg_ipc::PageMeta {
+                title: Some("From the card".into()),
+                ..Default::default()
+            }),
+        };
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Off, &[]), &url);
+        assert!(!metadata::save_card(
+            &conn,
+            &config,
+            id,
+            &h(&conn, id),
+            &resp
+        ));
+        assert_eq!(db::get(&conn, id).unwrap().title(), None);
+        std::fs::remove_dir_all(dir).ok();
+
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &[]), &url);
+        assert!(metadata::save_card(
+            &conn,
+            &config,
+            id,
+            &h(&conn, id),
+            &resp
+        ));
+        assert!(
+            !metadata::save_card(&conn, &config, id, &h(&conn, id), &resp),
+            "same answer twice"
+        );
+        assert_eq!(db::get(&conn, id).unwrap().title(), Some("From the card"));
+        assert!(
+            s.seen.lock().unwrap().is_empty(),
+            "saving the card fetched nothing"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn h(conn: &Connection, id: i64) -> String {
+        db::get(conn, id).unwrap().hash
+    }
+
+    #[test]
+    fn a_fetch_never_lands_on_changed_content_or_a_reused_id() {
+        let url = "https://example.com/page";
+        let resp = FetchResp {
+            items: Vec::new(),
+            page: Some(clipborg_ipc::PageMeta {
+                title: Some("Page title".into()),
+                ..Default::default()
+            }),
+        };
+        let (dir, config, conn, id) = setup(with_metadata(RemoteMode::Ask, &[]), url);
+        let before = h(&conn, id);
+        // edited while the fetch ran
+        db::edit_content(&conn, id, "https://example.com/other").unwrap();
+        assert!(!metadata::save_card(&conn, &config, id, &before, &resp));
+        assert_eq!(db::get(&conn, id).unwrap().title(), None);
+        // deleted, and the id reused by a plain-text clip
+        let gone = db::get(&conn, id).unwrap();
+        let old_hash = gone.hash.clone();
+        db::delete_ids(&conn, &[gone]).unwrap();
+        let again = match crate::insert::insert_text(
+            &conn,
+            &config,
+            "just some words".into(),
+            crate::insert::Meta::default(),
+        )
+        .unwrap()
+        {
+            crate::insert::Inserted::Stored(id) => id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(again, id, "SQLite reuses the id");
+        assert!(!metadata::save_card(&conn, &config, id, &old_hash, &resp));
+        let e = db::get(&conn, id).unwrap();
+        assert_eq!((e.title(), e.meta("subcategory")), (None, None));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_content_edit_reclassifies() {
+        let (dir, config, conn, id) = setup(
+            Remote::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        db::edit_content(&conn, id, "https://rumble.com/v4abcd-x.html").unwrap();
+        metadata::on_inserted(&conn, &config, id);
+        let e = db::get(&conn, id).unwrap();
+        assert_eq!(e.meta("subcategory"), Some("video/rumble"));
+        assert_eq!(e.meta("video_id"), Some("v4abcd"));
+        db::edit_content(&conn, id, "no longer a url").unwrap();
+        metadata::on_inserted(&conn, &config, id);
+        assert!(db::get(&conn, id).unwrap().meta.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn older_url_clips_are_classified_once() {
+        let (dir, config, conn, id) = setup(
+            Remote::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        // as stored before classification existed
+        conn.execute("DELETE FROM entry_meta WHERE entry_id = ?1", [id])
+            .unwrap();
+        assert_eq!(db::get(&conn, id).unwrap().meta("subcategory"), None);
+        assert_eq!(metadata::classify_unclassified(&conn, &config), 1);
+        assert_eq!(
+            db::get(&conn, id).unwrap().meta("subcategory"),
+            Some("video/youtube")
+        );
+        // classified now: a second start leaves it alone
+        assert_eq!(metadata::classify_unclassified(&conn, &config), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_invalid_subcategory_filter_matches_nothing() {
+        let (dir, _config, conn, _id) = setup(
+            Remote::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        );
+        for s in ["%", "a/b/c", ",", "vid eo"] {
+            let f = db::ListFilter {
+                subcategory: Some(s.into()),
+                ..Default::default()
+            };
+            assert!(db::list(&conn, &f).unwrap().is_empty(), "{s:?}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }
