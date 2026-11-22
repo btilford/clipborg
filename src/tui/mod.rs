@@ -1036,12 +1036,9 @@ fn run_app(
                     });
                     match src {
                         Some(path) => {
-                            disable_raw_mode()?;
-                            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                            let res = editing::open_in_editor(&path);
-                            enable_raw_mode()?;
-                            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-                            terminal.clear()?;
+                            let res = with_terminal_suspended(terminal, || {
+                                editing::open_in_editor(&path)
+                            })?;
                             match res {
                                 Ok(()) => app.status = format!("edited {path}"),
                                 Err(err) => app.status = format!("edit failed: {err:#}"),
@@ -1666,6 +1663,22 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
     }
 }
 
+/// Hand the terminal to a foreground program (an editor): leave raw mode and the alternate
+/// screen, run `f`, then take both back and clear. The terminal is restored on every path
+/// out of `f`, its `Err` included, because `f`'s result is returned only after re-entering.
+fn with_terminal_suspended<T>(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    f: impl FnOnce() -> T,
+) -> Result<T> {
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let out = f();
+    enable_raw_mode()?;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    Ok(out)
+}
+
 /// Edit an entry's stored content in `$EDITOR` (temp file + write-back to the
 /// db). The `E` binding, and the fallback for `e` when an entry has no on-disk
 /// source file.
@@ -1684,12 +1697,7 @@ fn edit_entry_content(
     }
     let id = e.id;
     let current = e.content.clone().unwrap_or_default();
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    let edit_result = editing::edit_in_editor(&current);
-    enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    terminal.clear()?;
+    let edit_result = with_terminal_suspended(terminal, || editing::edit_in_editor(&current))?;
     match edit_result {
         Ok(new_content) => {
             // (also classifies the new content, and with `metadata = "on"` has the daemon read
@@ -1716,12 +1724,7 @@ fn edit_entry_meta(
     let before = db::meta_rows(conn, id)?;
     let detected = db::detected_category(conn, id)?;
     let form = crate::metaedit::buffer(id, &before, &detected);
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    let edited = editing::edit_in_editor(&form);
-    enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    terminal.clear()?;
+    let edited = with_terminal_suspended(terminal, || editing::edit_in_editor(&form))?;
     let result = edited.and_then(|text| {
         let edit = crate::metaedit::diff(&before, &text)?;
         if edit.is_empty() {
@@ -1828,12 +1831,7 @@ fn start_llm_run(
         }
     };
     if force_edit || app.llm.effective_edit_before_send(&prompt) {
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        let edited = editing::edit_in_editor(&composed);
-        enable_raw_mode()?;
-        execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-        terminal.clear()?;
+        let edited = with_terminal_suspended(terminal, || editing::edit_in_editor(&composed))?;
         match edited {
             Ok(c) => composed = c,
             Err(e) => {
@@ -2942,6 +2940,9 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
 }
 
+/// The status-bar prompt for typing a filter (list and bulk-delete); the buffer follows `: `.
+const FILTER_PROMPT: &str = "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h)";
+
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let urgent = matches!(
         app.mode,
@@ -2951,7 +2952,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::PendingZ => "z…  a=toggle fold  R=open all  M=close all".into(),
         Mode::Search(buf) => format!("search: {buf}"),
         Mode::Filter(buf) => {
-            format!("filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h): {buf}")
+            format!("{FILTER_PROMPT}: {buf}")
         }
         Mode::PinDuration { buf, .. } => format!("pin until (e.g. 24h, 30m): {buf}"),
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
@@ -2980,10 +2981,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
             None => "llm result — nothing is saved unless you press i".into(),
         },
         Mode::BulkDelete => match app.bulk.editing {
-            BulkInput::Filter => format!(
-                "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h): {}",
-                app.bulk.filter_buf
-            ),
+            BulkInput::Filter => format!("{FILTER_PROMPT}: {}", app.bulk.filter_buf),
             BulkInput::Search => format!("search: {}", app.bulk.search_buf),
             BulkInput::None => format!(
                 "bulk delete: {} of {} selected",

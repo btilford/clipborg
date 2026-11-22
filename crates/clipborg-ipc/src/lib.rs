@@ -237,6 +237,24 @@ pub enum MetaSource {
     Fetched,
 }
 
+impl MetaSource {
+    /// The stored form (`entry_meta.source`), the same as the wire form. The one mapping:
+    /// SQL binds this, and [`MetaSource::parse`] reads it back.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MetaSource::User => "user",
+            MetaSource::Fetched => "fetched",
+        }
+    }
+
+    /// Inverse of [`MetaSource::as_str`]; `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        [MetaSource::User, MetaSource::Fetched]
+            .into_iter()
+            .find(|m| m.as_str() == s)
+    }
+}
+
 /// One stored metadata value (`meta` op).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct MetaRow {
