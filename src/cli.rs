@@ -249,6 +249,21 @@ pub fn run() -> Result<()> {
         return crate::daemon::run(&config);
     }
 
+    // Rust ignores SIGPIPE, so `println!` into a closed pipe (`clipborg list | head -1`) panics
+    // with exit 101. Restore the default for the commands that only print, so they die quietly
+    // like `ls` does. Deliberately not for the daemon (client sockets), the TUI, or commands
+    // that write to a child's stdin (copy, llm): there a broken pipe must stay an error, not a
+    // silent kill.
+    if matches!(
+        cli.command,
+        Command::List { .. } | Command::Get { .. } | Command::Actions { .. }
+    ) {
+        // SAFETY: `signal` with SIG_DFL installs no handler; called before any threads start.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
+
     let conn = db::open(&config.db_path()?)?;
     match cli.command {
         // Both are handled above, before the config is loaded.
