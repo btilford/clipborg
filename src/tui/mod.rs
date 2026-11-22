@@ -2943,6 +2943,9 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
 }
 
+/// The status-bar prompt for typing a filter (list and bulk-delete); the buffer follows `: `.
+const FILTER_PROMPT: &str = "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h)";
+
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let urgent = matches!(
         app.mode,
@@ -2952,7 +2955,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::PendingZ => "z…  a=toggle fold  R=open all  M=close all".into(),
         Mode::Search(buf) => format!("search: {buf}"),
         Mode::Filter(buf) => {
-            format!("filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h): {buf}")
+            format!("{FILTER_PROMPT}: {buf}")
         }
         Mode::PinDuration { buf, .. } => format!("pin until (e.g. 24h, 30m): {buf}"),
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
@@ -2981,10 +2984,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
             None => "llm result — nothing is saved unless you press i".into(),
         },
         Mode::BulkDelete => match app.bulk.editing {
-            BulkInput::Filter => format!(
-                "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h): {}",
-                app.bulk.filter_buf
-            ),
+            BulkInput::Filter => format!("{FILTER_PROMPT}: {}", app.bulk.filter_buf),
             BulkInput::Search => format!("search: {}", app.bulk.search_buf),
             BulkInput::None => format!(
                 "bulk delete: {} of {} selected",
