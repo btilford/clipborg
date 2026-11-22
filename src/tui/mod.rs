@@ -563,8 +563,18 @@ impl App {
     }
 
     fn reload(&mut self, conn: &Connection) -> Result<()> {
+        let keep = self.selected_entry().map(|e| e.id);
         self.entries = db::list(conn, &self.filter)?;
         self.rebuild_rows();
+        // an edit can reorder the list; follow the entry rather than the row index
+        if let Some(id) = keep {
+            let pos = self.rows.iter().position(
+                |r| matches!(r, Row::Item(i) if self.entries.get(*i).is_some_and(|e| e.id == id)),
+            );
+            if let Some(pos) = pos {
+                self.cursor = pos;
+            }
+        }
         Ok(())
     }
 
@@ -1032,7 +1042,7 @@ fn run_app(
                 KeyCode::Char('E') if app.focus == Pane::List => {
                     edit_entry_content(terminal, &mut app, conn)?;
                 }
-                KeyCode::Char('m') if app.focus == Pane::List => {
+                KeyCode::Char('m') => {
                     edit_entry_meta(terminal, &mut app, conn)?;
                 }
                 KeyCode::Char('d') if app.focus == Pane::List => {
@@ -1614,6 +1624,8 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
     filter.pin_mode = None;
     filter.expiring_before = None;
     filter.tag = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut bad_tag: Option<String> = None;
     for tok in buf.split_whitespace() {
         if let Some(v) = tok.strip_prefix("app:") {
             filter.app = Some(v.to_string());
@@ -1624,12 +1636,26 @@ fn apply_filter_tokens(filter: &mut ListFilter, buf: &str, tab_categories: &str)
         } else if let Some(v) = tok.strip_prefix("pin:") {
             filter.pin_mode = Some(v.to_string());
         } else if let Some(v) = tok.strip_prefix("tag:") {
-            filter.tag = Some(v.to_string());
+            // same rules as `list --tag a,b`: `#` and case are normalised and several tags
+            // are OR'd. An invalid tag is dropped; if none survive the filter matches nothing.
+            for part in v.split(',') {
+                match clipborg_ipc::meta::normalize_tag(part) {
+                    Some(t) if !tags.contains(&t) => tags.push(t),
+                    Some(_) => {}
+                    None => bad_tag = Some(part.to_string()),
+                }
+            }
         } else if let Some(v) = tok.strip_prefix("expiring:") {
             if let Ok(secs) = crate::cli::parse_duration(v) {
                 filter.expiring_before = Some(db::now() + secs);
             }
         }
+    }
+    if !tags.is_empty() {
+        filter.tag = Some(tags.join(","));
+    } else {
+        // db::list turns a tag filter with no valid tag into "matches nothing"
+        filter.tag = bad_tag;
     }
     if filter.category.is_none() && !tab_categories.is_empty() {
         filter.category = Some(tab_categories.to_string());
@@ -1713,6 +1739,18 @@ fn tag_suffix(tags: &[String]) -> String {
     tags.iter().map(|t| format!(" #{t}")).collect()
 }
 
+/// Width budget for a list row's title plus its tag suffix.
+const ROW_TEXT_MAX: usize = 60;
+/// Most of that budget the tag suffix may take, so a long title still shows.
+const ROW_TAGS_MAX: usize = 24;
+
+/// A list row's title and tag suffix, together at most `ROW_TEXT_MAX` characters.
+fn row_text(title: &str, tags: &[String]) -> (String, String) {
+    let suffix = truncate(&tag_suffix(tags), ROW_TAGS_MAX);
+    let room = ROW_TEXT_MAX - suffix.chars().count();
+    (truncate(title, room), suffix)
+}
+
 /// The detail pane's metadata block: the title, then note, tags and the page's own data.
 fn meta_lines(e: &Entry) -> Vec<Line<'static>> {
     let mut out = Vec::new();
@@ -1733,7 +1771,9 @@ fn meta_lines(e: &Entry) -> Vec<Line<'static>> {
         )));
     }
     if let Some(n) = e.meta("note") {
-        for (i, l) in n.lines().enumerate() {
+        // skip leading blank lines so a note starting with one doesn't print an empty `note:`
+        let body = n.trim_start();
+        for (i, l) in body.lines().enumerate() {
             let label = if i == 0 { "note: " } else { "      " };
             out.push(Line::from(format!("{label}{l}")));
         }
@@ -2601,6 +2641,8 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                         g => format!("{g} "),
                     }
                 };
+                let (row_title, row_tags) =
+                    row_text(e.title().unwrap_or(&e.preview), &e.tags);
                 let line = Line::from(vec![
                     Span::styled(
                         if app.bulk_active_for(*i) { "[x] " } else if matches!(app.mode, Mode::BulkDelete) { "[ ] " } else { "" },
@@ -2609,11 +2651,8 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     Span::styled(format!("{indent}{pin}{src}{glyph} "), Style::default().fg(theme.fg)),
                     // A title of the entry's own (or a fetched page title) reads better than
                     // the head of a URL.
-                    Span::styled(
-                        truncate(e.title().unwrap_or(&e.preview), 60),
-                        Style::default().fg(theme.fg),
-                    ),
-                    Span::styled(tag_suffix(&e.tags), Style::default().fg(theme.accent)),
+                    Span::styled(row_title, Style::default().fg(theme.fg)),
+                    Span::styled(row_tags, Style::default().fg(theme.accent)),
                     Span::styled(
                         format!("  (x{})", e.use_count),
                         Style::default().fg(theme.subtext),
@@ -3271,6 +3310,37 @@ mod tests {
         );
         apply_filter_tokens(&mut f, "app:x", "");
         assert_eq!(f.tag, None);
+    }
+
+    #[test]
+    fn tag_filter_token_normalises_and_accumulates() {
+        let mut f = ListFilter::default();
+        apply_filter_tokens(&mut f, "tag:#Cats tag:Work,dogs tag:cats", "");
+        assert_eq!(f.tag.as_deref(), Some("cats,work,dogs"));
+        apply_filter_tokens(&mut f, "tag:#", "");
+        assert_eq!(f.tag.as_deref(), Some("#"));
+        apply_filter_tokens(&mut f, "tag:ok tag:#", "");
+        assert_eq!(f.tag.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn row_text_is_bounded() {
+        let tags: Vec<String> = (0..20).map(|i| format!("tag{i}")).collect();
+        let (title, suffix) = row_text(&"t".repeat(200), &tags);
+        assert!(title.chars().count() + suffix.chars().count() <= ROW_TEXT_MAX);
+        assert!(suffix.chars().count() <= ROW_TAGS_MAX);
+        let (title, suffix) = row_text("short", &["a".into()]);
+        assert_eq!((title.as_str(), suffix.as_str()), ("short", " #a"));
+    }
+
+    #[test]
+    fn blank_first_note_line_is_skipped() {
+        let mut e = entry(1, "brave", "w");
+        e.meta.insert("note".into(), "\n\nreal".into());
+        let text: Vec<String> = meta_lines(&e).iter().map(|l| l.to_string()).collect();
+        assert_eq!(text, vec!["note: real"]);
+        e.meta.insert("note".into(), "  \n".into());
+        assert!(meta_lines(&e).is_empty());
     }
 
     #[test]
