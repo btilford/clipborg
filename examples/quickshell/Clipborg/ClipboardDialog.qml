@@ -978,7 +978,13 @@ PanelWindow {
         return true;
     }
 
-    onVisibleChanged: if (visible) {
+    onVisibleChanged: if (!visible) {
+        // The dialog hides, it is not destroyed: stop the player (it would otherwise play on
+        // with no UI), then disarm so the Loader unloads and a reopen starts un-armed.
+        if (root.mediaPlayer)
+            root.mediaPlayer.stop();
+        root.mediaArmedId = -1;
+    } else {
         query = "";
         input.text = "";
         results = [];
