@@ -82,6 +82,9 @@ pub struct Remote {
     pub media_delivery: MediaDelivery,
     /// The `yt-dlp` to run: a name on `PATH` or an absolute path.
     pub ytdlp: String,
+    /// The `ffmpeg` yt-dlp merges separate video and audio with (`download` only): a name on
+    /// `PATH` or an absolute path. Without it a download is one file with both, or audio only.
+    pub ffmpeg: String,
     /// Largest media file downloaded (and cached); at most `cache_max_bytes`.
     pub media_max_bytes: u64,
     /// Tallest video format allowed (a hard limit; with none that short, audio only).
@@ -137,6 +140,7 @@ impl Default for Remote {
             media: RemoteMode::Off,
             media_delivery: MediaDelivery::Download,
             ytdlp: "yt-dlp".into(),
+            ffmpeg: "ffmpeg".into(),
             media_max_bytes: 100 * 1024 * 1024,
             media_height: 720,
             media_timeout_secs: 120,
@@ -226,6 +230,9 @@ impl Remote {
         }
         if self.ytdlp.trim().is_empty() {
             anyhow::bail!("remote.ytdlp is empty (the default is \"yt-dlp\")");
+        }
+        if self.ffmpeg.trim().is_empty() {
+            anyhow::bail!("remote.ffmpeg is empty (the default is \"ffmpeg\")");
         }
         if self.media_max_bytes == 0 || self.media_max_bytes > self.cache_max_bytes {
             anyhow::bail!(

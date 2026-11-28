@@ -403,7 +403,8 @@ move on.
 
 A URL clip plays too when `[remote] media = "ask"`: Space asks the daemon (`fetch kind=media`,
 yt-dlp under the fetch rules), which downloads into the clip's cache, and the player opens the
-local file; with `media_delivery = "stream"` it opens the stream URL instead. A stream is only
+local file (separate video and audio merged by ffmpeg, if installed — else audio only); with
+`media_delivery = "stream"` it opens the stream URL instead. A stream is only
 ever opened on that key press, because even a paused stream fetches. The rules cover the page
 URL; yt-dlp follows redirects and embedded media URLs itself.
 

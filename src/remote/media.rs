@@ -20,8 +20,16 @@
 //! - `"stream"`: only the stream URL is resolved (`-g`) and handed back; the player fetches
 //!   it, so the GUI does touch the network. Its host is still checked by [`check_url`].
 //!
-//! One format with both audio and video in a single file (or audio alone), up to
-//! `media_height`: no merging, so no ffmpeg is needed and the player gets one plain URL.
+//! Formats, never taller than `media_height`:
+//!
+//! - `download` with `ffmpeg` found (`[remote] ffmpeg`): the best video merged with the best
+//!   audio into one `.mp4` (YouTube serves almost nothing else now), else one file with both,
+//!   else audio alone. The `media_max_bytes` cap applies to the merged file.
+//! - `download` without ffmpeg: one file with both, else audio alone — so a site that only
+//!   serves them separately plays as audio.
+//! - `stream`: the player takes one URL, so nothing is merged. One file with both, else audio
+//!   alone; a site that serves video and audio only separately is refused with a pointer to
+//!   `download`, rather than quietly playing its audio.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -43,9 +51,24 @@ fn format(height: u32) -> String {
     format!("b[height<={height}][acodec!=none][vcodec!=none]/ba")
 }
 
-/// The `yt-dlp` to run.
-fn find_ytdlp(remote: &Remote) -> Option<PathBuf> {
-    let y = remote.ytdlp.trim();
+/// `download` with ffmpeg: the best video no taller than `height` plus the best audio, merged;
+/// then what [`format`] picks.
+fn merge_format(height: u32) -> String {
+    format!("bv*[height<={height}]+ba/{}", format(height))
+}
+
+/// `stream`: [`format`], with separate video + audio tried before audio alone, so `-g` prints
+/// two URLs (refused: the player takes one) instead of silently settling for the audio.
+fn stream_format(height: u32) -> String {
+    format!("b[height<={height}][acodec!=none][vcodec!=none]/bv*[height<={height}]+ba/ba")
+}
+
+/// The container separate video and audio are merged into.
+const MERGE_EXT: &str = "mp4";
+
+/// A tool named in `[remote]`: a name on `PATH`, or a path (`~` expanded).
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let y = name.trim();
     if y.contains('/') {
         let p = crate::config::expand_home(Path::new(y));
         is_executable(&p).then_some(p)
@@ -54,8 +77,18 @@ fn find_ytdlp(remote: &Remote) -> Option<PathBuf> {
     }
 }
 
-/// The flags every run shares.
-fn common_args(remote: &Remote) -> Vec<OsString> {
+/// The `yt-dlp` to run.
+fn find_ytdlp(remote: &Remote) -> Option<PathBuf> {
+    find_tool(&remote.ytdlp)
+}
+
+/// The `ffmpeg` yt-dlp merges with, if there is one.
+fn find_ffmpeg(remote: &Remote) -> Option<PathBuf> {
+    find_tool(&remote.ffmpeg)
+}
+
+/// The flags every run shares, up to and including `-f`, whose value the caller adds.
+fn common_args() -> Vec<OsString> {
     [
         "--ignore-config",
         "--no-cookies",
@@ -71,12 +104,34 @@ fn common_args(remote: &Remote) -> Vec<OsString> {
     ]
     .iter()
     .map(OsString::from)
-    .chain([OsString::from(format(remote.media_height))])
     .collect()
 }
 
-pub(super) fn download_argv(remote: &Remote, url: &str, out_template: &Path) -> Vec<OsString> {
-    let mut argv = common_args(remote);
+/// A download without merging: [`format`].
+#[cfg(test)]
+fn download_argv(remote: &Remote, url: &str, out_template: &Path) -> Vec<OsString> {
+    download_argv_with(remote, url, out_template, None)
+}
+
+/// A download; with `ffmpeg`, separate video and audio are merged ([`merge_format`]) by that
+/// ffmpeg. `--max-filesize` is per format, so the merged file is checked again afterwards.
+pub(super) fn download_argv_with(
+    remote: &Remote,
+    url: &str,
+    out_template: &Path,
+    ffmpeg: Option<&Path>,
+) -> Vec<OsString> {
+    let mut argv = common_args();
+    match ffmpeg {
+        Some(ff) => {
+            argv.push(merge_format(remote.media_height).into());
+            argv.push("--merge-output-format".into());
+            argv.push(MERGE_EXT.into());
+            argv.push("--ffmpeg-location".into());
+            argv.push(ff.into());
+        }
+        None => argv.push(format(remote.media_height).into()),
+    }
     argv.push("--max-filesize".into());
     argv.push(remote.media_max_bytes.to_string().into());
     argv.push("-o".into());
@@ -87,7 +142,8 @@ pub(super) fn download_argv(remote: &Remote, url: &str, out_template: &Path) -> 
 }
 
 pub(super) fn stream_argv(remote: &Remote, url: &str) -> Vec<OsString> {
-    let mut argv = common_args(remote);
+    let mut argv = common_args();
+    argv.push(stream_format(remote.media_height).into());
     argv.push("-g".into());
     argv.push("--".into());
     argv.push(url.into());
@@ -133,22 +189,35 @@ fn download(
     ytdlp: &Path,
     limit: Duration,
 ) -> Result<PathBuf, String> {
-    let key = Cache::key(&format!("{url}#media{}", remote.media_height));
+    let ffmpeg = find_ffmpeg(remote);
+    // a merged download is its own cache entry, so an audio-only file cached before ffmpeg
+    // was installed is not served forever after
+    let merge = if ffmpeg.is_some() { "+av" } else { "" };
+    let key = Cache::key(&format!("{url}#media{}{merge}", remote.media_height));
     if let Some(hit) = cache.lookup(entry_id, &key).filter(|p| has_media_ext(p)) {
         return Ok(hit);
     }
     let work = cache
         .scratch_dir(entry_id)
         .map_err(|e| format!("cache: {e:#}"))?;
+    // While merging, both parts and the merged file sit in `work` at once: up to twice a
+    // merged file that is within the cap. Past that the merged file can't fit; under it, the
+    // size check below has the last word.
+    let cap = if ffmpeg.is_some() {
+        remote.media_max_bytes.saturating_mul(2)
+    } else {
+        remote.media_max_bytes
+    };
     let result = (|| {
-        let argv = download_argv(remote, url, &work.join("media.%(ext)s"));
-        run_bounded_in(ytdlp, &argv, limit, &work, remote.media_max_bytes)
+        let argv = download_argv_with(remote, url, &work.join("media.%(ext)s"), ffmpeg.as_deref());
+        run_bounded_in(ytdlp, &argv, limit, &work, cap)
             .map_err(|e| e.replace("the browser", "yt-dlp"))?;
+        // `media.<ext>`, the finished file — not a part (`media.f137.mp4`) left over from a merge
         let file = std::fs::read_dir(&work)
             .map_err(|e| e.to_string())?
             .flatten()
             .map(|e| e.path())
-            .find(|p| has_media_ext(p))
+            .find(|p| has_media_ext(p) && p.file_stem().is_some_and(|s| s == "media"))
             .ok_or_else(|| format!("yt-dlp produced no playable file (or it was {TOO_BIG})"))?;
         let len = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
         if len > remote.media_max_bytes {
@@ -200,7 +269,8 @@ fn resolve_stream(
         [] => Err("yt-dlp found no stream".into()),
         [one] => Ok((*one).to_string()),
         many => Err(format!(
-            "yt-dlp returned {} stream URLs (separate audio and video); the player takes one",
+            "yt-dlp returned {} stream URLs (separate audio and video); the player takes one, \
+             so video needs media_delivery = \"download\" (with ffmpeg)",
             many.len()
         )),
     }
@@ -459,6 +529,183 @@ mod tests {
                 .unwrap()
                 .starts_with("stream URL refused")
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- merging separate video and audio (download + ffmpeg) ------------------------
+
+    const MERGE_SEL: &str = "bv*[height<=720]+ba/b[height<=720][acodec!=none][vcodec!=none]/ba";
+    const PLAIN_SEL: &str = "b[height<=720][acodec!=none][vcodec!=none]/ba";
+
+    /// A fake yt-dlp that reads `-f`, `--merge-output-format`, `--ffmpeg-location` and `-o`
+    /// into `$sel`, `$mof`, `$ffl` and `$d` (the output directory), then runs `rest`.
+    fn fake_parsing(dir: &Path, rest: &str) -> Remote {
+        fake(
+            dir,
+            &format!(
+                r#"sel=; mof=; ffl=; out=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) sel=$2; shift;;
+    --merge-output-format) mof=$2; shift;;
+    --ffmpeg-location) ffl=$2; shift;;
+    -o) out=$2; shift;;
+    --) break;;
+  esac
+  shift
+done
+d=$(dirname "$out")
+{rest}"#
+            ),
+        )
+    }
+
+    /// A stand-in ffmpeg: only ever checked for, never run (the fake yt-dlp "merges").
+    fn with_ffmpeg(dir: &Path, r: Remote) -> Remote {
+        let ff = dir.join("fake-ffmpeg");
+        crate::remote::write_test_script(&ff, "exit 1");
+        Remote {
+            ffmpeg: ff.to_string_lossy().into_owned(),
+            ..r
+        }
+    }
+
+    fn no_ffmpeg(r: Remote) -> Remote {
+        Remote {
+            ffmpeg: "/nonexistent/ffmpeg".into(),
+            ..r
+        }
+    }
+
+    #[test]
+    fn merge_argv_only_with_ffmpeg() {
+        let s = |v: Vec<OsString>| -> Vec<String> {
+            v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let url = "https://example.com/v";
+        let out = Path::new("/c/w/media.%(ext)s");
+        let m = s(download_argv_with(
+            &remote(),
+            url,
+            out,
+            Some(Path::new("/opt/ff/ffmpeg")),
+        ));
+        let after = |flag: &str| m[m.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(after("-f"), MERGE_SEL);
+        assert_eq!(after("--merge-output-format"), "mp4");
+        assert_eq!(after("--ffmpeg-location"), "/opt/ff/ffmpeg");
+        assert!(m.contains(&"--ignore-config".to_string()));
+        assert_eq!(&m[m.len() - 2..], ["--", url]);
+        let p = s(download_argv_with(&remote(), url, out, None));
+        assert!(p.contains(&PLAIN_SEL.to_string()));
+        assert!(!p.contains(&"--merge-output-format".to_string()));
+        assert!(!p.contains(&"--ffmpeg-location".to_string()));
+    }
+
+    #[test]
+    fn download_merges_when_ffmpeg_is_there() {
+        let dir = scratch();
+        let cache = Cache::new(&dir);
+        // checks it was asked to merge, then leaves a part behind next to the merged file
+        let r = with_ffmpeg(
+            &dir,
+            fake_parsing(
+                &dir,
+                &format!(
+                    r#"[ "$sel" = '{MERGE_SEL}' ] || exit 3
+[ "$mof" = mp4 ] || exit 4
+[ -x "$ffl" ] || exit 5
+printf '\000\000\000\040ftypdash' > "$d/media.f137.mp4"
+printf '\000\000\000\040ftypisommerged' > "$d/media.mp4""#
+                ),
+            ),
+        );
+        let item = &fetch_media(&r, &cache, 9, "http://127.0.0.1:9/v").items[0];
+        let path = item.path.clone().unwrap_or_else(|| panic!("{item:?}"));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"\0\0\0\x20ftypisommerged",
+            "the merged file, not the part"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn download_without_ffmpeg_keeps_one_file() {
+        let dir = scratch();
+        let cache = Cache::new(&dir);
+        let r = no_ffmpeg(fake_parsing(
+            &dir,
+            &format!(
+                r#"[ "$sel" = '{PLAIN_SEL}' ] || exit 3
+[ -z "$mof" ] && [ -z "$ffl" ] || exit 4
+printf '\000\000\000\040ftypisom' > "$d/media.mp4""#
+            ),
+        ));
+        let item = &fetch_media(&r, &cache, 10, "http://127.0.0.1:9/v").items[0];
+        assert!(item.path.is_some(), "{item:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn oversize_merged_file_is_refused() {
+        let dir = scratch();
+        let cache = Cache::new(&dir);
+        // each part (16 bytes) is within the cap; the merged file (48) is not
+        let r = Remote {
+            media_max_bytes: 40,
+            ..with_ffmpeg(
+                &dir,
+                fake_parsing(
+                    &dir,
+                    r#"printf '\000\000\000\040ftypisom1234' > "$d/media.f137.mp4"
+printf '\000\000\000\040ftypM4A 1234' > "$d/media.f140.m4a"
+{ printf '\000\000\000\040ftypisom'; head -c 36 /dev/zero; } > "$d/media.mp4"
+rm "$d/media.f137.mp4" "$d/media.f140.m4a""#,
+                ),
+            )
+        };
+        assert_eq!(
+            fetch_media(&r, &cache, 11, "http://127.0.0.1:9/v").items[0]
+                .refused
+                .as_deref(),
+            Some(TOO_BIG)
+        );
+        // nothing cached, nothing left in scratch
+        assert_eq!(
+            std::fs::read_dir(dir.join("remote/11")).map_or(0, |d| d.count()),
+            0
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn stream_with_only_split_formats_points_at_download() {
+        let dir = scratch();
+        let cache = Cache::new(&dir);
+        let stream_sel = "b[height<=720][acodec!=none][vcodec!=none]/bv*[height<=720]+ba/ba";
+        let g: Vec<String> = stream_argv(&remote(), "http://127.0.0.1:9/page")
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(g.contains(&stream_sel.to_string()), "{g:?}");
+        assert!(!g.contains(&"--merge-output-format".to_string()));
+        // what yt-dlp -g prints for `bv*+ba`: the video URL, then the audio one
+        let split = Remote {
+            media_delivery: MediaDelivery::Stream,
+            ..fake_parsing(
+                &dir,
+                &format!(
+                    r#"[ "$sel" = '{stream_sel}' ] || exit 3
+echo http://127.0.0.1:9/v.mp4; echo http://127.0.0.1:9/a.m4a"#
+                ),
+            )
+        };
+        let why = fetch_media(&split, &cache, 1, "http://127.0.0.1:9/page").items[0]
+            .refused
+            .clone()
+            .unwrap();
+        assert!(why.contains("media_delivery = \"download\""), "{why}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

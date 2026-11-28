@@ -167,8 +167,12 @@ media_delivery = "download"  # download: the daemon downloads into the cache, th
                              # stream: the daemon only resolves a stream URL and the GUI's player
                              #   fetches it — quicker, but outside the address rules above.
 ytdlp = "yt-dlp"             # a name on PATH or an absolute path
-media_max_bytes = 104857600  # 100 MiB; at most cache_max_bytes
-media_height = 720           # tallest format allowed; none that short = audio only (one file with both audio and video)
+ffmpeg = "ffmpeg"            # download only: yt-dlp merges separate video + audio with it into an
+                             #   .mp4 (YouTube serves almost nothing else). Not found = one file
+                             #   with both, or audio only. stream never merges: a site with only
+                             #   separate video + audio is refused there (use download).
+media_max_bytes = 104857600  # 100 MiB, the merged file included; at most cache_max_bytes
+media_height = 720           # tallest video allowed; none that short = audio only
 media_timeout_secs = 120
 
 # URL clips' page metadata: title, site name and description, saved on the entry as
