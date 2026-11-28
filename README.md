@@ -447,7 +447,9 @@ Worth knowing before you run a clipboard manager at all:
   with a custom `screenshot_args` template, so that must be a Chromium-family browser.
   `media = "ask"` lets the daemon fetch a URL's video with yt-dlp — only when you press Space
   or `:play`, never on its own; the rules cover the page URL, after which yt-dlp follows
-  redirects and embedded media URLs itself. `metadata` saves a URL clip's page title, site
+  redirects and embedded media URLs itself. Downloads merge separate video and audio (as
+  YouTube serves them) with ffmpeg when it is installed; without it they are audio only.
+  `metadata` saves a URL clip's page title, site
   and description on the entry (the canonical URL, thumbnail and duration are not saved on
   it): `"ask"` when you load its card or run `clipborg meta refetch`, `"on"` also in the
   background when a URL is copied, and when one is inserted or edited through the CLI or TUI
