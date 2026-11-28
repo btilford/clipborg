@@ -1516,8 +1516,9 @@ PanelWindow {
                         return;
                     }
                     // Space asked to play it: open it and start once loaded, if it is still the
-                    // clip shown
-                    if (root.previewEntry && root.previewEntry.id === id) {
+                    // clip shown and the dialog is still up (the result stays cached in
+                    // mediaFetch, so Space plays it at once after a reopen)
+                    if (root.visible && root.previewEntry && root.previewEntry.id === id) {
                         root.mediaArmedId = id;
                         if (mediaLoader.item)
                             mediaLoader.item.playWhenReady = true;
