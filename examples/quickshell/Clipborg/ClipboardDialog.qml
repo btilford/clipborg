@@ -978,7 +978,13 @@ PanelWindow {
         return true;
     }
 
-    onVisibleChanged: if (visible) {
+    onVisibleChanged: if (!visible) {
+        // The dialog hides, it is not destroyed: stop the player (it would otherwise play on
+        // with no UI), then disarm so the Loader unloads and a reopen starts un-armed.
+        if (root.mediaPlayer)
+            root.mediaPlayer.stop();
+        root.mediaArmedId = -1;
+    } else {
         query = "";
         input.text = "";
         results = [];
@@ -1510,8 +1516,9 @@ PanelWindow {
                         return;
                     }
                     // Space asked to play it: open it and start once loaded, if it is still the
-                    // clip shown
-                    if (root.previewEntry && root.previewEntry.id === id) {
+                    // clip shown and the dialog is still up (the result stays cached in
+                    // mediaFetch, so Space plays it at once after a reopen)
+                    if (root.visible && root.previewEntry && root.previewEntry.id === id) {
                         root.mediaArmedId = id;
                         if (mediaLoader.item)
                             mediaLoader.item.playWhenReady = true;
