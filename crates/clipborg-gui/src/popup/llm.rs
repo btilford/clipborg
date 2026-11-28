@@ -828,12 +828,13 @@ mod tests {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
 
-    fn listener(name: &str) -> (std::path::PathBuf, UnixListener) {
-        let dir = std::env::temp_dir().join(format!(
-            "clipborg-gui-llm-test-{}-{name}-{:?}",
-            std::process::id(),
-            std::time::Instant::now()
-        ));
+    /// A listener on a fresh socket under `/tmp`, not `temp_dir()`: on macOS `$TMPDIR` alone is
+    /// ~50 bytes and `sun_path` holds 104, so a descriptive name there fails `bind` with
+    /// `InvalidInput`. pid + a counter keep it unique across processes and parallel test threads.
+    fn listener() -> (std::path::PathBuf, UnixListener) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::path::Path::new("/tmp").join(format!("cb-llm-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sock");
         let l = UnixListener::bind(&path).unwrap();
@@ -842,7 +843,7 @@ mod tests {
 
     #[test]
     fn cancel_closes_an_armed_connection() {
-        let (path, l) = listener("armed");
+        let (path, l) = listener();
         let c = Client::connect_to(&path).unwrap();
         let (mut server, _) = l.accept().unwrap();
         let cancel = Cancel::default();
@@ -857,7 +858,7 @@ mod tests {
 
     #[test]
     fn a_run_discarded_before_it_connects_does_not_start() {
-        let (path, _l) = listener("early");
+        let (path, _l) = listener();
         let cancel = Cancel::default();
         cancel.cancel();
         let c = Client::connect_to(&path).unwrap();

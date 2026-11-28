@@ -167,15 +167,16 @@ mod tests {
 
     /// A one-connection fake daemon on a fresh socket. `serve` gets the accepted stream
     /// after the request line has been read.
+    ///
+    /// The socket lives under `/tmp`, not `temp_dir()`: on macOS `$TMPDIR` alone is ~50 bytes
+    /// and `sun_path` holds 104, so a descriptive name there fails `bind` with `InvalidInput`.
+    /// pid + a counter keep it unique across processes and parallel test threads.
     fn fake_daemon(
-        name: &str,
         serve: impl FnOnce(UnixStream) + Send + 'static,
     ) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
-        let dir = std::env::temp_dir().join(format!(
-            "clipborg-ipc-test-{}-{name}-{:?}",
-            std::process::id(),
-            Instant::now()
-        ));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::path::Path::new("/tmp").join(format!("cb-ipc-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -192,7 +193,7 @@ mod tests {
 
     #[test]
     fn unknown_stream_events_are_skipped() {
-        let (path, daemon) = fake_daemon("unknown", |mut s| {
+        let (path, daemon) = fake_daemon(|mut s| {
             s.write_all(
                 b"{\"event\":\"delta\",\"text\":\"a\"}\n\
                   {\"event\":\"progress\",\"pct\":50}\n\
@@ -207,6 +208,7 @@ mod tests {
             .unwrap()
             .collect();
         daemon.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
         assert_eq!(
             frames,
             [
@@ -223,7 +225,7 @@ mod tests {
     #[test]
     fn closer_ends_a_blocked_stream_with_one_done() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let (path, daemon) = fake_daemon("closer", move |mut s| {
+        let (path, daemon) = fake_daemon(move |mut s| {
             // Never answer; report when the client's side goes away.
             let mut buf = [0u8; 16];
             let n = s.read(&mut buf).unwrap_or(0);
