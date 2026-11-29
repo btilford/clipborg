@@ -283,6 +283,11 @@ pub struct Popup {
     pin_for: i64,
     duration_buf: String,
     bulk_confirm: Vec<i64>,
+    /// Ctrl-Shift-D's pending confirm: the app and how many unpinned clips would go.
+    app_confirm: Option<(String, usize)>,
+    /// A delete result stays up until the next keypress; the requery it triggers must not
+    /// wipe it.
+    status_sticky: bool,
 
     config: ConfigResp,
     gui_config: GuiConfig,
@@ -413,6 +418,8 @@ impl Popup {
             pin_for: -1,
             duration_buf: String::new(),
             bulk_confirm: Vec::new(),
+            app_confirm: None,
+            status_sticky: false,
             config: ConfigResp::default(),
             saved_config: gui_config.clone(),
             gui_text: opts
@@ -646,7 +653,9 @@ impl Popup {
             self.request(req, cx, move |this, r: ListResp, cx| {
                 // A slow answer to a query the user has since typed past is dropped.
                 if seq == this.query_seq {
-                    this.status = None;
+                    if !this.status_sticky {
+                        this.status = None;
+                    }
                     this.history_loaded = true;
                     this.model.set_entries(r.entries);
                     this.after_rows_changed(cx);
@@ -986,6 +995,7 @@ impl Popup {
                             ids: vec![id],
                             ..Default::default()
                         },
+                        None,
                         cx,
                     );
                 } else {
@@ -1949,6 +1959,10 @@ impl Popup {
         if self.closing.is_some() {
             return true;
         }
+        // vim: a message stays up until the next key.
+        if std::mem::take(&mut self.status_sticky) {
+            self.status = None;
+        }
         let key = Key {
             key: ks.key.to_lowercase(),
             ctrl: ks.modifiers.control,
@@ -2073,6 +2087,7 @@ impl Popup {
                             ids: vec![id],
                             ..Default::default()
                         },
+                        None,
                         cx,
                     );
                 }
@@ -2081,12 +2096,24 @@ impl Popup {
                 if let Some(app) = self.model.current_clip().map(|e| e.app_class.clone())
                     && !app.is_empty()
                 {
-                    self.delete(
-                        DeleteReq {
-                            app: Some(app),
-                            ..Default::default()
-                        },
+                    // Ask the daemon how many it would delete (it keeps pinned clips), then
+                    // confirm; nothing is deleted until `y`.
+                    let probe = DeleteReq {
+                        app: Some(app.clone()),
+                        dry_run: true,
+                        ..Default::default()
+                    };
+                    self.request(
+                        Request::Delete(probe),
                         cx,
+                        move |this, r: clipborg_ipc::DeleteResp, _cx| {
+                            if r.count == 0 {
+                                this.say(format!("no unpinned clips from {app}"));
+                            } else {
+                                this.app_confirm = Some((app, r.count));
+                                this.overlay = Overlay::AppConfirm;
+                            }
+                        },
                     );
                 }
             }
@@ -2236,6 +2263,7 @@ impl Popup {
                 }
                 self.overlay = Overlay::None;
                 self.bulk_confirm.clear();
+                self.app_confirm = None;
             }
             Cmd::OverlayAccept => self.accept_overlay(cx),
             Cmd::BulkToggle => self.model.bulk_toggle_current(),
@@ -2325,8 +2353,22 @@ impl Popup {
                         ids,
                         ..Default::default()
                     },
+                    None,
                     cx,
                 );
+            }
+            Overlay::AppConfirm => {
+                self.overlay = Overlay::None;
+                if let Some((app, _)) = self.app_confirm.take() {
+                    self.delete(
+                        DeleteReq {
+                            app: Some(app.clone()),
+                            ..Default::default()
+                        },
+                        Some(app),
+                        cx,
+                    );
+                }
             }
             Overlay::ShellConfirm => {
                 self.overlay = Overlay::None;
@@ -2341,12 +2383,19 @@ impl Popup {
         }
     }
 
-    fn delete(&mut self, req: DeleteReq, cx: &mut Context<Self>) {
+    fn delete(&mut self, req: DeleteReq, from: Option<String>, cx: &mut Context<Self>) {
         self.request(
             Request::Delete(req),
             cx,
-            |this, r: clipborg_ipc::DeleteResp, cx| {
-                this.status = Some(format!("deleted {}", r.deleted).into());
+            move |this, r: clipborg_ipc::DeleteResp, cx| {
+                this.status = Some(
+                    match from {
+                        Some(app) => format!("deleted {} from {app}", r.deleted),
+                        None => format!("deleted {}", r.deleted),
+                    }
+                    .into(),
+                );
+                this.status_sticky = true;
                 this.requery(cx);
             },
         );
@@ -3173,9 +3222,32 @@ impl Popup {
                 .child(
                     div()
                         .text_color(sub)
-                        .child("y / Enter delete  ·  any other key cancels"),
+                        .child("y delete  ·  any other key cancels"),
                 )
                 .into_any_element(),
+            Overlay::AppConfirm => {
+                let (app, n) = self.app_confirm.clone().unwrap_or_default();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_color(urgent)
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!(
+                                "Delete all {n} {} from {app}?",
+                                if n == 1 { "clip" } else { "clips" }
+                            )),
+                    )
+                    .child(div().text_color(sub).child("Pinned clips are kept."))
+                    .child(
+                        div()
+                            .text_color(sub)
+                            .child("y delete  ·  any other key cancels"),
+                    )
+                    .into_any_element()
+            }
         };
         Some(
             div()
