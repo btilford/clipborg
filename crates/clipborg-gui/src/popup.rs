@@ -2107,6 +2107,11 @@ impl Popup {
                         Request::Delete(probe),
                         cx,
                         move |this, r: clipborg_ipc::DeleteResp, _cx| {
+                            // The probe is async: if another overlay opened (or the popup
+                            // started closing) meanwhile, don't clobber it.
+                            if !keymap::can_open_app_confirm(this.overlay, this.closing.is_some()) {
+                                return;
+                            }
                             if r.count == 0 {
                                 this.say(format!("no unpinned clips from {app}"));
                             } else {

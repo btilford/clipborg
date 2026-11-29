@@ -605,6 +605,12 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     }
 }
 
+/// The Ctrl-Shift-D confirm may only open over a bare list that is not closing: its dry-run
+/// probe answers asynchronously, and must not clobber an overlay opened meanwhile.
+pub fn can_open_app_confirm(overlay: Overlay, closing: bool) -> bool {
+    overlay == Overlay::None && !closing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +739,21 @@ mod tests {
         assert_eq!(m("escape", b), Some(ToggleBulk));
         assert_eq!(m("enter", b), Some(BulkAccept));
         assert_eq!(m("z", b), Some(Swallow));
+    }
+
+    #[test]
+    fn app_confirm_never_clobbers_another_overlay() {
+        assert!(can_open_app_confirm(Overlay::None, false));
+        assert!(!can_open_app_confirm(Overlay::None, true));
+        for o in [
+            Overlay::Settings,
+            Overlay::ShellConfirm,
+            Overlay::BulkConfirm,
+            Overlay::AppConfirm,
+            Overlay::Actions,
+        ] {
+            assert!(!can_open_app_confirm(o, false), "{o:?}");
+        }
     }
 
     #[test]

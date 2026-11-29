@@ -2193,7 +2193,7 @@ PanelWindow {
         }
         if (root.appConfirmOpen) {
             // only `y` deletes; any other key (Esc included) cancels
-            if (e.key === Qt.Key_Y) {
+            if (e.key === Qt.Key_Y && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
                 const app = root.appConfirmApp;
                 root.sendReq({
                     kind: "delete",
@@ -2214,7 +2214,7 @@ PanelWindow {
         }
         if (root.bulkConfirmOpen) {
             // only `y`: Enter opened this prompt, so a repeated Enter must not confirm it
-            if (e.key === Qt.Key_Y) {
+            if (e.key === Qt.Key_Y && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
                 root.action({
                     op: "delete",
                     ids: root.bulkConfirmIds
