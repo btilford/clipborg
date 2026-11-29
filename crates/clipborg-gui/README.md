@@ -304,8 +304,8 @@ and both would fight the QML key map. Everything else is plain `div`s.
 With the preview focused (`Tab` from the list), only its own keys act: `j`/`k`/arrows,
 `PgUp`/`PgDn`, `Ctrl-D`/`Ctrl-U`, `g`/`G` scroll, `/` returns to the filter, and media clips add
 Space / `←` `→` / `m`. Everything else, including `Enter` and the `Ctrl`/`Alt` bindings, is
-swallowed on purpose, exactly as in the QuickShell dialog. `Tab`, `Esc`, `:` and `Ctrl-I` still
-work. `Shift-Tab` goes back to the list, `Tab` or `/` to the filter.
+swallowed on purpose, exactly as in the QuickShell dialog. `Tab`, `Esc`, `:`, `Ctrl-I` and
+`Ctrl-Space` (media play / pause) still work. `Shift-Tab` goes back to the list, `Tab` or `/` to the filter.
 
 Text clips render as one of three things, chosen by `src/preview.rs`:
 
@@ -407,6 +407,13 @@ then Space plays / pauses, ←/→ seek 5 s and m mutes; `:play` does what Space
 another clip closes it, and a Space pressed while a preview was loading is forgotten if you
 move on.
 
+**Ctrl-Space does what Space does from any pane** — filter, list or preview — on the selected
+media clip (the player only ever holds the selected clip, so that is also the one playing). With
+no media clip selected it does nothing and the filter gets no space. While a clip is open the
+status line, in every pane, says `▶ playing · Ctrl+Space pause` or `⏸ paused · Ctrl+Space play`,
+which also covers audio-only clips, which have no video surface. If an input method (fcitx5,
+ibus) grabs `Ctrl-Space`, `:play` / `:pl` still works.
+
 A URL clip plays too when `[remote] media = "ask"`: Space asks the daemon (`fetch kind=media`,
 yt-dlp under the fetch rules), which downloads into the clip's cache, and the player opens the
 local file (separate video and audio merged by ffmpeg, if installed — else audio only); with
@@ -496,6 +503,7 @@ are logical, because of its exclusive keyboard grab).
 | click a tab / ⚙ | switch tab / settings | ✅ | |
 | Ctrl-I | load the previewed clip's remote images, or a URL clip's page card (`fetch`) | ✅ | any focus; `[remote]` ask/on; also `:fetch` |
 | Space, ←/→, m (preview, media clip) | play / pause (fetching remote media first), seek 5 s, mute | ✅ | only on a media clip in preview focus; also `:play`; never autoplays |
+| Ctrl-Space | play / pause the selected media clip | ✅ | any focus; playing / paused hint in the status line; also `:play` |
 | Ctrl-L | LLM prompt list (`llm_prompts`) | ✅ | gated on `features.llm.enabled`; greyed rows show their reason; also `:llm` |
 | Enter / click (LLM list) | run, streamed into the result view (`llm_stream`) | ✅ | a greyed prompt shows its reason instead of running |
 | t (LLM list) | run in a background tmux session (`llm` op, `mode: tmux`) | ✅ | gated on `features.llm.tmux`; notify-send, then the popup closes |

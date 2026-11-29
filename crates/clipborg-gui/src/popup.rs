@@ -2677,13 +2677,24 @@ impl Render for Popup {
                 .gap(px(12.))
                 .text_size(fs - px(2.))
                 .text_color(sub)
-                .child(div().flex_none().child(match self.focus {
-                    Focus::Filter => "filter  ·  : command (empty search)  ·  Tab: list",
-                    Focus::List => {
-                        "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  : command  ·  Tab: preview"
-                    }
-                    Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  : command  ·  Tab: filter",
-                }))
+                .child(div().flex_none().child(format!(
+                    "{}{}",
+                    match self.focus {
+                        Focus::Filter => "filter  ·  : command (empty search)  ·  Tab: list",
+                        Focus::List => {
+                            "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  : command  ·  Tab: preview"
+                        }
+                        Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  : command  ·  Tab: filter",
+                    },
+                    // visible from any pane, and for audio-only clips (no video surface)
+                    self.media_entry()
+                        .and_then(|e| self.player.playing_for(e.id))
+                        .map_or("", |playing| if playing {
+                            "  ·  ▶ playing · Ctrl+Space pause"
+                        } else {
+                            "  ·  ⏸ paused · Ctrl+Space play"
+                        }),
+                )))
                 .children(self.status.clone().map(|s| {
                     let c = if is_error(&s) { hsla(t.urgent) } else { fg };
                     div().min_w_0().truncate().text_color(c).child(s)

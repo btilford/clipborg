@@ -1436,6 +1436,15 @@ PanelWindow {
     readonly property string remoteMediaMode: root.remote.media || "off"
     // the preview's player, when one is loaded (also what a `qs -p` probe drives)
     readonly property var mediaPlayer: mediaLoader.item
+    // Shown in the status line from any pane (so an audio-only clip, with no video surface,
+    // still says what it is doing): empty until Space / Ctrl+Space opened the selected clip.
+    readonly property string mediaStateHint: {
+        const p = root.mediaPlayer;
+        const e = root.previewEntry;
+        if (!p || !e || root.mediaArmedId !== e.id)
+            return "";
+        return p.playing ? "▶ playing · Ctrl+Space pause" : "⏸ paused · Ctrl+Space play";
+    }
     function isMediaClip(e) {
         return !!e && e.id >= 0 && (!!Preview.localMedia(e) || (!!Preview.pageUrl(e) && root.remoteMediaMode === "ask"));
     }
@@ -2282,6 +2291,15 @@ PanelWindow {
         // it acts on.
         if (e.key === Qt.Key_I && (e.modifiers & Qt.ControlModifier) && !(e.modifiers & Qt.AltModifier)) {
             root.fetchRemote(true);
+            e.accepted = true;
+            return;
+        }
+        // Ctrl+Space plays / pauses the selected media clip from any pane (the same action as
+        // Space in the preview). With no media clip it is still eaten, so the filter types no
+        // space.
+        if (e.key === Qt.Key_Space && (e.modifiers & Qt.ControlModifier) && !(e.modifiers & Qt.AltModifier)) {
+            if (root.isMediaClip(root.previewEntry))
+                root.playMedia();
             e.accepted = true;
             return;
         }
@@ -3359,17 +3377,19 @@ PanelWindow {
                     text: {
                         if (root.cmdOpen)
                             return ":" + root.cmdBuf + "\u258f";
+                        // the playing / paused hint rides along on every line but settings
+                        const media = root.settingsOpen || !root.mediaStateHint.length ? "" : "  ·  " + root.mediaStateHint;
                         if (root.statusMsg.length)
-                            return root.statusMsg;
+                            return root.statusMsg + media;
                         if (root.settingsOpen)
                             return root.settingsEditing ? "type a value  ·  Enter apply (empty = default)  ·  Esc cancel" : "j/k move  ·  h/l change  ·  Enter/i type  ·  r default  ·  :w save  ·  :q close";
                         switch (root.focusPane) {
                         case "list":
-                            return "j/k move  ·  gg/G  ·  Enter copy  ·  / search  ·  Tab " + (root.settings.values.preview ? "preview" : "filter") + "  ·  : command";
+                            return "j/k move  ·  gg/G  ·  Enter copy  ·  / search  ·  Tab " + (root.settings.values.preview ? "preview" : "filter") + "  ·  : command" + media;
                         case "preview":
-                            return "j/k scroll  ·  ^d/^u page  ·  g/G  ·  / search  ·  Tab filter  ·  : command";
+                            return "j/k scroll  ·  ^d/^u page  ·  g/G  ·  / search  ·  Tab filter  ·  : command" + media;
                         default:
-                            return "Tab list  ·  : command (empty search)  ·  :help";
+                            return "Tab list  ·  : command (empty search)  ·  :help" + media;
                         }
                     }
                     color: root.cmdOpen ? theme.fg : (root.statusMsg.length && root.statusError ? root.urgentColor : theme.subtext)

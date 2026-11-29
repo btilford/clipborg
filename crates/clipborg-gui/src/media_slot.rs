@@ -78,6 +78,14 @@ mod with_media {
             Ok(false)
         }
 
+        /// Whether clip `id`'s open player is playing; `None` when it has no player open.
+        pub fn playing_for(&self, id: i64) -> Option<bool> {
+            self.slot
+                .as_ref()
+                .filter(|s| s.id == id)
+                .map(|s| s.player.borrow().playing())
+        }
+
         /// Play or pause.
         pub fn toggle(&self) {
             if let Some(s) = &self.slot {
@@ -272,6 +280,10 @@ mod without_media {
 
         pub fn ensure_open(&mut self, _id: i64, _uri: String) -> Result<bool, String> {
             Err("player: this build has no media player".into())
+        }
+
+        pub fn playing_for(&self, _id: i64) -> Option<bool> {
+            None
         }
 
         pub fn toggle(&self) {}
