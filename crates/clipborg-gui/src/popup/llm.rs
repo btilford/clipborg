@@ -25,9 +25,10 @@ use clipborg_ipc::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{PREVIEW_LINE, Popup, hsla};
+use super::{Popup, hsla};
 use crate::keymap::Overlay;
 use crate::theme::Tokens;
+use clipborg_ipc::theme::{hint_size, preview_line};
 
 /// The result view's state: one run, streaming or finished.
 pub(super) struct LlmRun {
@@ -602,7 +603,7 @@ impl Popup {
     }
 
     pub(super) fn llm_scroll(&mut self, lines: f32) {
-        self.llm_scroll_by(px(PREVIEW_LINE * lines));
+        self.llm_scroll_by(px(preview_line(self.tokens.font_size) * lines));
     }
 
     pub(super) fn llm_page(&mut self, f: f32) {
@@ -635,7 +636,7 @@ impl Popup {
     pub(super) fn render_llm(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (fg, sub, accent, urgent) =
             (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.urgent));
-        let small = px(t.font_size - 2.);
+        let small = px(hint_size(t.font_size));
         let row = |id: &'static str, i: usize, sel: bool, cx: &mut Context<Self>| {
             div()
                 .id((id, i))

@@ -2543,7 +2543,7 @@ PanelWindow {
             Rectangle {
                 id: header
                 width: parent.width
-                height: 46
+                height: Math.max(46, theme.fontSize + 33)
                 color: Qt.rgba(theme.surface.r, theme.surface.g, theme.surface.b, 0.5)
                 radius: theme.radius
 
@@ -2624,7 +2624,7 @@ PanelWindow {
                     text: root.results.length + (root.results.length === 1 ? " result" : " results")
                     color: theme.subtext
                     font.family: theme.fontMono
-                    font.pixelSize: theme.fontSize - 2
+                    font.pixelSize: Math.max(12, theme.fontSize - 2)
                 }
 
                 TextField {
@@ -2662,7 +2662,7 @@ PanelWindow {
             Row {
                 id: tabBar
                 width: parent.width
-                height: 26
+                height: Math.max(26, theme.fontSize + 13)
                 spacing: 4
 
                 Repeater {
@@ -2686,7 +2686,7 @@ PanelWindow {
                             text: parent.modelData.label
                             color: parent.active ? theme.accent : theme.subtext
                             font.family: theme.fontUi
-                            font.pixelSize: theme.fontSize - 2
+                            font.pixelSize: Math.max(12, theme.fontSize - 2)
                             font.bold: parent.active
                         }
 
@@ -2765,7 +2765,7 @@ PanelWindow {
                         id: del
                         readonly property bool isHeader: root.isHeader(modelData)
                         width: list.width
-                        height: isHeader ? (modelData.kind === "header-window" ? 22 : 26) : 44
+                        height: isHeader ? (modelData.kind === "header-window" ? Math.max(22, theme.fontSize + 9) : Math.max(26, theme.fontSize + 13)) : Math.max(44, Math.round(theme.fontSize * 3.4))
                         color: "transparent"
                         radius: 4
 
@@ -2808,7 +2808,7 @@ PanelWindow {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: modelData.kind === "header-host"
                                 text: "🔗"
-                                font.pixelSize: theme.fontSize - 3
+                                font.pixelSize: Math.max(12, theme.fontSize - 3)
                             }
 
                             Text {
@@ -2817,7 +2817,7 @@ PanelWindow {
                                 text: modelData.label
                                 color: theme.subtext
                                 font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 3
+                                font.pixelSize: Math.max(12, theme.fontSize - 3)
                                 font.bold: modelData.kind !== "header-window"
                                 elide: Text.ElideRight
                             }
@@ -2901,7 +2901,7 @@ PanelWindow {
                                     visible: !!modelData.sub
                                     color: theme.subtext
                                     font.family: theme.fontUi
-                                    font.pixelSize: theme.fontSize - 2
+                                    font.pixelSize: Math.max(12, theme.fontSize - 2)
                                     elide: Text.ElideRight
                                     width: parent.width
                                 }
@@ -2999,7 +2999,7 @@ PanelWindow {
                                 textFormat: Text.PlainText
                                 color: theme.accent
                                 font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 2
+                                font.pixelSize: Math.max(12, theme.fontSize - 2)
                                 elide: Text.ElideRight
                             }
                         }
@@ -3014,7 +3014,7 @@ PanelWindow {
                                     + (previewPane.shownAs.kind !== "plain" ? "  ·  " + previewPane.shownAs.kind + (previewPane.shownAs.lang ? " (" + previewPane.shownAs.lang + ")" : "") : "")) : ""
                                 color: theme.fg
                                 font.family: theme.fontMono
-                                font.pixelSize: theme.fontSize - 2
+                                font.pixelSize: Math.max(12, theme.fontSize - 2)
                                 elide: Text.ElideRight
                             }
                             SmallMono {
@@ -3083,7 +3083,7 @@ PanelWindow {
                             text: previewPane.entry ? ("(image missing: " + previewPane.entry.image_path + ")") : ""
                             color: theme.subtext
                             font.family: theme.fontMono
-                            font.pixelSize: theme.fontSize - 2
+                            font.pixelSize: Math.max(12, theme.fontSize - 2)
                             wrapMode: Text.WrapAnywhere
                         }
 
@@ -3103,7 +3103,7 @@ PanelWindow {
                             width: parent.width
                             color: theme.subtext
                             font.family: theme.fontUi
-                            font.pixelSize: theme.fontSize - 2
+                            font.pixelSize: Math.max(12, theme.fontSize - 2)
                             elide: Text.ElideRight
                         }
 
@@ -3155,7 +3155,7 @@ PanelWindow {
                                 textFormat: Text.PlainText
                                 color: theme.subtext
                                 font.family: theme.fontUi
-                                font.pixelSize: theme.fontSize - 2
+                                font.pixelSize: Math.max(12, theme.fontSize - 2)
                                 elide: Text.ElideRight
                             }
                             Text {
@@ -3183,7 +3183,7 @@ PanelWindow {
                             width: parent.width
                             color: theme.subtext
                             font.family: theme.fontUi
-                            font.pixelSize: theme.fontSize - 2
+                            font.pixelSize: Math.max(12, theme.fontSize - 2)
                             elide: Text.ElideRight
                         }
                         // The player (MediaPreview.qml, through a Loader: without the
@@ -3366,7 +3366,7 @@ PanelWindow {
                     text: (root.settings.dirty ? "[+]  " : "") + (root.settingsOpen ? "-- SETTINGS --" : root.bulkMode ? "-- BULK --" : "-- " + root.focusPane.toUpperCase() + " --")
                     color: root.focusPane === "filter" ? theme.subtext : theme.accent
                     font.family: theme.fontMono
-                    font.pixelSize: theme.fontSize - 3
+                    font.pixelSize: Math.max(12, theme.fontSize - 3)
                 }
 
                 Text {
@@ -3397,7 +3397,7 @@ PanelWindow {
                     }
                     color: root.cmdOpen ? theme.fg : (root.statusMsg.length && root.statusError ? root.urgentColor : theme.subtext)
                     font.family: theme.fontMono
-                    font.pixelSize: theme.fontSize - (root.cmdOpen ? 1 : 3)
+                    font.pixelSize: Math.max(12, theme.fontSize - (root.cmdOpen ? 1 : 3))
                 }
             }
         }
@@ -3441,7 +3441,7 @@ PanelWindow {
             }
             color: root.statusError && root.statusMsg.length ? root.urgentColor : theme.subtext
             font.family: theme.fontMono
-            font.pixelSize: theme.fontSize - 3
+            font.pixelSize: Math.max(12, theme.fontSize - 3)
         }
 
         Flickable {
@@ -3468,7 +3468,7 @@ PanelWindow {
                     text: root.shellView ? root.shellView.stdout.replace(/\n$/, "") : ""
                     color: theme.fg
                     font.family: theme.fontMono
-                    font.pixelSize: theme.fontSize - 2
+                    font.pixelSize: Math.max(12, theme.fontSize - 2)
                 }
                 TextEdit {
                     width: parent.width
@@ -3481,7 +3481,7 @@ PanelWindow {
                     text: root.shellView ? root.shellView.stderr.replace(/\n$/, "") : ""
                     color: root.urgentColor
                     font.family: theme.fontMono
-                    font.pixelSize: theme.fontSize - 2
+                    font.pixelSize: Math.max(12, theme.fontSize - 2)
                 }
                 DimMono {
                     theme: root.theme
@@ -3642,7 +3642,7 @@ PanelWindow {
                         text: srow.modelData.help + (srow.isSet ? "" : "  (default)")
                         color: theme.subtext
                         font.family: theme.fontUi
-                        font.pixelSize: theme.fontSize - 3
+                        font.pixelSize: Math.max(12, theme.fontSize - 3)
                         elide: Text.ElideRight
                     }
                     TapHandler {

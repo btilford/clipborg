@@ -96,6 +96,17 @@ pub fn row_height(font_size: f32) -> f32 {
     (font_size * 3.4).round().max(44.0)
 }
 
+/// Gap from the dialog top to an overlay panel (header + tab bar). 74 at the default 13; the
+/// header icon and the tab bar both grow with the font, so the extra counts twice.
+pub fn overlay_top(font_size: f32) -> f32 {
+    74.0 + 2.0 * (font_size - 13.0).max(0.0)
+}
+
+/// Gap from the dialog bottom to an overlay panel (the status line). 22 at the default 13.
+pub fn overlay_bottom(font_size: f32) -> f32 {
+    22.0 + (font_size - 13.0).max(0.0)
+}
+
 /// One preview scroll step (a "line") for a base `font_size`. 40 at the default 13.
 pub fn preview_line(font_size: f32) -> f32 {
     (font_size * 3.1).round().max(40.0)
@@ -334,7 +345,13 @@ mod tests {
         assert!(contrast_ratio(c.subtext, c.bg) >= AA_TEXT);
         assert!(contrast_ratio(c.subtext, c.surface) >= AA_TEXT);
         // Only subtext moves, and only towards fg.
-        assert_eq!(Colors { subtext: raw.subtext, ..c }, raw);
+        assert_eq!(
+            Colors {
+                subtext: raw.subtext,
+                ..c
+            },
+            raw
+        );
         assert!(c.subtext.luminance() > raw.subtext.luminance());
     }
 
@@ -361,6 +378,9 @@ mod tests {
         assert_eq!(preview_line(13.0), 40.0);
         assert!(row_height(8.0) >= 44.0 && preview_line(8.0) >= 40.0);
         assert!(row_height(32.0) > row_height(20.0));
+        assert_eq!((overlay_top(13.0), overlay_bottom(13.0)), (74.0, 22.0));
+        assert_eq!((overlay_top(8.0), overlay_bottom(8.0)), (74.0, 22.0));
+        assert!(overlay_top(20.0) > 74.0 && overlay_bottom(20.0) > 22.0);
         assert!(row_height(20.0) >= 2.0 * 20.0 + 8.0);
     }
 
