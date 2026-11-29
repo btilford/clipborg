@@ -1278,7 +1278,7 @@ fn run_app(
                     // dispatching a run that would only error.
                     if let Some(reason) = prompts[*selected].1.as_ref().map(|u| u.reason()) {
                         app.status = format!("llm: {reason}");
-                        return Ok(None);
+                        continue;
                     }
                     let force_edit = matches!(key.code, KeyCode::Char('e'));
                     let requested = match key.code {
@@ -2163,7 +2163,15 @@ fn draw_registers(
             .border_style(Style::default().fg(theme.border))
             .title(" nvim registers "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
+}
+
+/// Render a popup list with its selection tracked, so the viewport scrolls to keep the
+/// selected row visible when the popup is shorter than the list (small terminals,
+/// ~40 registers). A bare `render_widget` always draws from row 0.
+fn render_popup_list(f: &mut ratatui::Frame, list: List, popup: Rect, selected: usize) {
+    let mut state = ListState::default().with_selected(Some(selected));
+    f.render_stateful_widget(list, popup, &mut state);
 }
 
 fn draw_action_picker(
@@ -2200,7 +2208,7 @@ fn draw_action_picker(
             .border_style(Style::default().fg(theme.border))
             .title(" actions "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 fn draw_llm_picker(
@@ -2260,7 +2268,7 @@ fn draw_llm_picker(
             .border_style(Style::default().fg(theme.border))
             .title(" llm prompts "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 /// The backend picker. The `Harness` / `API` prefix is what carries the two
@@ -2312,7 +2320,7 @@ fn draw_llm_backend_picker(
             .border_style(Style::default().fg(theme.border))
             .title(" llm backend — this run only "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 fn llm_mode_label(mode: crate::llm::LlmMode) -> &'static str {
@@ -2358,7 +2366,7 @@ fn draw_llm_dispatch(
             .border_style(Style::default().fg(theme.border))
             .title(format!(" {} — how to run? ", prompt.label)),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3425,5 +3433,43 @@ mod tests {
             text,
             vec!["Kittens", "note: one", "      two", "tags: #a #b"]
         );
+    }
+
+    /// TUI-08: a popup shorter than its list must scroll to keep the selection visible.
+    #[test]
+    fn popup_list_scrolls_to_selection_on_short_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let c = ratatui::style::Color::Reset;
+        let theme = Theme {
+            bg: c,
+            surface: c,
+            fg: c,
+            subtext: c,
+            accent: c,
+            urgent: c,
+            border: c,
+        };
+        let regs: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("r{i:02}"), format!("body{i:02}")))
+            .collect();
+        let render = |selected: usize| {
+            let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            t.draw(|f| draw_registers(f, f.area(), &regs, selected, &theme))
+                .unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let top = render(0);
+        assert!(top.contains("body00"), "{top}");
+        let deep = render(35);
+        assert!(deep.contains("body35"), "selection off-screen:\n{deep}");
+        assert!(!deep.contains("body00"), "{deep}");
     }
 }
