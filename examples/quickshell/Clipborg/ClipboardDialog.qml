@@ -3777,7 +3777,7 @@ PanelWindow {
                             visible: unavailable && modelData.reason
                             elide: Text.ElideRight
                             text: modelData.reason || ""
-                            color: theme.urgent
+                            color: root.urgentColor
                             font.family: theme.fontMono
                             font.pixelSize: theme.fontSize - 4
                         }
