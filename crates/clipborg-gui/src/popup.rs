@@ -2686,8 +2686,10 @@ impl Render for Popup {
                         }
                         Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  : command  ·  Tab: filter",
                     },
-                    // visible from any pane, and for audio-only clips (no video surface)
+                    // visible from any pane, and for audio-only clips (no video surface);
+                    // left out while a status message is up, so it never squeezes that out
                     self.media_entry()
+                        .filter(|_| self.status.is_none())
                         .and_then(|e| self.player.playing_for(e.id))
                         .map_or("", |playing| if playing {
                             "  ·  ▶ playing · Ctrl+Space pause"

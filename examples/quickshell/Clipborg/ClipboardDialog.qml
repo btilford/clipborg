@@ -2297,8 +2297,10 @@ PanelWindow {
         // Ctrl+Space plays / pauses the selected media clip from any pane (the same action as
         // Space in the preview). With no media clip it is still eaten, so the filter types no
         // space.
-        if (e.key === Qt.Key_Space && (e.modifiers & Qt.ControlModifier) && !(e.modifiers & Qt.AltModifier)) {
-            if (root.isMediaClip(root.previewEntry))
+        if (e.key === Qt.Key_Space && (e.modifiers & Qt.ControlModifier) && !(e.modifiers & (Qt.AltModifier | Qt.ShiftModifier))) {
+            // previewEntry keeps the previous clip until the new one's get returns: only act
+            // once it is the selected clip's
+            if (root.previewForId === root.selectedId && root.isMediaClip(root.previewEntry))
                 root.playMedia();
             e.accepted = true;
             return;
@@ -3378,9 +3380,10 @@ PanelWindow {
                         if (root.cmdOpen)
                             return ":" + root.cmdBuf + "\u258f";
                         // the playing / paused hint rides along on every line but settings
+                        // (left out while a status message is up, as in the popup)
                         const media = root.settingsOpen || !root.mediaStateHint.length ? "" : "  ·  " + root.mediaStateHint;
                         if (root.statusMsg.length)
-                            return root.statusMsg + media;
+                            return root.statusMsg;
                         if (root.settingsOpen)
                             return root.settingsEditing ? "type a value  ·  Enter apply (empty = default)  ·  Esc cancel" : "j/k move  ·  h/l change  ·  Enter/i type  ·  r default  ·  :w save  ·  :q close";
                         switch (root.focusPane) {
