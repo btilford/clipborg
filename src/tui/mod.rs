@@ -75,6 +75,9 @@ enum Mode {
     LlmPicker {
         prompts: Vec<(crate::llm::Prompt, Option<crate::llm::Unavailable>)>,
         selected: usize,
+        /// Why the last Enter/e/t/T was refused (a greyed prompt). Shown in the status line
+        /// in place of the pick hint; cleared when the selection moves.
+        notice: Option<String>,
     },
     /// Per-invocation backend override (`h` from `LlmPicker`): every harness and
     /// every provider/model pair, with the prompt's resolved default marked, so
@@ -1019,6 +1022,7 @@ fn run_app(
                             app.mode = Mode::LlmPicker {
                                 prompts,
                                 selected: 0,
+                                notice: None,
                             };
                         }
                     }
@@ -1261,12 +1265,18 @@ fn run_app(
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
             },
-            Mode::LlmPicker { prompts, selected } => match key.code {
+            Mode::LlmPicker {
+                prompts,
+                selected,
+                notice,
+            } => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => {
                     *selected = (*selected + 1).min(prompts.len().saturating_sub(1));
+                    *notice = None;
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
+                    *notice = None;
                 }
                 // Enter runs in the prompt's resolved mode; `e` adds an
                 // edit-before-send hop; `t` requests an interactive tmux
@@ -1277,7 +1287,7 @@ fn run_app(
                     // A greyed prompt can't run — say why and stay in the picker rather than
                     // dispatching a run that would only error.
                     if let Some(reason) = prompts[*selected].1.as_ref().map(|u| u.reason()) {
-                        app.status = format!("llm: {reason}");
+                        *notice = Some(format!("llm: {reason}"));
                         continue;
                     }
                     let force_edit = matches!(key.code, KeyCode::Char('e'));
@@ -2060,7 +2070,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     if let Mode::Registers { entries, selected } = &app.mode {
         draw_registers(f, area, entries, *selected, &app.theme);
     }
-    if let Mode::LlmPicker { prompts, selected } = &app.mode {
+    if let Mode::LlmPicker {
+        prompts, selected, ..
+    } = &app.mode
+    {
         draw_llm_picker(f, area, prompts, *selected, &app.theme);
     }
     if let Mode::LlmBackendPicker {
@@ -2951,6 +2964,12 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
 /// The status-bar prompt for typing a filter (list and bulk-delete); the buffer follows `: `.
 const FILTER_PROMPT: &str = "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h)";
 
+/// Status line while the prompt picker is open: the reason a greyed prompt was refused, else
+/// the pick hint.
+fn llm_picker_status(notice: Option<&str>) -> String {
+    notice.unwrap_or("llm: pick a prompt").to_string()
+}
+
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let urgent = matches!(
         app.mode,
@@ -2969,7 +2988,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         }
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
-        Mode::LlmPicker { .. } => "llm: pick a prompt".into(),
+        Mode::LlmPicker { notice, .. } => llm_picker_status(notice.as_deref()),
         Mode::LlmBackendPicker { .. } => {
             "llm: backend for this run only (config keeps its default)".into()
         }
@@ -3432,6 +3451,15 @@ mod tests {
         assert_eq!(
             text,
             vec!["Kittens", "note: one", "      two", "tags: #a #b"]
+        );
+    }
+
+    #[test]
+    fn llm_picker_status_shows_notice_over_hint() {
+        assert_eq!(llm_picker_status(None), "llm: pick a prompt");
+        assert_eq!(
+            llm_picker_status(Some("llm: no provider")),
+            "llm: no provider"
         );
     }
 

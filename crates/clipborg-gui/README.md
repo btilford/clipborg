@@ -305,7 +305,7 @@ With the preview focused (`Tab` from the list), only its own keys act: `j`/`k`/a
 `PgUp`/`PgDn`, `Ctrl-D`/`Ctrl-U`, `g`/`G` scroll, `/` returns to the filter, and media clips add
 Space / `←` `→` / `m`. Everything else, including `Enter` and the `Ctrl`/`Alt` bindings, is
 swallowed on purpose, exactly as in the QuickShell dialog. `Tab`, `Esc`, `:` and `Ctrl-I` still
-work. Press `Tab`/`/` to get back to the list or filter first.
+work. `Shift-Tab` goes back to the list, `Tab` or `/` to the filter.
 
 Text clips render as one of three things, chosen by `src/preview.rs`:
 
