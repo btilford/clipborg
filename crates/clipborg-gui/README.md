@@ -70,7 +70,10 @@ Keeping it out of screen sharing is a layer rule keyed on the namespace `clipbor
 
 The tokens are the `Theme.qml` set: `bg`, `surface`, `surface_opacity`, `fg`, `subtext`,
 `accent`, `radius`, `pad`, `font_size`, `font_ui`, `font_mono`, `anim_med`, plus `urgent` for
-destructive confirms. Three layers apply, and later layers win:
+destructive confirms. **Contrast guard:** after every layer, a `subtext` under 4.5:1 (WCAG AA)
+on `bg` or `surface` is lightened towards `fg` until it passes both (`Colors::ensure_aa` in
+`clipborg-ipc`, shared with the TUI), so hints stay readable on any wallust palette. The guard
+runs after the wallust mapping and never changes it. Three layers apply, and later layers win:
 
 1. **Defaults:** the values in `examples/quickshell/Clipborg/Theme.qml`.
 2. **wallust:** a `colors.json` palette. It is mapped by `clipborg_ipc::theme::Colors::resolve`,

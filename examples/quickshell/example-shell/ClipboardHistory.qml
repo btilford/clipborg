@@ -27,7 +27,7 @@ ClipboardDialog {
         readonly property color surface: "#1e1e2e"
         readonly property real surfaceOpacity: 0.92
         readonly property color fg: "#cdd6f4"
-        readonly property color subtext: "#6c7086"
+        readonly property color subtext: "#9399b2"
         readonly property color accent: "#f38ba8"
         readonly property int radius: 8
         readonly property int pad: 12

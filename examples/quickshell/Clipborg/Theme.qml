@@ -14,7 +14,8 @@ QtObject {
     /// Alpha of the dialog frame — < 1 needs a compositor blur rule to look right.
     readonly property real surfaceOpacity: 0.92
     readonly property color fg: "#cdd6f4"
-    readonly property color subtext: "#6c7086"
+    /// >= 4.5:1 (WCAG AA) on bg and surface; keep that if you override it.
+    readonly property color subtext: "#9399b2"
     readonly property color accent: "#89b4fa"
 
     readonly property int radius: 8
