@@ -112,8 +112,9 @@ pub fn preview_line(font_size: f32) -> f32 {
     (font_size * 3.1).round().max(40.0)
 }
 
-// Fallback constants — same values as the dotfiles Theme.qml's fbBg/fbSurface/fbFg/fbSubtext/
-// fbAccent/fbUrgent (the ghostty + tmux palette).
+// Fallback constants — same values as the dotfiles Theme.qml's fbBg/fbSurface/fbFg/fbAccent/
+// fbUrgent (the ghostty + tmux palette), except FB_SUBTEXT, which is deliberately lighter than
+// the dotfiles fbSubtext (#585555) to reach WCAG AA (4.5:1) on FB_BG and FB_SURFACE.
 pub const FB_BG: Rgb = Rgb(0x1a, 0x08, 0x08);
 pub const FB_SURFACE: Rgb = Rgb(0x2a, 0x10, 0x10);
 pub const FB_FG: Rgb = Rgb(0xcd, 0xd6, 0xf4);
