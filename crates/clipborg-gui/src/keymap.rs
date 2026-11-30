@@ -470,6 +470,12 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
         return Some(FetchRemote);
     }
 
+    // Ctrl-Space plays / pauses the selected media clip from any pane. With no media clip it
+    // is swallowed, so the filter never gets a stray space.
+    if k.ctrl("space") {
+        return Some(if s.media { MediaToggle } else { Swallow });
+    }
+
     // A media clip in the preview: the QML dialog's player keys.
     if s.focus == Focus::Preview && s.media && !k.ctrl && !k.alt {
         if k.bare("space") {
@@ -939,6 +945,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(map(&colon, &e), None, "a colon, not the command line");
+    }
+
+    #[test]
+    fn ctrl_space_toggles_media_from_any_pane() {
+        for focus in [Focus::Filter, Focus::List, Focus::Preview] {
+            let media = State {
+                media: true,
+                ..st(focus)
+            };
+            assert_eq!(m("ctrl-space", media), Some(MediaToggle), "{focus:?}");
+            // not a media clip: swallowed, so the filter gets no space
+            assert_eq!(m("ctrl-space", st(focus)), Some(Swallow), "{focus:?}");
+        }
     }
 
     #[test]

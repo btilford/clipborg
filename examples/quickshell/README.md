@@ -163,6 +163,7 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 | `Ctrl+A` | — | actions (open in browser, edit, tmux, curl, …) |
 | `Ctrl+I` | anywhere | load the previewed clip's remote images, or a URL clip's page card (`[remote]` `ask`) |
 | `Space`, `←`/`→`, `m` | preview, on a media clip | play / pause (fetching remote media first), seek 5 s, mute |
+| `Ctrl+Space` | anywhere, on a media clip | the same play / pause as `Space`, from the filter, list or preview; the status line shows `▶ playing · Ctrl+Space pause` / `⏸ paused · Ctrl+Space play` in every pane. With no media clip selected it does nothing (no space is typed). If an input method grabs it, `:play` still works |
 | `Ctrl+L` | — | LLM prompts: `Enter` run (streams), `t` background tmux, `h` pick the backend; result: `c`/`y` copy, `i` store, `j`/`k` scroll, `Enter` copy + close, `Esc` discard |
 | `Alt+P` | — | pin: none / session / until (then a duration, `24h`) / forever |
 | `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every unpinned entry from its app (asks first: `y` deletes) |
@@ -277,7 +278,7 @@ A clip that is a path to a local media file (`.mp4`, `.webm`, `.mkv`, `.mov`, `.
 code highlighter it is loaded through a `Loader`, so without the module the dialog works and
 simply has no player. **Nothing is opened until you press `Space`** (opening a stream is
 already a network request) and nothing autoplays: the first `Space` opens and starts it, then
-`Space` plays / pauses, `←`/`→` seek 5 s and `m` mutes; `:play` does what `Space` does.
+`Space` plays / pauses (`Ctrl+Space` does the same from any pane), `←`/`→` seek 5 s and `m` mutes; `:play` does what `Space` does.
 Moving to another clip closes it.
 
 A URL clip (YouTube, Rumble, a direct `.mp4` link, …) can play too when `[remote] media =
@@ -468,7 +469,7 @@ they differ, it is on purpose and listed here; keep this table identical in
 | URL card: page screenshot (headless Chromium, run by the daemon) + title / site / description; `[remote] page_thumbnails`, `Ctrl+I` / `:fetch`; `og:image` without a browser; no embedded web view | ✅ | ✅ |
 | Video-site cards: YouTube / Rumble / Vimeo from oEmbed, other video hosts from `og:` / JSON-LD / microdata; the site's image, not a screenshot | ✅ | ✅ |
 | Animated GIF / WebP previews: image clips, fetched remote images (from the daemon's cache) and card thumbnails | ✅ `AnimatedImage` (laid over each remote image in the text layout) | ✅ `img()` frames |
-| Media player for local media files and `[remote] media = "ask"` URL clips (yt-dlp via the daemon; never autoplays): Space play/pause, ←/→ seek, m mute, `:play` | ✅ QtMultimedia, optional | ✅ GStreamer, the `media` feature (default on) |
+| Media player for local media files and `[remote] media = "ask"` URL clips (yt-dlp via the daemon; never autoplays): Space play/pause (Ctrl+Space from any pane, with a playing/paused status hint), ←/→ seek, m mute, `:play` | ✅ QtMultimedia, optional | ✅ GStreamer, the `media` feature (default on) |
 | Entry metadata: `:title`, `:note`, `:category`, `:tag` / `:untag`; list rows show the title and `#tags`, the preview leads with them; `tag:X` in the search filters by tag (`meta_edit` op) | ✅ | ✅ |
 | URL metadata (`[remote] metadata = off\|ask\|on`): the card's title / site / description saved on the entry and shown before any fetch; rows show the subcategory (`video/youtube`); `sub:X` in the search filters by it | ✅ | ✅ |
 | Shader decorations, blur | out of scope: the host wrapper's `*Effect` hooks / the compositor | out of scope: the in-app backdrop only |
