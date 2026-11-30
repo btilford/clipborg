@@ -11,7 +11,9 @@
 //!
 //! * the popup opens in **Filter** focus, so typing searches immediately, as in QML;
 //! * `Tab` / `Shift-Tab` cycle Filter → List → Preview; `/` jumps back to Filter;
-//! * every modifier binding works in Filter and List alike.
+//! * every modifier binding works in Filter and List alike. Preview focus is the exception:
+//!   only the preview's own keys (scroll, `/`, media) act and everything else is swallowed,
+//!   exactly as `ClipboardDialog.qml`'s preview branch does.
 //!
 //! The README's key-map table is the record of what is ported; keep the two in step.
 

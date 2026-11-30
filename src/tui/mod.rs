@@ -75,6 +75,9 @@ enum Mode {
     LlmPicker {
         prompts: Vec<(crate::llm::Prompt, Option<crate::llm::Unavailable>)>,
         selected: usize,
+        /// Why the last Enter/e/t/T was refused (a greyed prompt). Shown in the status line
+        /// in place of the pick hint; cleared when the selection moves.
+        notice: Option<String>,
     },
     /// Per-invocation backend override (`h` from `LlmPicker`): every harness and
     /// every provider/model pair, with the prompt's resolved default marked, so
@@ -1019,6 +1022,7 @@ fn run_app(
                             app.mode = Mode::LlmPicker {
                                 prompts,
                                 selected: 0,
+                                notice: None,
                             };
                         }
                     }
@@ -1261,12 +1265,18 @@ fn run_app(
                 KeyCode::Esc => app.mode = Mode::Normal,
                 _ => {}
             },
-            Mode::LlmPicker { prompts, selected } => match key.code {
+            Mode::LlmPicker {
+                prompts,
+                selected,
+                notice,
+            } => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => {
                     *selected = (*selected + 1).min(prompts.len().saturating_sub(1));
+                    *notice = None;
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
+                    *notice = None;
                 }
                 // Enter runs in the prompt's resolved mode; `e` adds an
                 // edit-before-send hop; `t` requests an interactive tmux
@@ -1277,8 +1287,8 @@ fn run_app(
                     // A greyed prompt can't run — say why and stay in the picker rather than
                     // dispatching a run that would only error.
                     if let Some(reason) = prompts[*selected].1.as_ref().map(|u| u.reason()) {
-                        app.status = format!("llm: {reason}");
-                        return Ok(None);
+                        *notice = Some(format!("llm: {reason}"));
+                        continue;
                     }
                     let force_edit = matches!(key.code, KeyCode::Char('e'));
                     let requested = match key.code {
@@ -2060,7 +2070,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     if let Mode::Registers { entries, selected } = &app.mode {
         draw_registers(f, area, entries, *selected, &app.theme);
     }
-    if let Mode::LlmPicker { prompts, selected } = &app.mode {
+    if let Mode::LlmPicker {
+        prompts, selected, ..
+    } = &app.mode
+    {
         draw_llm_picker(f, area, prompts, *selected, &app.theme);
     }
     if let Mode::LlmBackendPicker {
@@ -2163,7 +2176,15 @@ fn draw_registers(
             .border_style(Style::default().fg(theme.border))
             .title(" nvim registers "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
+}
+
+/// Render a popup list with its selection tracked, so the viewport scrolls to keep the
+/// selected row visible when the popup is shorter than the list (small terminals,
+/// ~40 registers). A bare `render_widget` always draws from row 0.
+fn render_popup_list(f: &mut ratatui::Frame, list: List, popup: Rect, selected: usize) {
+    let mut state = ListState::default().with_selected(Some(selected));
+    f.render_stateful_widget(list, popup, &mut state);
 }
 
 fn draw_action_picker(
@@ -2200,7 +2221,7 @@ fn draw_action_picker(
             .border_style(Style::default().fg(theme.border))
             .title(" actions "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 fn draw_llm_picker(
@@ -2260,7 +2281,7 @@ fn draw_llm_picker(
             .border_style(Style::default().fg(theme.border))
             .title(" llm prompts "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 /// The backend picker. The `Harness` / `API` prefix is what carries the two
@@ -2312,7 +2333,7 @@ fn draw_llm_backend_picker(
             .border_style(Style::default().fg(theme.border))
             .title(" llm backend — this run only "),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 fn llm_mode_label(mode: crate::llm::LlmMode) -> &'static str {
@@ -2358,7 +2379,7 @@ fn draw_llm_dispatch(
             .border_style(Style::default().fg(theme.border))
             .title(format!(" {} — how to run? ", prompt.label)),
     );
-    f.render_widget(list, popup);
+    render_popup_list(f, list, popup, selected);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2943,6 +2964,12 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
 /// The status-bar prompt for typing a filter (list and bulk-delete); the buffer follows `: `.
 const FILTER_PROMPT: &str = "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h)";
 
+/// Status line while the prompt picker is open: the reason a greyed prompt was refused, else
+/// the pick hint.
+fn llm_picker_status(notice: Option<&str>) -> String {
+    notice.unwrap_or("llm: pick a prompt").to_string()
+}
+
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let urgent = matches!(
         app.mode,
@@ -2961,7 +2988,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         }
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
-        Mode::LlmPicker { .. } => "llm: pick a prompt".into(),
+        Mode::LlmPicker { notice, .. } => llm_picker_status(notice.as_deref()),
         Mode::LlmBackendPicker { .. } => {
             "llm: backend for this run only (config keeps its default)".into()
         }
@@ -3425,5 +3452,52 @@ mod tests {
             text,
             vec!["Kittens", "note: one", "      two", "tags: #a #b"]
         );
+    }
+
+    #[test]
+    fn llm_picker_status_shows_notice_over_hint() {
+        assert_eq!(llm_picker_status(None), "llm: pick a prompt");
+        assert_eq!(
+            llm_picker_status(Some("llm: no provider")),
+            "llm: no provider"
+        );
+    }
+
+    /// TUI-08: a popup shorter than its list must scroll to keep the selection visible.
+    #[test]
+    fn popup_list_scrolls_to_selection_on_short_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let c = ratatui::style::Color::Reset;
+        let theme = Theme {
+            bg: c,
+            surface: c,
+            fg: c,
+            subtext: c,
+            accent: c,
+            urgent: c,
+            border: c,
+        };
+        let regs: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("r{i:02}"), format!("body{i:02}")))
+            .collect();
+        let render = |selected: usize| {
+            let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            t.draw(|f| draw_registers(f, f.area(), &regs, selected, &theme))
+                .unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let top = render(0);
+        assert!(top.contains("body00"), "{top}");
+        let deep = render(35);
+        assert!(deep.contains("body35"), "selection off-screen:\n{deep}");
+        assert!(!deep.contains("body00"), "{deep}");
     }
 }

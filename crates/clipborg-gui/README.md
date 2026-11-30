@@ -301,6 +301,12 @@ and both would fight the QML key map. Everything else is plain `div`s.
 
 ## Preview
 
+With the preview focused (`Tab` from the list), only its own keys act: `j`/`k`/arrows,
+`PgUp`/`PgDn`, `Ctrl-D`/`Ctrl-U`, `g`/`G` scroll, `/` returns to the filter, and media clips add
+Space / `←` `→` / `m`. Everything else, including `Enter` and the `Ctrl`/`Alt` bindings, is
+swallowed on purpose, exactly as in the QuickShell dialog. `Tab`, `Esc`, `:` and `Ctrl-I` still
+work. `Shift-Tab` goes back to the list, `Tab` or `/` to the filter.
+
 Text clips render as one of three things, chosen by `src/preview.rs`:
 
 | Shown as | When |
