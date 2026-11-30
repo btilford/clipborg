@@ -474,10 +474,10 @@ are logical, because of its exclusive keyboard grab).
 | Alt-H / Alt-L | fold, or step out / unfold, or step in (tree) | ✅ | |
 | Alt-R / Alt-M | unfold all / fold all | ✅ | |
 | Ctrl-D | delete entry | ✅ | sends `ids: [id]` |
-| Ctrl-Shift-D | delete every entry from this app | ✅ | |
+| Ctrl-Shift-D | delete every unpinned entry from this app (asks first: `y` deletes, any other key cancels) | ✅ | |
 | Ctrl-Shift-X | bulk-delete mode | ✅ | |
 | Space / a / A (bulk) | toggle / all / none | ✅ | |
-| Enter → y/Enter (bulk) | confirm and delete | ✅ | any other key cancels |
+| Enter → y (bulk) | confirm and delete | ✅ | any other key cancels (Enter too) |
 | Alt-P | pin picker: none/session/until/forever | ✅ | gated on `features.pinning` |
 | "until" → duration | `30m`, `24h`, `7d`, `1w` | ✅ | Backspace edits, Esc cancels |
 | Ctrl-A | actions sub-list, Enter runs (`act`) and closes | ✅ | gated on `features.actions` |

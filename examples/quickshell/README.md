@@ -165,7 +165,7 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 | `Space`, `←`/`→`, `m` | preview, on a media clip | play / pause (fetching remote media first), seek 5 s, mute |
 | `Ctrl+L` | — | LLM prompts: `Enter` run (streams), `t` background tmux, `h` pick the backend; result: `c`/`y` copy, `i` store, `j`/`k` scroll, `Enter` copy + close, `Esc` discard |
 | `Alt+P` | — | pin: none / session / until (then a duration, `24h`) / forever |
-| `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every entry from its app |
+| `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every unpinned entry from its app (asks first: `y` deletes) |
 | `Ctrl+Shift+X` | — | bulk delete: `Space` toggle, `a`/`A` all/none, `Enter` → `y` confirm |
 | `:` | list, preview, or an empty search | the command line (below) |
 | `Ctrl+,`, click ⚙ | — | the settings panel (below) |

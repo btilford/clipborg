@@ -89,6 +89,8 @@ pub enum Overlay {
     PinPicker,
     PinDuration,
     BulkConfirm,
+    /// Ctrl-Shift-D: "Delete all N clips from <app>?" — only `y` deletes.
+    AppConfirm,
     Settings,
     /// "Run this command on a pinned / secret-looking clip?" — y runs, anything else cancels.
     ShellConfirm,
@@ -410,9 +412,10 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
                 OverlayClose
             });
         }
-        // Any key answers the confirm: y/Enter deletes, everything else cancels.
-        Overlay::BulkConfirm => {
-            return Some(if k.bare("y") || k.is_enter() {
+        // Any key answers the confirm: only `y` deletes. Enter opened the bulk prompt, so
+        // a held or repeated Enter must not also confirm it.
+        Overlay::BulkConfirm | Overlay::AppConfirm => {
+            return Some(if k.bare("y") {
                 OverlayAccept
             } else {
                 OverlayClose
@@ -602,6 +605,12 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     }
 }
 
+/// The Ctrl-Shift-D confirm may only open over a bare list that is not closing: its dry-run
+/// probe answers asynchronously, and must not clobber an overlay opened meanwhile.
+pub fn can_open_app_confirm(overlay: Overlay, closing: bool) -> bool {
+    overlay == Overlay::None && !closing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,6 +739,39 @@ mod tests {
         assert_eq!(m("escape", b), Some(ToggleBulk));
         assert_eq!(m("enter", b), Some(BulkAccept));
         assert_eq!(m("z", b), Some(Swallow));
+    }
+
+    #[test]
+    fn app_confirm_never_clobbers_another_overlay() {
+        assert!(can_open_app_confirm(Overlay::None, false));
+        assert!(!can_open_app_confirm(Overlay::None, true));
+        for o in [
+            Overlay::Settings,
+            Overlay::ShellConfirm,
+            Overlay::BulkConfirm,
+            Overlay::AppConfirm,
+            Overlay::Actions,
+        ] {
+            assert!(!can_open_app_confirm(o, false), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn delete_app_asks_first_and_only_y_confirms() {
+        // Ctrl-Shift-D maps to DeleteApp, which only probes the count and opens the
+        // confirm; it never deletes by itself.
+        assert_eq!(m("ctrl-shift-d", State::default()), Some(DeleteApp));
+        for overlay in [Overlay::AppConfirm, Overlay::BulkConfirm] {
+            let s = State {
+                overlay,
+                ..Default::default()
+            };
+            assert_eq!(m("y", s), Some(OverlayAccept));
+            // Enter opened the bulk prompt, so it must not also confirm it.
+            for k in ["enter", "n", "escape", "space", "ctrl-shift-d", "ctrl-d"] {
+                assert_eq!(m(k, s), Some(OverlayClose), "{k} cancels");
+            }
+        }
     }
 
     #[test]

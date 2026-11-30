@@ -200,6 +200,11 @@ PanelWindow {
     property var bulkSelected: ({})
     property bool bulkConfirmOpen: false
     property var bulkConfirmIds: []
+    // Ctrl+Shift+D (delete every clip from the selected app): a dry-run `delete` asks the
+    // daemon how many unpinned clips would go, then this confirm waits for `y`.
+    property bool appConfirmOpen: false
+    property string appConfirmApp: ""
+    property int appConfirmCount: 0
     // Pin-mode picker (Alt+P): none/session/until/forever; "until" chains into a
     // duration-entry overlay instead of firing immediately.
     readonly property var pinModes: ["none", "session", "until", "forever"]
@@ -993,6 +998,7 @@ PanelWindow {
         bulkMode = false;
         bulkSelected = ({});
         bulkConfirmOpen = false;
+        appConfirmOpen = false;
         pinPickerOpen = false;
         pinDurationOpen = false;
         actionsOpen = false;
@@ -2185,8 +2191,30 @@ PanelWindow {
             e.accepted = true;
             return;
         }
+        if (root.appConfirmOpen) {
+            // only `y` deletes; any other key (Esc included) cancels
+            if (e.key === Qt.Key_Y && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
+                const app = root.appConfirmApp;
+                root.sendReq({
+                    kind: "delete",
+                    cb: function (msg) {
+                        if (msg.error)
+                            root.setStatus(msg.error, true);
+                        else
+                            root.setStatus("deleted " + (msg.deleted || 0) + " from " + app, false);
+                    }
+                }, {
+                    op: "delete",
+                    app: app
+                });
+            }
+            root.appConfirmOpen = false;
+            e.accepted = true;
+            return;
+        }
         if (root.bulkConfirmOpen) {
-            if (e.key === Qt.Key_Y || e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+            // only `y`: Enter opened this prompt, so a repeated Enter must not confirm it
+            if (e.key === Qt.Key_Y && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
                 root.action({
                     op: "delete",
                     ids: root.bulkConfirmIds
@@ -2383,11 +2411,27 @@ PanelWindow {
             e.accepted = true;
         } else if (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier)) {
             const item = root.results[list.currentIndex];
-            if (item && item.kind === "clip" && item.app_class)
-                root.action({
+            if (item && item.kind === "clip" && item.app_class) {
+                const app = item.app_class;
+                root.sendReq({
+                    kind: "delete",
+                    cb: function (msg) {
+                        if (msg.error)
+                            root.setStatus(msg.error, true);
+                        else if (!msg.count)
+                            root.setStatus("no unpinned clips from " + app, false);
+                        else {
+                            root.appConfirmApp = app;
+                            root.appConfirmCount = msg.count;
+                            root.appConfirmOpen = true;
+                        }
+                    }
+                }, {
                     op: "delete",
-                    app: item.app_class
+                    app: app,
+                    dry_run: true
                 });
+            }
             e.accepted = true;
         } else if (e.key === Qt.Key_D && (e.modifiers & Qt.ControlModifier)) {
             const item = root.results[list.currentIndex];
@@ -3995,7 +4039,43 @@ PanelWindow {
                 theme: root.theme
                 width: bulkConfirmPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
-                text: "y / Enter to confirm  ·  any other key cancels"
+                text: "y to confirm  ·  any other key cancels"
+            }
+        }
+    }
+
+    // ---- delete-all-from-app confirm overlay (Ctrl+Shift+D) ----
+    Rectangle {
+        id: appConfirmPopup
+        visible: root.appConfirmOpen
+        z: 10
+        anchors.centerIn: parent
+        width: 340
+        height: appConfirmCol.implicitHeight + theme.pad * 2
+        radius: theme.radius
+        color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
+        border.color: theme.accent
+        border.width: 1.5
+
+        Column {
+            id: appConfirmCol
+            anchors.fill: parent
+            anchors.margins: theme.pad
+            spacing: 8
+            Text {
+                width: appConfirmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
+                text: "Delete all " + root.appConfirmCount + (root.appConfirmCount === 1 ? " clip" : " clips") + " from " + root.appConfirmApp + "?"
+                color: root.urgentColor
+                font.family: theme.fontUi
+                font.pixelSize: theme.fontSize
+                font.bold: true
+            }
+            DimMono {
+                theme: root.theme
+                width: appConfirmPopup.width - theme.pad * 2
+                wrapMode: Text.WordWrap
+                text: "Pinned clips are kept.  ·  y to delete  ·  any other key cancels"
             }
         }
     }
