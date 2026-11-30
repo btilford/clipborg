@@ -75,6 +75,22 @@ impl Backdrop {
     }
 }
 
+impl Tokens {
+    fn contrast_guarded_subtext(&self) -> Rgb {
+        clipborg_ipc::theme::Colors {
+            bg: self.bg,
+            surface: self.surface,
+            fg: self.fg,
+            subtext: self.subtext,
+            accent: self.accent,
+            urgent: self.urgent,
+            border: self.accent,
+        }
+        .ensure_aa()
+        .subtext
+    }
+}
+
 impl Default for Tokens {
     /// `examples/quickshell/Clipborg/Theme.qml`.
     fn default() -> Self {
@@ -83,7 +99,7 @@ impl Default for Tokens {
             surface: Rgb(0x1e, 0x1e, 0x2e),
             surface_opacity: 0.92,
             fg: Rgb(0xcd, 0xd6, 0xf4),
-            subtext: Rgb(0x6c, 0x70, 0x86),
+            subtext: Rgb(0x93, 0x99, 0xb2),
             accent: Rgb(0x89, 0xb4, 0xfa),
             // Theme.qml has no `urgent`; this is the dotfiles one, so a wallust-less config
             // still has a distinct colour for destructive confirms.
@@ -297,6 +313,9 @@ impl GuiConfig {
         if let Some(v) = o.icon.as_ref().filter(|v| crate::icons::is_known(v)) {
             t.icon = v.clone();
         }
+        // AA guard, after every override: a wallust or user `subtext` under 4.5:1 on bg or
+        // surface is lightened towards fg (see `Colors::ensure_aa`).
+        t.subtext = t.contrast_guarded_subtext();
         t
     }
 }

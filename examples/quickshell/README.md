@@ -110,6 +110,12 @@ theme singleton:
 ClipboardDialog { theme: Theme }   // your shell's Theme
 ```
 
+**Contrast rule.** Every hint, count and shortcut label is drawn in `subtext`, so it must
+reach 4.5:1 (WCAG AA) on both `bg` and `surface`. The bundled Theme does (#9399b2: 6.6:1 and
+5.8:1). QuickShell cannot check a host theme for you, so check your own `subtext`. The GPUI
+popup and the TUI do check it, and lighten a failing colour (see the GUI README).
+Hint text is `fontSize - 2`, never below 12px, and rows follow `fontSize`.
+
 The three `*Effect` hooks exist so a shell can paint the dialog in its own idiom
 (shaders, glows, reflections) without forking the QML. Left null the dialog
 renders plain. `boxUnderlay` gets the frame via `boxItem`:

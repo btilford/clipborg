@@ -103,7 +103,7 @@ Item {
             elide: Text.ElideRight
             color: player.theme ? player.theme.subtext : "#aaa"
             font.family: player.theme ? player.theme.fontUi : "sans-serif"
-            font.pixelSize: player.theme ? player.theme.fontSize - 2 : 11
+            font.pixelSize: player.theme ? Math.max(12, player.theme.fontSize - 2) : 12
             text: (player.error ? "⚠ " + player.error + "  ·  " : "")
                 + (player.playing ? "⏸ " : "▶ ") + player.fmt(mp.position) + " / " + player.fmt(mp.duration)
                 + (audio.muted ? "  ·  muted" : "")

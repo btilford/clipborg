@@ -84,8 +84,7 @@ use crate::theme::{Backdrop, GuiConfig, Tokens};
 const PIN_MODES: [&str; 4] = ["none", "session", "until", "forever"];
 /// Rows per Page step. The list is virtualized, so this is a step size, not a measurement.
 const PAGE_ROWS: isize = 10;
-const ROW_HEIGHT: f32 = 44.0;
-const PREVIEW_LINE: f32 = 40.0;
+use clipborg_ipc::theme::{hint_size, overlay_bottom, overlay_top, preview_line, row_height};
 /// Content beyond this is cut from the preview: laying out megabytes of text to show the
 /// first screenful is the one way a picker can feel slow.
 const PREVIEW_MAX_BYTES: usize = 256 * 1024;
@@ -2033,7 +2032,9 @@ impl Popup {
                 };
                 self.set_focus(order[next], window, cx);
             }
-            Cmd::PreviewScroll(n) => self.scroll_preview(px(PREVIEW_LINE * n)),
+            Cmd::PreviewScroll(n) => {
+                self.scroll_preview(px(preview_line(self.tokens.font_size) * n))
+            }
             Cmd::PreviewPage(f) => {
                 let h = self.preview_scroll.bounds().size.height;
                 self.scroll_preview(h * f);
@@ -2551,10 +2552,15 @@ impl Render for Popup {
                     .flex_1()
                     .child(Input::new(&self.input).appearance(false).cleanable(false)),
             )
-            .child(div().text_size(fs - px(2.)).text_color(sub).child(format!(
-                "{count} {}",
-                if count == 1 { "result" } else { "results" }
-            )))
+            .child(
+                div()
+                    .text_size(px(hint_size(t.font_size)))
+                    .text_color(sub)
+                    .child(format!(
+                        "{count} {}",
+                        if count == 1 { "result" } else { "results" }
+                    )),
+            )
             // The way into settings for a mouse, and a reminder of the key for everyone else.
             .child(
                 div()
@@ -2593,7 +2599,7 @@ impl Render for Popup {
                         .px(px(8.))
                         .py(px(2.))
                         .rounded(px(4.))
-                        .text_size(fs - px(2.))
+                        .text_size(px(hint_size(t.font_size)))
                         .text_color(if active { accent } else { sub })
                         .when(active, |d| {
                             d.bg(accent.opacity(0.15)).border_b_2().border_color(accent)
@@ -2665,7 +2671,7 @@ impl Render for Popup {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(fs - px(2.))
+                        .text_size(px(hint_size(t.font_size)))
                         .text_color(c)
                         .child(s)
                 }))
@@ -2675,7 +2681,7 @@ impl Render for Popup {
                 .flex()
                 .justify_between()
                 .gap(px(12.))
-                .text_size(fs - px(2.))
+                .text_size(px(hint_size(t.font_size)))
                 .text_color(sub)
                 .child(div().flex_none().child(format!(
                     "{}{}",
@@ -2744,7 +2750,8 @@ impl Popup {
         let icons = self.app_icons.clone();
         let icon_for = move |app: &str| icons.get(app).cloned().flatten();
         let (fg, sub, accent) = (hsla(t.fg), hsla(t.subtext), hsla(t.accent));
-        let fs = px(t.font_size);
+        let hint_px = px(hint_size(t.font_size));
+        let row_h = row_height(t.font_size);
         uniform_list(
             "history",
             rows.len(),
@@ -2764,7 +2771,7 @@ impl Popup {
                         };
                         let base = div()
                             .id(i)
-                            .h(px(ROW_HEIGHT))
+                            .h(px(row_h))
                             .w_full()
                             .flex()
                             .items_center()
@@ -2826,7 +2833,7 @@ impl Popup {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(fs - px(3.))
+                                                .text_size(hint_px)
                                                 .text_color(sub)
                                                 .child(row.sub.clone()),
                                         ),
@@ -2842,8 +2849,7 @@ impl Popup {
 
     fn render_preview(&self, t: &Tokens) -> impl IntoElement {
         let sub = hsla(t.subtext);
-        let fs = px(t.font_size);
-        let small = fs - px(2.);
+        let small = px(hint_size(t.font_size));
         let meta_line = |k: &str, v: String| {
             div()
                 .flex()
@@ -3303,7 +3309,7 @@ impl Popup {
             hsla(t.bg),
             hsla(t.urgent),
         );
-        let small = px(t.font_size - 2.);
+        let small = px(hint_size(t.font_size));
         let rows = settings::FIELDS.iter().enumerate().map(|(i, f)| {
             let sel = i == self.settings_index;
             let set = f.is_set(&self.gui_config);
@@ -3396,8 +3402,8 @@ impl Popup {
             .id("settings-panel")
             .absolute()
             .occlude()
-            .top(px(t.pad + 74.))
-            .bottom(px(t.pad + 22.))
+            .top(px(t.pad + overlay_top(t.font_size)))
+            .bottom(px(t.pad + overlay_bottom(t.font_size)))
             .right(px(t.pad))
             .w(px(440.))
             .flex()
@@ -3476,13 +3482,13 @@ impl Popup {
     fn render_editor(&self, t: &Tokens) -> Option<impl IntoElement> {
         let v = self.editor.as_ref()?;
         let (sub, accent, bg) = (hsla(t.subtext), hsla(t.accent), hsla(t.bg));
-        let small = px(t.font_size - 2.);
+        let small = px(hint_size(t.font_size));
         Some(
             div()
                 .absolute()
                 .occlude()
-                .top(px(t.pad + 74.))
-                .bottom(px(t.pad + 22.))
+                .top(px(t.pad + overlay_top(t.font_size)))
+                .bottom(px(t.pad + overlay_bottom(t.font_size)))
                 .left(px(t.pad))
                 .right(px(t.pad))
                 .flex()
@@ -3526,7 +3532,7 @@ impl Popup {
         let view = self.shell.as_ref()?;
         let (fg, sub, accent, urgent) =
             (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.urgent));
-        let small = px(t.font_size - 2.);
+        let small = px(hint_size(t.font_size));
         let (state, state_color) = match view.outcome.as_ref().map(|o| &o.status) {
             None => ("running…  ^C stop".to_string(), accent),
             Some(shell::Status::Exited(0)) => ("exit 0".to_string(), sub),

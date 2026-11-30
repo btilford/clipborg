@@ -42,6 +42,6 @@ impl Theme {
     /// missing file / read / parse error — the TUI must never hard-fail on missing theming.
     pub fn load(cfg: &ThemeConfig) -> Self {
         let path = clipborg_ipc::theme::default_palette_path();
-        Colors::load(path.as_deref(), cfg).into()
+        Colors::load(path.as_deref(), cfg).ensure_aa().into()
     }
 }
