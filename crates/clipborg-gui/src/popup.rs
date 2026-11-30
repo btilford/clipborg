@@ -2992,8 +2992,10 @@ impl Popup {
                 // browser), then what the page says about itself. Opening it is Ctrl-A.
                 let thumb_h = (self.preview_scroll.bounds().size.height * 0.5).max(px(120.));
                 // Before a fetch, the card is what the entry has saved (`[remote] metadata`);
-                // the thumbnail only ever comes from a fetch.
+                // the thumbnail only ever comes from a fetch. An open player replaces it: both
+                // show the same page, and together they push the player out of view.
                 let thumb = fetched
+                    .filter(|_| !self.player_open_for(e.id))
                     .and_then(|r| r.items.first())
                     .and_then(|i| i.path.clone());
                 let card = page_url.as_ref().and_then(|url| {

@@ -3124,7 +3124,9 @@ PanelWindow {
                             // AnimatedImage: an `og:image` fallback may be an animated GIF/WebP
                             // (a screenshot is a still PNG, which it shows as one frame)
                             AnimatedImage {
-                                visible: pageCard.thumb !== "" && status === Image.Ready
+                                // a loaded player replaces the thumbnail: the pane doesn't
+                                // scroll, and both together push the player out of view
+                                visible: pageCard.thumb !== "" && status === Image.Ready && !mediaLoader.visible
                                 width: parent.width
                                 // the thumbnail's own shape, but never more than half the pane
                                 height: implicitWidth > 0 ? Math.min(width * implicitHeight / implicitWidth, previewPane.height * 0.5) : 0
