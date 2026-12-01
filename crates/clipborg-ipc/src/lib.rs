@@ -714,27 +714,36 @@ impl Locality {
     pub fn needs_secret_confirm(self) -> bool {
         self != Locality::Local
     }
+
+    /// Whether a backend cue names this locality after its target (` · remote`). A harness's
+    /// doesn't: its target, [`harness_target`], already says `harness`. The one copy of this
+    /// rule for Rust; the QML dialog's `llmCueParts` and backend rows repeat it.
+    pub fn shows_in_cue(self) -> bool {
+        self != Locality::Harness
+    }
+}
+
+/// A harness's cue target: `harness <label>`. The one place it is spelled for Rust; the
+/// QML dialog's `llmCueParts` repeats it.
+pub fn harness_target(label: &str) -> String {
+    format!("harness {label}")
 }
 
 /// The cue a picker shows after a label: `provider/model · remote`, `… · local`, or
 /// `harness <name>`. `None` when the daemon sent no backend.
 pub fn cue_text(backend: Option<&str>, locality: Option<&str>) -> Option<String> {
-    let backend = backend.filter(|b| !b.is_empty())?;
-    Some(match locality {
-        Some("harness") | None => backend.to_string(),
-        Some(l) => format!("{backend} · {l}"),
-    })
+    cue_parts(backend, locality).map(|(target, tail)| target + &tail)
 }
 
 /// [`cue_text`] split where a narrow row may cut it: the target, which can be cut (with
 /// `…`), and the ` · locality` tail, which must always show — it is the part that says the
-/// clip leaves the machine. The tail is empty for a harness (its target already says
-/// `harness`) and for an older daemon that sends no locality.
+/// clip leaves the machine. The tail is empty for a harness (see [`Locality::shows_in_cue`])
+/// and for an older daemon that sends no locality.
 pub fn cue_parts(backend: Option<&str>, locality: Option<&str>) -> Option<(String, String)> {
     let backend = backend.filter(|b| !b.is_empty())?;
-    let tail = match locality {
-        Some("harness") | None => String::new(),
+    let tail = match locality.filter(|l| Locality::parse(Some(l)).shows_in_cue()) {
         Some(l) => format!(" · {l}"),
+        None => String::new(),
     };
     Some((backend.to_string(), tail))
 }

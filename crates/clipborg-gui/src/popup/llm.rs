@@ -28,7 +28,7 @@ use clipborg_ipc::client::{Client, Closer};
 use clipborg_ipc::{
     EntryReq, InspectResp, LlmBackend, LlmBackendKind, LlmBackendsResp, LlmFrame, LlmInsertResp,
     LlmPrompt, LlmPromptsResp, LlmReq, LlmResp, OkResp, Request, SEND_CONFIRM_KEYS, cue_text,
-    send_confirm_ask, send_confirm_reason, split_locality,
+    harness_target, send_confirm_ask, send_confirm_reason, split_locality,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -113,7 +113,7 @@ fn run_cue(prompt: &LlmPrompt, backend: Option<&LlmBackend>) -> Option<String> {
     match backend {
         Some(b) => cue_text(
             Some(if b.kind == LlmBackendKind::Harness {
-                format!("harness {}", b.label)
+                harness_target(&b.label)
             } else {
                 b.key.clone()
             })

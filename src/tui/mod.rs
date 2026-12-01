@@ -2515,7 +2515,7 @@ fn draw_llm_backend_picker(
             };
             // A harness row already says "Harness"; an api row says where it lives.
             let cue = llm.backend_ref_cue(c);
-            let tail = if cue.locality != crate::llm::Locality::Harness {
+            let tail = if cue.locality.shows_in_cue() {
                 Span::raw(LLM_CUE_SEP).width() + Span::raw(cue.locality.as_str()).width()
             } else {
                 0
@@ -2587,7 +2587,7 @@ fn llm_cue_spans(
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let dim = llm_cue_style(selected, theme);
-    let remote_or_local = cue.locality != crate::llm::Locality::Harness;
+    let remote_or_local = cue.locality.shows_in_cue();
     let fixed = Span::raw(" — ").width()
         + if remote_or_local {
             Span::raw(LLM_CUE_SEP).width() + Span::raw(cue.locality.as_str()).width()
