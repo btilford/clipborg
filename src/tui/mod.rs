@@ -3536,17 +3536,24 @@ fn file_uri_to_path(s: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Decodes `%XX` escapes on bytes, never on `&str` slices: a `%` followed by a multi-byte
+/// char must not slice through it. Only two ASCII hex digits make an escape (`%+1` stays
+/// literal), and a decoded sequence that is not UTF-8 comes back lossy.
 fn percent_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex(h), hex(l))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -4360,5 +4367,31 @@ mod tests {
         let mut mode = llm_run(rx);
         tx.send(Delta::Done).unwrap();
         assert_eq!(drain_llm_run(&mut mode), RunEnd::Empty);
+    }
+
+    /// A `%` followed by a multi-byte char used to byte-slice through it and panic, which
+    /// (the newest entry being selected at start) crashed every launch.
+    #[test]
+    fn percent_decode_never_slices_through_a_multibyte_char() {
+        assert_eq!(percent_decode("/tmp/%aé"), "/tmp/%aé");
+        assert_eq!(percent_decode("%é1"), "%é1");
+        assert_eq!(percent_decode("é%"), "é%");
+    }
+
+    #[test]
+    fn percent_decode_takes_only_two_ascii_hex_digits() {
+        // `from_str_radix` accepts a sign, so `%+1` used to decode to `\x01`.
+        assert_eq!(percent_decode("%+1"), "%+1");
+        assert_eq!(percent_decode("%-1"), "%-1");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("a%"), "a%");
+        assert_eq!(percent_decode("%20x%2F"), " x/");
+    }
+
+    #[test]
+    fn percent_decode_reassembles_utf8_and_is_lossy_on_garbage() {
+        assert_eq!(percent_decode("%e2%82%ac"), "€");
+        assert_eq!(percent_decode("/tmp/%E2%82%AC.txt"), "/tmp/€.txt");
+        assert_eq!(percent_decode("a%ffb"), "a\u{fffd}b");
     }
 }
