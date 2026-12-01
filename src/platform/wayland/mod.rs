@@ -40,8 +40,7 @@ pub struct State {
     pending_selection: Option<ZwlrDataControlOfferV1>,
     device_finished: bool,
     toplevels: HashMap<ObjectId, windows::ToplevelInfo>,
-    active_app: String,
-    active_title: String,
+    focus: windows::Focus<ObjectId>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -104,8 +103,7 @@ impl WaylandWatcher {
                 pending_selection: None,
                 device_finished: false,
                 toplevels: HashMap::new(),
-                active_app: String::new(),
-                active_title: String::new(),
+                focus: windows::Focus::default(),
             },
             limits: watch::ReadLimits {
                 max_text_bytes,
@@ -157,8 +155,8 @@ impl ClipboardWatcher for WaylandWatcher {
             conn: &self.conn,
             offer,
             mimes,
-            app: self.state.active_app.clone(),
-            title: self.state.active_title.clone(),
+            app: self.state.focus.app.clone(),
+            title: self.state.focus.title.clone(),
             limits: self.limits,
         })
     }
