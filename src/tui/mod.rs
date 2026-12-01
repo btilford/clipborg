@@ -54,11 +54,7 @@ enum Mode {
     /// Only `y` sends; every other key cancels, as with the GUIs' shell confirm. The
     /// run's inputs wait here and go back through `start_llm_run` on `y`.
     ConfirmLlmSend {
-        prompt: crate::llm::Prompt,
-        force_edit: bool,
-        requested: Option<crate::llm::LlmMode>,
-        harness: Option<String>,
-        api: Option<String>,
+        run: LlmRunRequest,
         /// The status-line question, built once: rule and backend cue.
         question: String,
     },
@@ -1247,28 +1243,14 @@ fn run_app(
             },
             // Only `y` sends: Enter would be too easy to hit by reflex on a secret.
             Mode::ConfirmLlmSend { .. } => {
-                let Mode::ConfirmLlmSend {
-                    prompt,
-                    force_edit,
-                    requested,
-                    harness,
-                    api,
-                    ..
-                } = std::mem::replace(&mut app.mode, Mode::Normal)
+                let Mode::ConfirmLlmSend { run, .. } =
+                    std::mem::replace(&mut app.mode, Mode::Normal)
                 else {
                     unreachable!()
                 };
                 if key.code == KeyCode::Char('y') {
-                    if let Some(argv) = start_llm_run(
-                        terminal,
-                        &mut app,
-                        prompt,
-                        force_edit,
-                        requested,
-                        harness.as_deref(),
-                        api.as_deref(),
-                        true,
-                    )? {
+                    if let Some(argv) = start_llm_run(terminal, &mut app, run, SendConfirm::Given)?
+                    {
                         return Ok(Some(argv));
                     }
                 } else {
@@ -1369,7 +1351,16 @@ fn run_app(
                             prompt.id
                         );
                     } else if let Some(argv) = start_llm_run(
-                        terminal, &mut app, prompt, force_edit, requested, None, None, false,
+                        terminal,
+                        &mut app,
+                        LlmRunRequest {
+                            prompt,
+                            force_edit,
+                            requested_mode: requested,
+                            harness: None,
+                            api: None,
+                        },
+                        SendConfirm::Ask,
                     )? {
                         return Ok(Some(argv));
                     }
@@ -1423,11 +1414,20 @@ fn run_app(
                     // config is untouched.
                     let key = choices[selected].key();
                     let (harness, api) = match &choices[selected] {
-                        crate::llm::BackendRef::Harness { .. } => (Some(key.as_str()), None),
-                        crate::llm::BackendRef::Api { .. } => (None, Some(key.as_str())),
+                        crate::llm::BackendRef::Harness { .. } => (Some(key), None),
+                        crate::llm::BackendRef::Api { .. } => (None, Some(key)),
                     };
                     if let Some(argv) = start_llm_run(
-                        terminal, &mut app, prompt, force_edit, requested, harness, api, false,
+                        terminal,
+                        &mut app,
+                        LlmRunRequest {
+                            prompt,
+                            force_edit,
+                            requested_mode: requested,
+                            harness,
+                            api,
+                        },
+                        SendConfirm::Ask,
                     )? {
                         return Ok(Some(argv));
                     }
@@ -1871,57 +1871,77 @@ fn meta_lines(e: &Entry) -> Vec<Line<'static>> {
     out
 }
 
+/// What the user asked an llm run for, before the clip is checked or the prompt composed.
+/// It waits in `Mode::ConfirmLlmSend` while the credential confirm is up.
+#[derive(Debug, Clone)]
+struct LlmRunRequest {
+    prompt: crate::llm::Prompt,
+    /// `e`: open `$EDITOR` on the composed prompt whatever the prompt says.
+    force_edit: bool,
+    /// `t` / `T`: the mode asked for on the key, over the configured one.
+    requested_mode: Option<crate::llm::LlmMode>,
+    /// The backend picker's choice for this run only: a harness id, or an api
+    /// `provider/model`. At most one is set; neither means the prompt's own backend.
+    harness: Option<String>,
+    api: Option<String>,
+}
+
+/// Whether [`start_llm_run`] still has to ask before a credential-shaped clip leaves the
+/// machine, or the user already said `y`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendConfirm {
+    Ask,
+    Given,
+}
+
 /// Compose the prompt (with an optional `$EDITOR` hop) and resolve the
 /// harness. When editing happens (explicit `e` or a pinned
 /// `edit_before_send` prompt) control goes to the `LlmDispatch` popup instead
 /// of dispatching immediately, since editing is often the moment you decide
 /// *how* to run it. Direct keys with no edit hop dispatch straight away —
 /// one-keystroke ergonomics preserved.
-#[allow(clippy::too_many_arguments)]
 fn start_llm_run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
-    prompt: crate::llm::Prompt,
-    force_edit: bool,
-    requested_mode: Option<crate::llm::LlmMode>,
-    harness_override: Option<&str>,
-    api_override: Option<&str>,
-    confirmed: bool,
+    run: LlmRunRequest,
+    confirm: SendConfirm,
 ) -> Result<Option<Vec<String>>> {
     let Some(entry) = app.selected_entry().cloned() else {
         return Ok(None);
     };
-    let backend = match app
-        .llm
-        .effective_backend(&prompt, harness_override, api_override)
-    {
-        Ok(b) => b,
-        Err(e) => {
-            app.status = format!("llm: {e:#}");
-            return Ok(None);
-        }
-    };
+    let backend =
+        match app
+            .llm
+            .effective_backend(&run.prompt, run.harness.as_deref(), run.api.as_deref())
+        {
+            Ok(b) => b,
+            Err(e) => {
+                app.status = format!("llm: {e:#}");
+                return Ok(None);
+            }
+        };
     // A credential-shaped clip doesn't leave the machine without a `y`. Checked against
     // the built-in patterns whatever `skip_secrets` says, like the GUIs' shell confirm,
     // and before any edit hop so the question comes before the work.
-    if !confirmed {
+    if confirm == SendConfirm::Ask {
         let cue = backend.cue();
         let rule = entry
             .content
             .as_deref()
             .and_then(crate::insert::secret_rule);
-        if let Some(question) = llm_send_question(&prompt.label, &cue, rule) {
-            app.mode = Mode::ConfirmLlmSend {
-                prompt,
-                force_edit,
-                requested: requested_mode,
-                harness: harness_override.map(String::from),
-                api: api_override.map(String::from),
-                question,
-            };
+        if let Some(question) = llm_send_question(&run.prompt.label, &cue, rule) {
+            app.mode = Mode::ConfirmLlmSend { run, question };
             return Ok(None);
         }
     }
+    let LlmRunRequest {
+        prompt,
+        force_edit,
+        requested_mode,
+        harness,
+        api,
+    } = run;
+    let (harness_override, api_override) = (harness.as_deref(), api.as_deref());
     let mut composed = match crate::llm::compose_for(&prompt, &entry) {
         Ok(c) => c,
         Err(e) => {
