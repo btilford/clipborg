@@ -7,6 +7,31 @@ use gpui_kit::*;
 
 use crate::keymap::Cmd;
 
+/// What the open player is doing, for the status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+pub enum PlayState {
+    /// Space was pressed; it hasn't started yet.
+    Loading,
+    Playing,
+    Paused,
+    /// Ran to the end; Space starts it over.
+    Ended,
+}
+
+impl PlayState {
+    /// The status-line hint, `""` while loading. Same text as the QuickShell dialog's
+    /// `mediaStateHint`.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Loading => "",
+            Self::Playing => "▶ playing · Ctrl+Space pause",
+            Self::Paused => "⏸ paused · Ctrl+Space play",
+            Self::Ended => "■ ended · Ctrl+Space replay",
+        }
+    }
+}
+
 #[cfg(feature = "media")]
 pub use with_media::MediaPlayer;
 #[cfg(not(feature = "media"))]
@@ -78,12 +103,12 @@ mod with_media {
             Ok(false)
         }
 
-        /// Whether clip `id`'s open player is playing; `None` when it has no player open.
-        pub fn playing_for(&self, id: i64) -> Option<bool> {
+        /// What clip `id`'s open player is doing; `None` when it has no player open.
+        pub fn state_for(&self, id: i64) -> Option<PlayState> {
             self.slot
                 .as_ref()
                 .filter(|s| s.id == id)
-                .map(|s| s.player.borrow().playing())
+                .map(|s| s.player.borrow().state())
         }
 
         /// Play or pause.
@@ -282,7 +307,7 @@ mod without_media {
             Err("player: this build has no media player".into())
         }
 
-        pub fn playing_for(&self, _id: i64) -> Option<bool> {
+        pub fn state_for(&self, _id: i64) -> Option<super::PlayState> {
             None
         }
 
@@ -304,6 +329,35 @@ mod without_media {
             _accent: Hsla,
         ) -> Option<AnyElement> {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlayState;
+
+    #[test]
+    fn the_hint_says_ended_and_stays_out_of_the_way_while_loading() {
+        assert_eq!(PlayState::Loading.hint(), "");
+        assert_eq!(PlayState::Playing.hint(), "▶ playing · Ctrl+Space pause");
+        assert_eq!(PlayState::Paused.hint(), "⏸ paused · Ctrl+Space play");
+        assert_eq!(PlayState::Ended.hint(), "■ ended · Ctrl+Space replay");
+    }
+
+    /// The QuickShell dialog builds the same hint in QML; keep the two in step.
+    #[test]
+    fn the_quickshell_dialog_says_the_same() {
+        let qml = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/quickshell/Clipborg/ClipboardDialog.qml"
+        ))
+        .unwrap();
+        for s in [PlayState::Playing, PlayState::Paused, PlayState::Ended] {
+            assert!(
+                qml.contains(&format!("\"{}\"", s.hint())),
+                "{s:?} hint missing from ClipboardDialog.qml"
+            );
         }
     }
 }

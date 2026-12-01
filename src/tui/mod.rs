@@ -1375,7 +1375,8 @@ fn run_app(
                     }
                 }
                 KeyCode::Char('h') if !app.llm.features.backend_picker => {
-                    app.status = "llm: the backend picker is disabled".into();
+                    // the picker stays open and its status line shows `notice`, not `app.status`
+                    *notice = Some("llm: the backend picker is disabled".into());
                 }
                 KeyCode::Char('h') => {
                     let prompt = prompts[*selected].0.clone();

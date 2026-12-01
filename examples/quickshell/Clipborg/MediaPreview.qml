@@ -16,6 +16,10 @@ Item {
     property bool playWhenReady: false
     property var theme
     readonly property bool playing: mp.playbackState === MediaPlayer.PlayingState
+    // Space was pressed and the source isn't ready to play yet (and hasn't failed)
+    readonly property bool loading: player.playWhenReady && mp.error === MediaPlayer.NoError
+    // ran to the end; `togglePlay()` starts it over
+    readonly property bool ended: mp.mediaStatus === MediaPlayer.EndOfMedia
     readonly property bool hasVideo: mp.hasVideo
     readonly property string error: mp.errorString
 
@@ -51,6 +55,11 @@ Item {
             id: audio
         }
         videoOutput: video
+        // A backend can report an error without reaching InvalidMedia: drop the pending start
+        // too, or the hint stays hidden and a later LoadedMedia would start it by surprise.
+        onErrorOccurred: function (error, errorString) {
+            player.playWhenReady = false;
+        }
         onMediaStatusChanged: {
             // a source that can't play must not leave a start pending for the next one
             if (mediaStatus === MediaPlayer.InvalidMedia)

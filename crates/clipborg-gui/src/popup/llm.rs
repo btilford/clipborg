@@ -80,6 +80,21 @@ pub(super) struct LlmState {
     follow: bool,
 }
 
+impl LlmState {
+    /// Start an `inspect`: its token, current until the next check or [`Self::forget_check`].
+    fn begin_check(&mut self) -> u64 {
+        self.check_seq += 1;
+        self.inspecting = true;
+        self.check_seq
+    }
+
+    /// Forget any `inspect` in flight: its reply will be dropped as stale.
+    fn forget_check(&mut self) {
+        self.check_seq += 1;
+        self.inspecting = false;
+    }
+}
+
 /// A run held back by the credential confirm, with what the confirm says.
 pub(super) struct PendingRun {
     /// The clip that was checked — the one the run sends, whatever is selected by then.
@@ -230,7 +245,7 @@ impl Popup {
             return self.say("E35: no clip selected");
         };
         self.llm.for_id = id;
-        self.llm_forget_check();
+        self.llm.forget_check();
         self.request(
             Request::LlmPrompts(EntryReq::id(id)),
             cx,
@@ -264,7 +279,7 @@ impl Popup {
             return self.say("E35: no clip selected");
         };
         self.llm.for_id = id;
-        self.llm_forget_check();
+        self.llm.forget_check();
         self.request(
             Request::LlmPrompts(EntryReq::id(id)),
             cx,
@@ -378,6 +393,9 @@ impl Popup {
         let Some(p) = self.selected_prompt() else {
             return;
         };
+        // An `inspect` still in flight from Enter belongs to the prompt's own backend: its
+        // reply must not start that run once the picker is up.
+        self.llm.forget_check();
         let req = Request::LlmBackends(LlmReq {
             prompt: Some(p.id.clone()),
             ..Default::default()
@@ -396,12 +414,6 @@ impl Popup {
             this.llm.backend_default = r.default_key;
             this.overlay = Overlay::LlmBackends;
         });
-    }
-
-    /// Forget any `inspect` in flight: its reply will be dropped as stale.
-    fn llm_forget_check(&mut self) {
-        self.llm.check_seq += 1;
-        self.llm.inspecting = false;
     }
 
     /// Run `prompt`, unless its backend isn't known to be local and the clip looks like a
@@ -424,9 +436,7 @@ impl Popup {
         if !locality.needs_secret_confirm() {
             return self.start_run(id, prompt, mode, backend, cx);
         }
-        self.llm.check_seq += 1;
-        self.llm.inspecting = true;
-        let token = self.llm.check_seq;
+        let token = self.llm.begin_check();
         let mode = mode.map(String::from);
         let check = cx
             .background_executor()
@@ -1021,8 +1031,35 @@ impl Popup {
 
 #[cfg(test)]
 mod cue_tests {
-    use super::{confirm_reason, inspect_still_wanted, run_cue};
+    use super::{LlmState, confirm_reason, inspect_still_wanted, run_cue};
     use crate::keymap::Overlay;
+
+    #[test]
+    fn opening_the_backend_picker_drops_an_inspect_in_flight() {
+        // Enter on a prompt starts a check; `h` before it answers forgets it, so the reply
+        // can't start the prompt's own run under the picker — and Enter works again.
+        let mut llm = LlmState::default();
+        let token = llm.begin_check();
+        assert!(llm.inspecting);
+        llm.forget_check();
+        assert!(!llm.inspecting);
+        assert!(!inspect_still_wanted(
+            token,
+            llm.check_seq,
+            7,
+            7,
+            Overlay::LlmBackends
+        ));
+        // A check started from the picker itself is current again.
+        let token = llm.begin_check();
+        assert!(inspect_still_wanted(
+            token,
+            llm.check_seq,
+            7,
+            7,
+            Overlay::LlmBackends
+        ));
+    }
 
     #[test]
     fn a_stale_inspect_reply_is_dropped() {

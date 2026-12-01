@@ -25,6 +25,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
+use crate::media_slot::PlayState;
+
 /// One decoded frame, BGRA, tightly packed.
 pub struct Frame {
     pub width: u32,
@@ -119,6 +121,23 @@ impl Player {
     pub fn playing(&self) -> bool {
         self.playbin.current_state() == gst::State::Playing
             || self.playbin.pending_state() == gst::State::Playing
+    }
+
+    /// For the status-line hint. `Loading` is a start that hasn't reached `Playing` yet from
+    /// the beginning (the first Space, or a replay); a resume mid-clip counts as playing at
+    /// once, so the hint doesn't blink on every unpause.
+    pub fn state(&self) -> PlayState {
+        if self.ended {
+            PlayState::Ended
+        } else if self.playbin.current_state() == gst::State::Playing {
+            PlayState::Playing
+        } else if self.playbin.pending_state() != gst::State::Playing {
+            PlayState::Paused
+        } else if self.try_position().is_none_or(|p| p.is_zero()) {
+            PlayState::Loading
+        } else {
+            PlayState::Playing
+        }
     }
 
     /// Play / pause. At the end, play starts over.
