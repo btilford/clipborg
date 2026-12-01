@@ -91,11 +91,9 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
                 }
             }
             Event::Closed => {
-                if let Some(t) = state.toplevels.remove(&id) {
-                    // if the active window closed, keep last-known attribution;
-                    // the next activation will overwrite it
-                    let _ = t;
-                }
+                // if the active window closed, keep last-known attribution;
+                // the next activation will overwrite it
+                state.toplevels.remove(&id);
                 handle.destroy();
             }
             _ => {}
