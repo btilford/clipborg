@@ -40,8 +40,7 @@ pub struct State {
     pending_selection: Option<ZwlrDataControlOfferV1>,
     device_finished: bool,
     toplevels: HashMap<ObjectId, windows::ToplevelInfo>,
-    active_app: String,
-    active_title: String,
+    focus: windows::Focus<ObjectId>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -72,10 +71,11 @@ pub struct WaylandWatcher {
     conn: Connection,
     queue: EventQueue<State>,
     state: State,
+    limits: watch::ReadLimits,
 }
 
 impl WaylandWatcher {
-    pub fn connect() -> Result<Self> {
+    pub fn connect(max_text_bytes: usize, max_image_bytes: usize) -> Result<Self> {
         let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
         let (globals, queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
@@ -95,7 +95,7 @@ impl WaylandWatcher {
         }
         let _device = data_manager.get_data_device(&seat, &qh, ());
 
-        Ok(Self {
+        let mut watcher = Self {
             conn,
             queue,
             state: State {
@@ -103,10 +103,32 @@ impl WaylandWatcher {
                 pending_selection: None,
                 device_finished: false,
                 toplevels: HashMap::new(),
-                active_app: String::new(),
-                active_title: String::new(),
+                focus: windows::Focus::default(),
             },
-        })
+            limits: watch::ReadLimits {
+                max_text_bytes,
+                max_image_bytes,
+            },
+        };
+
+        // A new data-control device is sent the *current* selection straight away. That clip
+        // was copied before this daemon existed — on a restart, it is very likely one already in
+        // the db, or one the user deliberately pruned — so it is not a clipboard change and is
+        // not captured. One roundtrip delivers it; then it is dropped unread. Same rule as the
+        // macOS backend, which starts from the pasteboard's current `changeCount`.
+        watcher.queue.roundtrip(&mut watcher.state)?;
+        watcher.state.discard_pending_selection();
+        Ok(watcher)
+    }
+}
+
+impl State {
+    /// Drop a selection that will not be captured, along with its offer and mime list.
+    fn discard_pending_selection(&mut self) {
+        if let Some(old) = self.pending_selection.take() {
+            self.offers.remove(&old.id());
+            old.destroy();
+        }
     }
 }
 
@@ -133,8 +155,9 @@ impl ClipboardWatcher for WaylandWatcher {
             conn: &self.conn,
             offer,
             mimes,
-            app: self.state.active_app.clone(),
-            title: self.state.active_title.clone(),
+            app: self.state.focus.app.clone(),
+            title: self.state.focus.title.clone(),
+            limits: self.limits,
         })
     }
 }
@@ -145,6 +168,7 @@ pub struct WaylandSelection<'a> {
     mimes: Vec<String>,
     app: String,
     title: String,
+    limits: watch::ReadLimits,
 }
 
 impl Selection for WaylandSelection<'_> {
@@ -172,7 +196,7 @@ impl Selection for WaylandSelection<'_> {
     }
 
     fn read(&self, mime: &str) -> Result<Vec<u8>> {
-        watch::read_offer(self.conn, &self.offer, mime)
+        watch::read_offer(self.conn, &self.offer, mime, self.limits)
     }
 }
 

@@ -145,6 +145,16 @@ fn capture(
     let title = selection.title();
 
     let entry = if mime.starts_with("image/") {
+        // The Wayland reader already stops at this limit; this is the same rule for a backend
+        // whose read is not a stream (macOS hands back the whole `NSData`).
+        if bytes.len() > config.storage.max_image_bytes {
+            warn!(
+                len = bytes.len(),
+                limit = config.storage.max_image_bytes,
+                "skipping: image exceeds max_image_bytes"
+            );
+            return Ok(());
+        }
         let ext = categorize::ext_for_mime(mime);
         let path = image_dir.join(format!("{hash}.{ext}"));
         if !path.exists() {
@@ -322,6 +332,30 @@ mod tests {
         let sel = FakeSelection::text("").with_mimes(&["image/png"]);
         assert_eq!(chosen(&sel, &config), None);
         assert_eq!(sel.reads(), 0);
+    }
+
+    #[test]
+    fn an_image_over_max_image_bytes_is_not_stored() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::create_all(&conn);
+        let image_dir = std::env::temp_dir().join(format!(
+            "clipborg-daemon-img-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let mut config = cfg();
+        config.storage.max_image_bytes = 10;
+        let filters = config.compiled_filters().unwrap();
+        let mut sel = FakeSelection::text("").with_mimes(&["image/png"]);
+        sel.content = vec![0u8; 11];
+
+        capture(&sel, &conn, &config, &filters, &image_dir).unwrap();
+
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(!image_dir.exists(), "no image file may be written");
     }
 
     #[test]

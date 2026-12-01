@@ -20,6 +20,47 @@ pub struct ToplevelInfo {
     pending_activated: Option<bool>,
 }
 
+/// Which toplevel the clipboard should be attributed to, and what it was called.
+///
+/// Generic over the id only so it can be tested without a compositor.
+#[derive(Debug)]
+pub struct Focus<K> {
+    active: Option<K>,
+    pub app: String,
+    pub title: String,
+}
+
+impl<K> Default for Focus<K> {
+    fn default() -> Self {
+        Self {
+            active: None,
+            app: String::new(),
+            title: String::new(),
+        }
+    }
+}
+
+impl<K: PartialEq> Focus<K> {
+    /// Apply one toplevel's committed (`Done`) state.
+    ///
+    /// Focus moving to something that is *not* a toplevel — a layer-shell launcher such as
+    /// rofi or wofi, or an empty workspace — arrives only as the old toplevel losing
+    /// `activated`, with no new one gaining it. Keeping the old attribution then would file
+    /// whatever is copied there under a window that wasn't focused, and an app filter written
+    /// for the picker would never match. So deactivation of the tracked toplevel clears it.
+    pub fn commit(&mut self, id: K, info: &ToplevelInfo) {
+        if info.activated {
+            self.app.clone_from(&info.app_id);
+            self.title.clone_from(&info.title);
+            self.active = Some(id);
+        } else if self.active.as_ref() == Some(&id) {
+            self.active = None;
+            self.app.clear();
+            self.title.clear();
+        }
+    }
+}
+
 impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
     fn event(
         state: &mut Self,
@@ -84,21 +125,64 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
                     if let Some(act) = t.pending_activated.take() {
                         t.activated = act;
                     }
-                    if t.activated {
-                        state.active_app = t.app_id.clone();
-                        state.active_title = t.title.clone();
-                    }
+                    state.focus.commit(id, t);
                 }
             }
             Event::Closed => {
-                if let Some(t) = state.toplevels.remove(&id) {
-                    // if the active window closed, keep last-known attribution;
-                    // the next activation will overwrite it
-                    let _ = t;
-                }
+                // if the active window closed, keep last-known attribution;
+                // the next activation will overwrite it
+                state.toplevels.remove(&id);
                 handle.destroy();
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(app: &str, title: &str, activated: bool) -> ToplevelInfo {
+        ToplevelInfo {
+            app_id: app.into(),
+            title: title.into(),
+            activated,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn activation_sets_attribution() {
+        let mut focus = Focus::default();
+        focus.commit(1, &window("foot", "~", true));
+        assert_eq!((focus.app.as_str(), focus.title.as_str()), ("foot", "~"));
+    }
+
+    #[test]
+    fn deactivating_the_tracked_window_clears_attribution() {
+        // e.g. a layer-shell picker took focus: no toplevel is activated in its place
+        let mut focus = Focus::default();
+        focus.commit(1, &window("foot", "~", true));
+        focus.commit(1, &window("foot", "~", false));
+        assert_eq!((focus.app.as_str(), focus.title.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn another_window_deactivating_leaves_attribution_alone() {
+        let mut focus = Focus::default();
+        focus.commit(1, &window("foot", "~", false));
+        focus.commit(2, &window("firefox", "page", true));
+        // the old window's deactivation can arrive after the new one's activation
+        focus.commit(1, &window("foot", "~", false));
+        assert_eq!(focus.app, "firefox");
+    }
+
+    #[test]
+    fn a_title_change_on_the_active_window_follows() {
+        let mut focus = Focus::default();
+        focus.commit(1, &window("foot", "a", true));
+        focus.commit(1, &window("foot", "b", true));
+        assert_eq!(focus.title, "b");
     }
 }

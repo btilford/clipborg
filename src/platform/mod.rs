@@ -9,7 +9,7 @@
 //!
 //! ## Why a trait for the watcher and not for the writer
 //!
-//! `PLAN-macos.md` called for three traits (watcher, writer, window source). Two of those turn
+//! The obvious design is three traits: watcher, writer and window source. Two of those turn
 //! out not to earn one:
 //!
 //! - The **writer** (`crate::copyback`) has exactly one implementation per platform, chosen at
@@ -117,8 +117,11 @@ pub trait ClipboardWatcher {
 ///
 /// Wayland ignores `poll_interval_ms` — it gets a real selection event. macOS has no such luxury.
 #[cfg(target_os = "linux")]
-pub fn watcher(_config: &Config) -> Result<wayland::WaylandWatcher> {
-    wayland::WaylandWatcher::connect()
+pub fn watcher(config: &Config) -> Result<wayland::WaylandWatcher> {
+    wayland::WaylandWatcher::connect(
+        config.storage.max_text_bytes,
+        config.storage.max_image_bytes,
+    )
 }
 
 #[cfg(target_os = "macos")]

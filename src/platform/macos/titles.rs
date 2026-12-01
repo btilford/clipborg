@@ -23,6 +23,11 @@ use tracing::info;
 const FOCUSED_WINDOW: &str = "AXFocusedWindow";
 const TITLE: &str = "AXTitle";
 
+/// How long one Accessibility request may take, in seconds. The default is about six, and these
+/// calls run inline on the capture loop: an app that is beachballing would stall every capture
+/// for that long. A title is a nicety, so give up quickly and store the clip without one.
+const AX_TIMEOUT_SECS: f32 = 0.25;
+
 /// Whether the Accessibility permission has been granted.
 ///
 /// Deliberately the non-prompting variant: `AXIsProcessTrustedWithOptions` can raise the system's
@@ -56,8 +61,12 @@ pub fn focused_window_title(pid: i32) -> Option<String> {
     // calls below get a valid out-pointer, and we only read it when they report Success.
     unsafe {
         let app = AXUIElement::new_application(pid);
+        // Best effort: if it fails, the default timeout applies, which is slower but not wrong.
+        let _ = app.set_messaging_timeout(AX_TIMEOUT_SECS);
         let window = copy_attribute(&app, FOCUSED_WINDOW)?;
         let window = window.downcast_ref::<AXUIElement>()?;
+        // Set on the window too: the timeout belongs to the element it is set on.
+        let _ = window.set_messaging_timeout(AX_TIMEOUT_SECS);
         let title = copy_attribute(window, TITLE)?;
         let title = title.downcast_ref::<CFString>()?;
         Some(title.to_string())

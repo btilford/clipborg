@@ -37,6 +37,9 @@ db_path = "~/.local/share/clipborg/db.sqlite3"
 image_dir = "~/.local/share/clipborg/images"
 # Clips larger than this are not captured.
 max_text_bytes = 1048576
+# Same, for images (a screenshot is routinely several MB). A clip over either limit is dropped
+# with a warning, as is one whose source app takes more than a few seconds to send it.
+max_image_bytes = 67108864
 
 [retention]
 # Oldest entries past these counts are pruned. Pinned entries are exempt.
@@ -56,7 +59,7 @@ files = true
 # the daemon asks the pasteboard's changeCount on a timer. (Wayland gets a real selection event
 # and ignores this.) Lower notices a clip sooner and is less likely to miss one that gets
 # replaced quickly; higher means fewer wakeups. It's an integer read, not a content read, so
-# neither end of the range is expensive.
+# neither end of the range is expensive. Values under 50 are raised to 50.
 poll_interval_ms = 400
 
 # ── Features ──────────────────────────────────────────────────────────────────────────

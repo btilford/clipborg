@@ -114,8 +114,8 @@ pub struct MacSelection {
 
 impl MacSelection {
     fn snapshot(pasteboard: &Retained<NSPasteboard>, change: isize) -> Self {
-        // The type list is metadata, not content. This is the read that must *not* prompt — and
-        // the first thing to confirm on hardware (see PLAN-macos-capture.md).
+        // The type list is metadata, not content. This is the read that must *not* prompt, and it
+        // has not yet been confirmed on hardware that it doesn't (macOS 15.4+ privacy alert).
         let types: Vec<String> = pasteboard
             .types()
             .map(|ts| ts.iter().map(|t| t.to_string()).collect())
@@ -127,6 +127,10 @@ impl MacSelection {
             transient: has(TRANSIENT),
             auto_generated: has(AUTO_GENERATED),
         };
+
+        // One `NSRunningApplication` for both the bundle id and the pid. Asking `NSWorkspace`
+        // twice could straddle an app switch and pair one app's name with another's window.
+        let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication();
 
         // Attribution: prefer what the writing app *said* over what the window server thinks is
         // frontmost. `org.nspasteboard.source` exists precisely because the two differ — a
@@ -142,7 +146,13 @@ impl MacSelection {
                     .map(|s| s.to_string())
             })
             .flatten()
-            .unwrap_or_else(frontmost_app);
+            .or_else(|| {
+                frontmost
+                    .as_ref()
+                    .and_then(|a| a.bundleIdentifier())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
 
         Self {
             pasteboard: pasteboard.clone(),
@@ -156,27 +166,12 @@ impl MacSelection {
             app,
             // Empty when Accessibility isn't granted, which is a supported value everywhere above
             // here: the TUI renders `(no title)` and tree view groups by app alone.
-            title: frontmost_pid()
+            title: frontmost
+                .map(|a| a.processIdentifier())
                 .and_then(titles::focused_window_title)
                 .unwrap_or_default(),
         }
     }
-}
-
-fn frontmost_app() -> String {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .and_then(|a| a.bundleIdentifier())
-        .map(|s| s.to_string())
-        .unwrap_or_default()
-}
-
-/// The pid of the frontmost app, which is what the Accessibility API keys off — an `AXUIElement`
-/// is created per process, not per window.
-fn frontmost_pid() -> Option<i32> {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|a| a.processIdentifier())
 }
 
 impl Selection for MacSelection {
@@ -220,6 +215,19 @@ impl Selection for MacSelection {
             .dataForType(&ty)
             .map(|d| d.to_vec())
             .unwrap_or_default();
+
+        // And again after. The check above only proves the pasteboard hadn't moved *before* the
+        // read; a write landing between it and `dataForType` would hand back the new owner's
+        // bytes under this clip's hints. If that write was a password (ConcealedType), the hints
+        // we hold say "not sensitive" and it would be stored. Only a count unchanged on both
+        // sides of the read proves the bytes belong to the clip we were told about.
+        let after = self.pasteboard.changeCount();
+        if after != self.change {
+            bail!(
+                "pasteboard changed while reading (was {}, now {after})",
+                self.change
+            );
+        }
         Ok(data)
     }
 }
