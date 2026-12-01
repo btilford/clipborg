@@ -613,6 +613,8 @@ pub fn run() -> Result<()> {
             }
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let timeout = std::time::Duration::from_secs(config.llm.timeout_secs);
+            use std::io::IsTerminal;
+            let to_terminal = std::io::stdout().is_terminal();
 
             let output = match backend {
                 // An api prompt has no mode — `--mode` is a statement about a
@@ -633,7 +635,7 @@ pub fn run() -> Result<()> {
                                 // each token as it lands instead of sitting silent for
                                 // the length of the completion.
                                 if stdout {
-                                    print!("{text}");
+                                    print!("{}", terminal_safe(&text, to_terminal));
                                     std::io::stdout().flush()?;
                                 }
                                 buf.push_str(&text);
@@ -680,7 +682,7 @@ pub fn run() -> Result<()> {
                 }
             };
             if stdout {
-                print!("{output}");
+                print!("{}", terminal_safe(&output, to_terminal));
             } else {
                 let outcome = crate::llm::route_result(
                     &conn,
@@ -893,6 +895,23 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// LLM output bound for a terminal, with every control character except `\n` and
+/// `\t` dropped. The output can be steered by whatever was in the clip, and ESC
+/// (ANSI/OSC sequences: retitle the window, write the clipboard via OSC 52,
+/// hyperlinks), C1 controls and `\r` (overwrite what was printed) all act on the
+/// terminal rather than showing. Dropping ESC leaves a sequence's printable tail
+/// visible, which is the honest rendering. Piped output is left untouched.
+fn terminal_safe(s: &str, to_terminal: bool) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if !to_terminal || !s.contains(unsafe_char) {
+        return s.into();
+    }
+    s.chars()
+        .filter(|&c| !unsafe_char(c))
+        .collect::<String>()
+        .into()
+}
+
 /// `s` with every control character (newlines and ESC included) shown as a space.
 fn printable(s: &str) -> String {
     s.chars()
@@ -947,6 +966,21 @@ pub(crate) fn unlink_images(paths: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_output_to_a_terminal_loses_its_escapes() {
+        let hostile = "ok\x1b]52;c;SGVsbG8=\x07 \x1b[2J\rred\u{9b}31m\n\tend";
+        assert_eq!(
+            terminal_safe(hostile, true),
+            "ok]52;c;SGVsbG8= [2Jred31m\n\tend"
+        );
+        // Piped output is data, not a terminal: byte-for-byte.
+        assert_eq!(terminal_safe(hostile, false), hostile);
+        assert!(matches!(
+            terminal_safe("plain\ntext", true),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn durations() {
