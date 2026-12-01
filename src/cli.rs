@@ -698,6 +698,11 @@ pub fn run() -> Result<()> {
                     config.llm.effective_insert(p),
                     config.llm.effective_copy(p),
                 )?;
+                if let Some(why) = outcome.blocked {
+                    // The rule's name only: the matched text is what must not leak.
+                    eprintln!("llm: output not stored or copied — blocked by the filter ({why})");
+                    return Ok(());
+                }
                 match outcome.entry_id {
                     Some(id) => eprintln!(
                         "llm: inserted #{id}{}",

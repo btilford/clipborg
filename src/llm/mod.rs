@@ -1437,6 +1437,9 @@ pub struct LlmOutcome {
     /// client can display it without a db round-trip — `insert_result` defaults
     /// to false, so there is usually no entry to fetch.
     pub output: Option<String>,
+    /// Why the output was neither stored nor copied, when the filter refused it: a
+    /// credential rule id or `"filtered"` — never the matched text.
+    pub blocked: Option<&'static str>,
 }
 
 /// Route harness output on the caller's thread (DB writes stay off worker
@@ -1457,15 +1460,30 @@ pub fn route_result(
             copied: false,
             tmux_session: None,
             output: None,
+            blocked: None,
         });
     }
     if text.len() > config.storage.max_text_bytes {
         bail!("llm output exceeds max_text_bytes");
     }
+    // Through the same gate as every other stored clip: a model that echoes a `.env`
+    // must not put the token into history — nor onto the clipboard, where the next
+    // capture would refuse it anyway and every other app could read it first.
+    if let Some(why) = crate::insert::refusal(&config.compiled_filters()?, text) {
+        tracing::warn!(
+            rule = why,
+            "llm output blocked by the filter: not stored or copied"
+        );
+        return Ok(LlmOutcome {
+            entry_id: None,
+            copied: false,
+            tmux_session: None,
+            output: Some(text.to_string()),
+            blocked: Some(why),
+        });
+    }
     let entry_id = if insert {
-        // Through the same gate as every other stored clip: a model that echoes a `.env`
-        // must not put the token into history. (A URL the model returned is a URL clip
-        // like any other.)
+        // (A URL the model returned is a URL clip like any other.)
         let meta = crate::insert::Meta {
             source: "llm".into(),
             ..Default::default()
@@ -1488,6 +1506,7 @@ pub fn route_result(
         copied,
         tmux_session: None,
         output: Some(text.to_string()),
+        blocked: None,
     })
 }
 
@@ -1542,6 +1561,7 @@ pub fn run_prompt_blocking(
                     copied: false,
                     tmux_session: Some(session),
                     output: None,
+                    blocked: None,
                 });
             }
             LlmMode::Foreground => bail!("foreground mode requires a terminal"),
@@ -2763,5 +2783,27 @@ mod tests {
         let id = out.entry_id.expect("stored");
         assert_eq!(crate::db::get(&conn, id).unwrap().source, "llm");
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Output the filter refuses is neither stored nor copied, and the outcome says which
+    /// rule refused it — the rule name only, so a caller can tell the user without
+    /// repeating the secret.
+    #[test]
+    fn blocked_llm_output_is_never_copied() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::create_all(&conn);
+        let config = crate::config::Config::default();
+        let token = format!("GITLAB_TOKEN=glpat-{}", "x".repeat(20));
+        // copy requested, insert not: the gate used to sit on the insert path only
+        let out = route_result(&conn, &config, &token, false, true).unwrap();
+        assert!(!out.copied);
+        assert_eq!(out.entry_id, None);
+        assert_eq!(out.blocked, Some("gitlab-pat"));
+
+        let mut config = crate::config::Config::default();
+        config.filters.content_regex = vec!["^forbidden".into()];
+        let out = route_result(&conn, &config, "forbidden fruit", false, true).unwrap();
+        assert!(!out.copied);
+        assert_eq!(out.blocked, Some("filtered"));
     }
 }

@@ -2199,6 +2199,9 @@ fn poll_llm_stream(
                         *inserted = outcome.entry_id;
                         *copied = outcome.copied;
                     }
+                    if let Some(why) = outcome.blocked {
+                        app.status = format!("llm: not stored or copied — blocked ({why})");
+                    }
                 }
                 Err(e) => app.status = format!("llm result failed: {e:#}"),
             }
