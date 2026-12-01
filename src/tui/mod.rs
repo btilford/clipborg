@@ -774,6 +774,68 @@ impl App {
     }
 }
 
+thread_local! {
+    /// Whether *this* thread has the terminal in raw mode + the alternate screen. Per
+    /// thread, because the panic hook is process-wide: a worker thread's panic (an image
+    /// decode, an llm stream) must not drop the terminal out from under a TUI that is
+    /// still running on the main thread.
+    static TUI_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Owns the TUI's hold on the terminal: raw mode, the alternate screen, a hidden cursor.
+/// Dropping it gives all three back, so every way out of the TUI restores the terminal —
+/// an early `?`, a normal quit, and (through the panic hook) a panic. `ratatui::init` is
+/// not used: its hook restores on a panic in *any* thread and knows nothing of
+/// `with_terminal_suspended`.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
+        install_panic_hook();
+        // Armed before the first change, so a failure part-way still undoes the rest.
+        TUI_ACTIVE.set(true);
+        let guard = TerminalGuard;
+        enable_raw_mode()?;
+        let mut stdout = std::io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+        Ok((guard, terminal))
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Best effort: leave raw mode and the alternate screen and show the cursor, if this
+/// thread holds the terminal. Errors are ignored — this runs from `Drop` and a panic hook,
+/// where there is nobody left to report them to.
+fn restore_terminal() {
+    if TUI_ACTIVE.replace(false) {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            std::io::stdout(),
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+    }
+}
+
+/// Restore the terminal before the panic message prints, then chain to the previous hook
+/// (so the message and any backtrace still appear, on the normal screen). Once per process.
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            prev(info);
+        }));
+    });
+}
+
 pub fn run(conn: &Connection, config: &Config) -> Result<()> {
     // Ask any `discover = true` provider for its models while the user is still
     // reading the list — the backend picker draws from the cache, so it must
@@ -783,17 +845,11 @@ pub fn run(conn: &Connection, config: &Config) -> Result<()> {
         std::thread::spawn(move || llm.refresh_discovered());
     }
 
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    let result = run_app(&mut terminal, conn, config);
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    let result = {
+        let (_guard, mut terminal) = TerminalGuard::enter()?;
+        run_app(&mut terminal, conn, config)
+        // `_guard` drops here: the terminal is restored before an exec or an error report.
+    };
 
     // Foreground llm mode: hand the (already-restored) terminal over to the
     // harness via exec-replace instead of spawning a child — inside a
@@ -1774,7 +1830,11 @@ fn with_terminal_suspended<T>(
 ) -> Result<T> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    // The editor owns the terminal now: a panic in `f` must not "restore" it out from
+    // under the editor. Re-armed before re-entering, so a failure part-way is undone.
+    TUI_ACTIVE.set(false);
     let out = f();
+    TUI_ACTIVE.set(true);
     enable_raw_mode()?;
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
     terminal.clear()?;
@@ -4606,6 +4666,32 @@ mod tests {
         };
         let last = lines.last().unwrap().to_string();
         assert_eq!(last, truncated_notice(content.len()).to_string());
+    }
+
+    /// The panic hook is process-wide but the terminal belongs to the TUI thread: a worker
+    /// panicking (image decode, llm stream) must not restore it under a live TUI. Never
+    /// touches the real terminal — the flag is only ever cleared by other threads here.
+    #[test]
+    fn terminal_restore_is_scoped_to_the_tui_thread() {
+        install_panic_hook();
+        TUI_ACTIVE.set(true);
+        let worker = std::thread::spawn(|| panic!("worker thread panics (expected)"));
+        assert!(worker.join().is_err());
+        assert!(
+            TUI_ACTIVE.get(),
+            "a worker's panic restored the TUI thread's terminal"
+        );
+        std::thread::spawn(|| {
+            restore_terminal();
+            assert!(!TUI_ACTIVE.get());
+        })
+        .join()
+        .unwrap();
+        assert!(
+            TUI_ACTIVE.get(),
+            "another thread's restore disarmed this one"
+        );
+        TUI_ACTIVE.set(false);
     }
 
     /// Rows key on the `display_*` labels, so `h` (parent) and `zM` (top level) must too:
