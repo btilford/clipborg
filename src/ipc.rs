@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
@@ -356,39 +357,25 @@ fn stream_llm(
         }
     };
 
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
     let timeout = std::time::Duration::from_secs(config.llm.timeout_secs);
     let rx = match backend {
         crate::llm::Backend::Api(target) => crate::llm::api::run_prompt_streaming(
             target,
             composed,
             config.llm.api_timeouts(),
-            cancel,
+            cancel.clone(),
         ),
         crate::llm::Backend::Harness(harness) => crate::llm::run_harness_streaming(
             harness,
             composed,
             timeout,
             config.llm.max_output_bytes,
-            cancel,
+            cancel.clone(),
         ),
     };
 
-    let mut buf = String::new();
-    let mut failure = None;
-    for delta in rx {
-        match delta {
-            crate::llm::api::Delta::Text(text) => {
-                write_line(stream, &json!({"event": "delta", "text": text}))?;
-                buf.push_str(&text);
-            }
-            crate::llm::api::Delta::Done => break,
-            crate::llm::api::Delta::Error(msg) => {
-                failure = Some(msg);
-                break;
-            }
-        }
-    }
+    let (buf, failure) = relay_deltas(stream, &rx, &cancel)?;
 
     if let Some(msg) = failure {
         write_line(stream, &json!({"event": "error", "message": msg}))?;
@@ -424,6 +411,67 @@ fn stream_llm(
         }
     }
     write_line(stream, &done)
+}
+
+/// Sets the run's cancel flag when dropped, so every way out of [`relay_deltas`] (a failed
+/// write, a hung-up client) stops the harness or the HTTP stream. After a normal finish the
+/// producer is already done and the flag is moot.
+struct CancelOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How often a stream that has nothing to write checks whether its client is still there.
+const HANGUP_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Write each text delta to the client as it arrives. Returns the whole text and the
+/// producer's error, if it sent one; `Err` only when the client is gone, which cancels the
+/// run.
+///
+/// A harness sends nothing until it exits, and a model can think for a long time before its
+/// first token, so a failed write alone would notice a disconnect only at the very end, after
+/// the tokens were spent. The wait therefore also polls the socket for a hang-up.
+fn relay_deltas(
+    stream: &mut UnixStream,
+    rx: &mpsc::Receiver<crate::llm::api::Delta>,
+    cancel: &AtomicBool,
+) -> std::io::Result<(String, Option<String>)> {
+    use crate::llm::api::Delta;
+    let _cancel = CancelOnDrop(cancel);
+    let mut buf = String::new();
+    loop {
+        match rx.recv_timeout(HANGUP_POLL) {
+            Ok(Delta::Text(text)) => {
+                write_line(stream, &json!({"event": "delta", "text": text}))?;
+                buf.push_str(&text);
+            }
+            Ok(Delta::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok((buf, None)),
+            Ok(Delta::Error(msg)) => return Ok((buf, Some(msg))),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if peer_hung_up(stream) {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+            }
+        }
+    }
+}
+
+/// Whether the client closed its end. `POLLHUP` only, not end-of-input: a client that is
+/// done *sending* (`shutdown(SHUT_WR)`, as `socat` does at the end of its stdin) is still
+/// reading the answer.
+fn peer_hung_up(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one live pollfd, count 1, zero timeout.
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 fn write_line(stream: &mut UnixStream, v: &Value) -> std::io::Result<()> {
@@ -1022,6 +1070,53 @@ mod tests {
         let (server_side, _) = listener.accept().unwrap();
         assert_eq!(peer_uid(&server_side).unwrap(), unsafe { libc::geteuid() });
         assert!(peer_is_us(&server_side));
+    }
+
+    /// A client that hangs up while nothing is being written (a harness still running, a
+    /// model still thinking) cancels the run instead of letting it burn tokens to the end.
+    #[test]
+    fn a_hung_up_client_cancels_a_silent_stream() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        drop(client);
+        let t = std::time::Instant::now();
+        assert!(relay_deltas(&mut server, &rx, &cancel).is_err());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_failed_write_cancels_the_stream() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        drop(client);
+        tx.send(crate::llm::api::Delta::Text("token".into()))
+            .unwrap();
+        assert!(relay_deltas(&mut server, &rx, &cancel).is_err());
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    /// Done-sending is not gone: a client that shut down its write half still gets the answer.
+    #[test]
+    fn a_half_closed_client_still_gets_the_stream() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(HANGUP_POLL * 2);
+            tx.send(crate::llm::api::Delta::Text("late".into()))
+                .unwrap();
+            tx.send(crate::llm::api::Delta::Done).unwrap();
+        });
+        let (text, failure) = relay_deltas(&mut server, &rx, &cancel).unwrap();
+        producer.join().unwrap();
+        assert_eq!((text.as_str(), failure), ("late", None));
+        let mut reply = String::new();
+        BufReader::new(&client).read_line(&mut reply).unwrap();
+        assert!(reply.contains("late"), "{reply}");
     }
 
     #[test]
