@@ -1910,7 +1910,7 @@ fn start_llm_run(
             .content
             .as_deref()
             .and_then(crate::insert::secret_rule);
-        if let Some(question) = llm_send_question(&cue, rule) {
+        if let Some(question) = llm_send_question(&prompt.label, &cue, rule) {
             app.mode = Mode::ConfirmLlmSend {
                 prompt,
                 force_edit,
@@ -1980,14 +1980,20 @@ fn start_llm_run(
 
 /// The status-line question for sending a credential-shaped clip, or `None` when the send
 /// needs no confirm (a clean clip, or a local backend).
-fn llm_send_question(cue: &crate::llm::BackendCue, rule: Option<&str>) -> Option<String> {
+/// Same words as the GUIs' confirm (`clipborg_ipc::send_confirm_*`), on one line.
+fn llm_send_question(
+    prompt: &str,
+    cue: &crate::llm::BackendCue,
+    rule: Option<&str>,
+) -> Option<String> {
     if !crate::llm::send_needs_confirm(cue.locality, rule) {
         return None;
     }
+    let reason = format!("looks like a credential ({})", rule.unwrap_or_default());
     Some(format!(
-        "This clip looks like a credential ({}). Send it to {}? (y/N)",
-        rule.unwrap_or_default(),
-        cue.text()
+        "{} {}",
+        clipborg_ipc::send_confirm_reason(&reason),
+        clipborg_ipc::send_confirm_ask(&cue.text(), prompt)
     ))
 }
 
@@ -2417,7 +2423,10 @@ fn draw_llm_picker(
                     };
                     let mut spans = vec![Span::styled(p.label.clone(), style)];
                     if let Some(cue) = llm.prompt_cue(p) {
-                        spans.extend(llm_cue_spans(&cue, selected_row, theme));
+                        let room = (width as usize)
+                            .saturating_sub(2)
+                            .saturating_sub(Span::raw(p.label.as_str()).width());
+                        spans.extend(llm_cue_spans(&cue, selected_row, room, theme));
                     }
                     ListItem::new(Line::from(spans))
                 }
@@ -2479,22 +2488,36 @@ fn draw_llm_backend_picker(
             } else {
                 Style::default().fg(theme.fg)
             };
-            let row = match c {
-                crate::llm::BackendRef::Harness { label, .. } => format!("Harness  {label}"),
-                crate::llm::BackendRef::Api { provider, model } => {
-                    format!("API      {provider} ▸ {model}")
-                }
-            };
             let marker = if c.key() == default_key {
-                "  (default)"
+                " (default)"
             } else {
                 ""
             };
-            let mut spans = vec![Span::styled(format!("{row}{marker}"), style)];
             // A harness row already says "Harness"; an api row says where it lives.
             let cue = llm.backend_ref_cue(c);
-            if cue.locality != crate::llm::Locality::Harness {
-                spans.push(Span::styled("  · ", llm_cue_style(i == selected, theme)));
+            let tail = if cue.locality != crate::llm::Locality::Harness {
+                Span::raw(LLM_CUE_SEP).width() + Span::raw(cue.locality.as_str()).width()
+            } else {
+                0
+            };
+            // The name is what a narrow popup cuts (with `…`): never the default marker or
+            // the locality after it.
+            let (prefix, name) = match c {
+                crate::llm::BackendRef::Harness { label, .. } => ("Harness  ".to_string(), label),
+                crate::llm::BackendRef::Api { provider, model } => {
+                    (format!("API      {provider} ▸ "), model)
+                }
+            };
+            let room = (width as usize).saturating_sub(2).saturating_sub(
+                Span::raw(prefix.as_str()).width() + Span::raw(marker).width() + tail,
+            );
+            let row = format!("{prefix}{}{marker}", truncate(name, room.max(1)));
+            let mut spans = vec![Span::styled(row, style)];
+            if tail > 0 {
+                spans.push(Span::styled(
+                    LLM_CUE_SEP,
+                    llm_cue_style(i == selected, theme),
+                ));
                 spans.push(locality_span(cue.locality, i == selected, theme));
             }
             ListItem::new(Line::from(spans))
@@ -2518,28 +2541,62 @@ fn llm_cue_style(selected: bool, theme: &Theme) -> Style {
     }
 }
 
-/// The locality word. `remote` is in `urgent` so it stands out from the dim target.
+/// Between a backend and its locality word, in every picker row and the run title.
+const LLM_CUE_SEP: &str = " · ";
+
+/// The locality word. `remote` is in `urgent` so it stands out from the dim target; on the
+/// highlighted row, where every span takes the selection colours, it is bold instead, so it
+/// still stands out there.
 fn locality_span(locality: crate::llm::Locality, selected: bool, theme: &Theme) -> Span<'static> {
     let style = match (selected, locality) {
         (false, crate::llm::Locality::Remote) => Style::default().fg(theme.urgent),
+        (true, crate::llm::Locality::Remote) => {
+            llm_cue_style(selected, theme).add_modifier(Modifier::BOLD)
+        }
         _ => llm_cue_style(selected, theme),
     };
     Span::styled(locality.as_str(), style)
 }
 
-/// ` — provider/model · remote` (or `  — harness <name>`) after a prompt label.
+/// ` — provider/model · remote` (or `  — harness <name>`) after a prompt label, in `room`
+/// columns: a target too long for them is cut with `…`, so the locality always shows.
 fn llm_cue_spans(
     cue: &crate::llm::BackendCue,
     selected: bool,
+    room: usize,
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let dim = llm_cue_style(selected, theme);
-    let mut spans = vec![Span::styled(format!(" — {}", cue.target), dim)];
-    if cue.locality != crate::llm::Locality::Harness {
-        spans.push(Span::styled(" · ", dim));
+    let remote_or_local = cue.locality != crate::llm::Locality::Harness;
+    let fixed = Span::raw(" — ").width()
+        + if remote_or_local {
+            Span::raw(LLM_CUE_SEP).width() + Span::raw(cue.locality.as_str()).width()
+        } else {
+            0
+        };
+    let target = truncate(&cue.target, room.saturating_sub(fixed).max(1));
+    let mut spans = vec![Span::styled(format!(" — {target}"), dim)];
+    if remote_or_local {
+        spans.push(Span::styled(LLM_CUE_SEP, dim));
         spans.push(locality_span(cue.locality, selected, theme));
     }
     spans
+}
+
+/// The run dialog's title in `room` columns: `label — provider/model · remote`, with the
+/// part before the locality cut (`…`) when it doesn't fit, so the locality always shows.
+/// A harness title has no locality word and is simply cut at the end.
+fn fit_run_title(title: &str, room: usize) -> String {
+    if Span::raw(title).width() <= room {
+        return title.to_string();
+    }
+    match clipborg_ipc::split_locality(title) {
+        (head, "") => truncate(head, room),
+        (head, tail) => {
+            let room = room.saturating_sub(Span::raw(tail).width()).max(1);
+            format!("{}{tail}", truncate(head, room))
+        }
+    }
 }
 
 fn llm_mode_label(mode: crate::llm::LlmMode) -> &'static str {
@@ -2659,10 +2716,14 @@ fn draw_llm_run(
     } else {
         *scroll = (*scroll).min(max_scroll);
     }
+    // The state after the title is never what gets cut, and neither is the locality.
+    let room = (popup.width as usize)
+        .saturating_sub(2)
+        .saturating_sub(Span::raw(format!("  — {state} ")).width());
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
-        .title(format!(" {title} — {state} "));
+        .title(format!(" {} — {state} ", fit_run_title(title, room)));
     f.render_widget(block, popup);
     f.render_widget(p.scroll((*scroll, 0)), inner);
 }
@@ -3006,8 +3067,33 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
     if app.rows.is_empty() {
         let state = list_empty_state(&app.filter, db::now(), app.tab());
-        draw_empty_state(f, area, &state, theme);
+        let hint = list_empty_hint(&state, &app.filter, db::now(), app.tab(), &app.tabs);
+        draw_empty_state(f, area, &state, hint.as_deref(), theme);
     }
+}
+
+/// The dimmed line under the empty state. A list that matches nothing says how to widen it
+/// in this front-end's keys: `Esc` clears the search and filters, a digit goes to the tab
+/// that shows everything (if there is one, within the 1-9 the digits reach).
+fn list_empty_hint(
+    state: &clipborg_ipc::empty::EmptyState,
+    filter: &ListFilter,
+    now: i64,
+    tab: &crate::config::ResolvedTab,
+    tabs: &[crate::config::ResolvedTab],
+) -> Option<String> {
+    let searched = active_filter_summary(filter, now, &tab.categories).is_some();
+    let all_tab = tabs
+        .iter()
+        .position(|t| t.categories.is_empty())
+        .filter(|&i| i < 9)
+        .map(|i| (i + 1).to_string());
+    state.hint_with(
+        searched,
+        !tab.categories.is_empty(),
+        Some("Esc"),
+        all_tab.as_deref(),
+    )
 }
 
 /// Which empty state the list is in. There is no "daemon not running" here: the TUI reads the
@@ -3028,11 +3114,15 @@ fn draw_empty_state(
     f: &mut ratatui::Frame,
     area: Rect,
     state: &clipborg_ipc::empty::EmptyState,
+    hint: Option<&str>,
     theme: &Theme,
 ) {
     let mut lines = vec![Line::styled(state.title(), Style::default().fg(theme.fg))];
-    if let Some(hint) = state.hint() {
-        lines.push(Line::styled(hint, Style::default().fg(theme.subtext)));
+    if let Some(hint) = hint {
+        lines.push(Line::styled(
+            hint.to_string(),
+            Style::default().fg(theme.subtext),
+        ));
     }
     let inner = Block::default().borders(Borders::ALL).inner(area);
     let h = (lines.len() as u16).min(inner.height);
@@ -3335,7 +3425,7 @@ fn footer_hint(app: &App) -> String {
         Mode::Filter(_) => "Enter apply · ^u clear · Esc cancel".into(),
         Mode::PinDuration { .. } => "Enter pin · Esc cancel".into(),
         Mode::ConfirmDelete { .. } => "y delete · any other key cancels".into(),
-        Mode::ConfirmLlmSend { .. } => "y send · any other key cancels".into(),
+        Mode::ConfirmLlmSend { .. } => clipborg_ipc::SEND_CONFIRM_KEYS.into(),
         Mode::ConfirmDeleteAll { .. } => "Enter confirm · Esc cancel".into(),
         Mode::BulkDelete => match app.bulk.editing {
             BulkInput::Filter => "Enter apply · Esc cancel".into(),
@@ -3892,10 +3982,10 @@ mod tests {
         });
         println!("{backends}");
         assert!(
-            backends.contains("anthropic ▸ claude-haiku-4-5  (default)  · remote"),
+            backends.contains("anthropic ▸ claude-haiku-4-5 (default) · remote"),
             "{backends}"
         );
-        assert!(backends.contains("ollama ▸ qwen3  · local"), "{backends}");
+        assert!(backends.contains("ollama ▸ qwen3 · local"), "{backends}");
 
         let backend = cfg.effective_backend(&cfg.prompts[0], None, None).unwrap();
         let title = format!("{} — {}", cfg.prompts[0].label, backend.cue().text());
@@ -3925,25 +4015,116 @@ mod tests {
     fn llm_send_asks_only_for_a_secret_leaving_the_machine() {
         let cfg = cue_config();
         let cue = |i: usize| cfg.prompt_cue(&cfg.prompts[i]).unwrap();
-        let q = llm_send_question(&cue(0), Some("gitlab-pat")).unwrap();
+        let q = llm_send_question("Summarize", &cue(0), Some("gitlab-pat")).unwrap();
         println!("{q}");
         assert_eq!(
             q,
             "This clip looks like a credential (gitlab-pat). Send it to \
-             anthropic/claude-haiku-4-5 · remote? (y/N)"
+             anthropic/claude-haiku-4-5 · remote (Summarize)? (y/N)"
         );
         assert!(
-            llm_send_question(&cue(2), Some("gitlab-pat")).is_some(),
+            llm_send_question("Summarize", &cue(2), Some("gitlab-pat")).is_some(),
             "harness asks"
         );
         assert!(
-            llm_send_question(&cue(1), Some("gitlab-pat")).is_none(),
+            llm_send_question("Summarize", &cue(1), Some("gitlab-pat")).is_none(),
             "local doesn't"
         );
         assert!(
-            llm_send_question(&cue(0), None).is_none(),
+            llm_send_question("Summarize", &cue(0), None).is_none(),
             "clean clip doesn't"
         );
+    }
+
+    /// A provider/model too long for the popup: the model is cut with `…`, the locality
+    /// (the part that says the clip leaves the machine) always shows.
+    fn long_model_config() -> crate::llm::LlmConfig {
+        toml::from_str(
+            r#"
+            [[providers]]
+            id = "openrouter"
+            kind = "openai"
+            base_url = "https://openrouter.example/api/v1"
+            api_key = "k"
+            models = ["meta-llama/llama-3.3-70b-instruct-turbo-with-a-very-long-suffix"]
+            [[prompts]]
+            id = "summarize"
+            label = "Summarize"
+            file = "s.md"
+            api = "openrouter"
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_long_model_is_cut_and_the_locality_still_shows() {
+        let cfg = long_model_config();
+        let theme = plain_theme();
+        let prompts: Vec<_> = cfg.prompts.iter().map(|p| (p.clone(), None)).collect();
+        let picker = screen(64, 9, |f| {
+            draw_llm_picker(f, f.area(), &prompts, 0, &cfg, &theme)
+        });
+        println!("{picker}");
+        let row = picker.lines().find(|l| l.contains("Summarize")).unwrap();
+        assert!(row.contains("…"), "{picker}");
+        assert!(row.contains(" · remote"), "{picker}");
+
+        let choices = cfg.backends();
+        let default = choices[0].key();
+        let backends = screen(64, 9, |f| {
+            draw_llm_backend_picker(f, f.area(), &choices, 0, &default, &cfg, &theme)
+        });
+        println!("{backends}");
+        let row = backends.lines().find(|l| l.contains("API")).unwrap();
+        assert!(row.contains("… (default) · remote"), "{backends}");
+
+        let backend = cfg.effective_backend(&cfg.prompts[0], None, None).unwrap();
+        let title = format!("{} — {}", cfg.prompts[0].label, backend.cue().text());
+        let mut scroll = 0;
+        let run = screen(70, 8, |f| {
+            draw_llm_run(
+                f,
+                f.area(),
+                &title,
+                "",
+                &mut scroll,
+                None,
+                None,
+                false,
+                Some("401 unauthorized"),
+                &theme,
+            )
+        });
+        println!("{run}");
+        let top = run.lines().find(|l| l.contains("Summarize")).unwrap();
+        assert!(top.contains("… · remote — run failed"), "{run}");
+        assert!(run.contains("llm failed: 401 unauthorized"), "{run}");
+    }
+
+    #[test]
+    fn the_run_title_keeps_its_locality() {
+        let t = "Summarize — openrouter/some-very-long-model-name · remote";
+        assert_eq!(fit_run_title(t, 200), t);
+        let fitted = fit_run_title(t, 30);
+        assert!(fitted.ends_with("… · remote"), "{fitted}");
+        assert!(fitted.chars().count() <= 30, "{fitted}");
+        // a harness says no locality: cut at the end
+        let h = fit_run_title("Rewrite — harness a-very-long-harness-name", 20);
+        assert!(h.ends_with('…'), "{h}");
+    }
+
+    /// The highlighted row takes the selection colours, so `remote` there is bold instead
+    /// of `urgent`: it still stands out.
+    #[test]
+    fn remote_stays_marked_on_the_selected_row() {
+        let theme = plain_theme();
+        let sel = locality_span(crate::llm::Locality::Remote, true, &theme);
+        assert!(sel.style.add_modifier.contains(Modifier::BOLD));
+        let plain = locality_span(crate::llm::Locality::Remote, false, &theme);
+        assert_eq!(plain.style.fg, Some(theme.urgent));
+        let local = locality_span(crate::llm::Locality::Local, true, &theme);
+        assert!(!local.style.add_modifier.contains(Modifier::BOLD));
     }
 
     fn tab(label: &str, categories: &str) -> crate::config::ResolvedTab {
@@ -3978,7 +4159,7 @@ mod tests {
         };
         assert_eq!(
             list_empty_state(&on_tab, 0, &images).title(),
-            "No clips match the Images tab"
+            "No clips match the images tab"
         );
         let both = ListFilter {
             query: Some("cat".into()),
@@ -3986,7 +4167,7 @@ mod tests {
         };
         assert_eq!(
             list_empty_state(&both, 0, &images).title(),
-            "No clips match \"/cat\" in Images"
+            "No clips match \"/cat\" in images"
         );
     }
 
@@ -3994,13 +4175,55 @@ mod tests {
     fn empty_state_is_centred_in_the_list_pane() {
         let theme = plain_theme();
         let state = list_empty_state(&ListFilter::default(), 0, &tab("All", ""));
-        let s = screen(50, 9, |f| draw_empty_state(f, f.area(), &state, &theme));
+        let s = screen(50, 9, |f| {
+            draw_empty_state(f, f.area(), &state, state.hint(), &theme)
+        });
         println!("{s}");
         let lines: Vec<&str> = s.lines().collect();
         assert!(lines[3].contains("Nothing copied yet"), "{s}");
         assert!(lines[4].contains("copy something"), "{s}");
         let title_col = lines[3].find('N').unwrap();
         assert!(title_col > 10, "not centred:\n{s}");
+    }
+
+    /// No match says how to widen the list, in the TUI's keys: Esc for the search, the digit
+    /// of the tab that shows everything for the tab.
+    #[test]
+    fn no_match_says_how_to_widen_the_list() {
+        let tabs = vec![tab("all", ""), tab("🖼 images", "image,image_path")];
+        let both = ListFilter {
+            query: Some("kittens".into()),
+            category: Some("image,image_path".into()),
+            ..Default::default()
+        };
+        let state = list_empty_state(&both, 0, &tabs[1]);
+        let hint = list_empty_hint(&state, &both, 0, &tabs[1], &tabs);
+        assert_eq!(hint.as_deref(), Some("Esc clears the search · 1 shows all"));
+        let theme = plain_theme();
+        let s = screen(60, 9, |f| {
+            draw_empty_state(f, f.area(), &state, hint.as_deref(), &theme)
+        });
+        println!("{s}");
+        assert!(s.contains("No clips match \"/kittens\" in images"), "{s}");
+        assert!(s.contains("Esc clears the search · 1 shows all"), "{s}");
+        // only a search, on the all tab: nothing to say about tabs
+        let typed = ListFilter {
+            query: Some("kittens".into()),
+            ..Default::default()
+        };
+        let state = list_empty_state(&typed, 0, &tabs[0]);
+        assert_eq!(
+            list_empty_hint(&state, &typed, 0, &tabs[0], &tabs).as_deref(),
+            Some("Esc clears the search")
+        );
+        // a tab with nothing in it, no all tab configured: no step to offer
+        let only = vec![tabs[1].clone()];
+        let on_tab = ListFilter {
+            category: Some("image,image_path".into()),
+            ..Default::default()
+        };
+        let state = list_empty_state(&on_tab, 0, &only[0]);
+        assert_eq!(list_empty_hint(&state, &on_tab, 0, &only[0], &only), None);
     }
 
     fn llm_run(rx: std::sync::mpsc::Receiver<crate::llm::api::Delta>) -> Mode {

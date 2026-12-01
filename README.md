@@ -234,7 +234,8 @@ A run that fails keeps its dialog open with the error at the top in the urgent c
 The same error stays in the status line, also in the urgent colour, until the next key.
 
 An empty list says why: `Nothing copied yet`, or `No clips match …` naming the search,
-filter and tab in force. The TUI reads the database directly, so it needs no daemon to
+filter and tab in force, with how to widen it (`Esc clears the search · 1 shows all`). The
+TUI reads the database directly, so it needs no daemon to
 show history and has no "daemon not running" state.
 
 ## Config
@@ -406,10 +407,11 @@ it (a CLI agent usually calls a remote API), so it is labelled `harness`, not `l
 
 **Credential confirm.** Sending a clip that matches a built-in credential pattern (checked
 whatever `skip_secrets` says) to a `remote` or `harness` backend asks first:
-`This clip looks like a credential (<rule>). Send it to <backend>? (y/N)`. Only `y` sends;
-any other key cancels. A `local` backend doesn't ask. The GUI popup and the QuickShell
-dialog show the same cue and ask the same question, naming the prompt too:
-`… Send it to <backend> (<prompt>)?`. They also ask when the clip couldn't be checked.
+`This clip looks like a credential (<rule>). Send it to <backend> (<prompt>)? (y/N)`, over
+`y send · any other key cancels`. A `local` backend doesn't ask. The GUI popup and the
+QuickShell dialog show the same cue and ask the same question in the same words; they also
+ask when the clip couldn't be checked. A row too narrow for a long `provider/model` cuts the
+model with `…`; the `· remote` / `· local` after it always shows.
 
 Database: `~/.local/share/clipborg/db.sqlite3`. Images:
 `~/.local/share/clipborg/images/`.
@@ -458,8 +460,9 @@ Worth knowing before you run a clipboard manager at all:
   prompt.
 - **Previews load nothing from the network unless you opt in.** Rendering a copied
   `![](https://tracker/pixel.gif)` would tell its host what you copied, so both GUIs show
-  remote images as links, with a dim `remote content off` line on URL and remote-image
-  previews so the option can be found. `[remote] preview_images = "ask"` (or `"on"`) lets the **daemon**
+  remote images as links, with a dim line naming the key to set (`set [remote]
+  preview_images = "ask" for remote images`) on URL and remote-image previews so the option
+  can be found. `[remote] preview_images = "ask"` (or `"on"`) lets the **daemon**
   fetch them — the GUIs never do — under fixed rules: never for a clip that looks like a
   credential, http(s) only, no `user:pass@` or token-bearing URLs, no localhost / private /
   link-local / `.local` addresses (checked on every resolved address and every redirect)

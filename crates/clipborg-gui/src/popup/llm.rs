@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex};
 use clipborg_ipc::client::{Client, Closer};
 use clipborg_ipc::{
     EntryReq, InspectResp, LlmBackend, LlmBackendKind, LlmBackendsResp, LlmFrame, LlmInsertResp,
-    LlmPrompt, LlmPromptsResp, LlmReq, LlmResp, OkResp, Request, cue_text,
+    LlmPrompt, LlmPromptsResp, LlmReq, LlmResp, OkResp, Request, SEND_CONFIRM_KEYS, cue_text,
+    send_confirm_ask, send_confirm_reason, split_locality,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -843,14 +844,19 @@ impl Popup {
                     .map(|(i, p)| {
                         let sel = i == self.llm.index;
                         let ok = p.is_available();
+                        // `label — provider/model` is what a long name cuts (with `…`); the
+                        // ` · remote` after it never shrinks, so the locality always shows.
+                        let (head, tail) = p.display_parts();
                         row("llm-prompt", i, sel, cx)
                             .flex()
                             .flex_col()
                             .child(
                                 div()
-                                    .truncate()
+                                    .flex()
+                                    .min_w_0()
                                     .text_color(if ok && sel { fg } else { sub })
-                                    .child(p.display()),
+                                    .child(div().min_w_0().truncate().child(head))
+                                    .child(div().flex_none().child(tail)),
                             )
                             .children(p.reason.clone().filter(|_| !ok).map(|r| {
                                 div()
@@ -892,15 +898,17 @@ impl Popup {
                             LlmBackendKind::Unknown => "?",
                         };
                         let default = if b.key == self.llm.backend_default {
-                            "  (default)"
+                            " (default)"
                         } else {
                             ""
                         };
                         // A harness row already says "Harness"; an api row says where it is.
                         let place = match b.locality.as_deref() {
-                            Some(l) if b.kind != LlmBackendKind::Harness => format!("  ·  {l}"),
+                            Some(l) if b.kind != LlmBackendKind::Harness => format!(" · {l}"),
                             _ => String::new(),
                         };
+                        // The name is what a long one cuts (with `…`), never the marker or
+                        // the locality after it.
                         row("llm-backend", i, sel, cx)
                             .flex()
                             .gap(px(8.))
@@ -908,8 +916,10 @@ impl Popup {
                             .child(div().w(px(70.)).flex_none().text_color(sub).child(kind))
                             .child(
                                 div()
-                                    .truncate()
-                                    .child(format!("{}{default}{place}", b.label)),
+                                    .flex()
+                                    .min_w_0()
+                                    .child(div().min_w_0().truncate().child(b.label.clone()))
+                                    .child(div().flex_none().child(format!("{default}{place}"))),
                             )
                     })
                     .collect();
@@ -939,18 +949,18 @@ impl Popup {
                             div()
                                 .text_color(urgent)
                                 .font_weight(FontWeight::BOLD)
-                                .child(format!("This clip {}.", p.reason)),
+                                .child(send_confirm_reason(&p.reason)),
                         )
                         .child(
                             div()
                                 .text_color(fg)
-                                .child(format!("Send it to  {target}  ({})?", p.prompt.label)),
+                                .child(send_confirm_ask(&target, &p.prompt.label)),
                         )
                         .child(
                             div()
                                 .text_size(small)
                                 .text_color(sub)
-                                .child("y send  ·  any other key cancels"),
+                                .child(SEND_CONFIRM_KEYS),
                         )
                         .into_any_element(),
                 )
@@ -990,14 +1000,17 @@ impl Popup {
                                 .justify_between()
                                 .gap(px(12.))
                                 .text_size(small)
-                                .child(
+                                .child({
+                                    // A long model is cut (`…`), the ` · remote` kept whole.
+                                    let (head, tail) = split_locality(&run.label);
                                     div()
+                                        .flex()
                                         .min_w_0()
-                                        .truncate()
                                         .text_color(accent)
                                         .font_weight(FontWeight::BOLD)
-                                        .child(run.label.clone()),
-                                )
+                                        .child(div().min_w_0().truncate().child(head.to_string()))
+                                        .child(div().flex_none().child(tail.to_string()))
+                                })
                                 .child(
                                     div()
                                         .flex_none()

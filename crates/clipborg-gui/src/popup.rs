@@ -327,6 +327,10 @@ pub struct Popup {
     /// `empty::LOADING_DELAY_MS` have passed since opening: a first answer still missing now
     /// is slow enough to say "Loading…" without it flashing on every open.
     loading_shown: bool,
+    /// When "Loading…" actually went up (the first answer was still missing at the delay).
+    /// It then stays at least `empty::LOADING_MIN_MS`, so a reply landing just after the
+    /// delay doesn't flash it for one frame.
+    loading_shown_at: Option<Instant>,
     shell_scroll: ScrollHandle,
     pending_shell: Option<PendingShell>,
     editor: Option<EditView>,
@@ -454,6 +458,7 @@ impl Popup {
             answered: false,
             list_failed: false,
             loading_shown: false,
+            loading_shown_at: None,
             shell_scroll: ScrollHandle::new(),
             pending_shell: None,
             editor: None,
@@ -486,10 +491,21 @@ impl Popup {
             cx.background_executor()
                 .timer(Duration::from_millis(empty::LOADING_DELAY_MS))
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let shown = this.update(cx, |this, cx| {
                 this.loading_shown = true;
+                if !this.answered && !this.daemon_down {
+                    this.loading_shown_at = Some(Instant::now());
+                }
                 cx.notify();
+                this.loading_shown_at.is_some()
             });
+            // Redraw once the minimum is up, so a held "Loading…" gives way to the answer.
+            if shown.unwrap_or(false) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(empty::LOADING_MIN_MS))
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
         })
         .detach();
         this.watch_files(cx);
@@ -664,9 +680,15 @@ impl Popup {
                         done(this, v, cx)
                     }
                     Err(e) => {
-                        this.daemon_down |=
-                            failure_marks_down(client::is_unreachable(&e), seq, this.query_seq);
-                        this.status = Some(format!("{e:#}").into());
+                        let unreachable = client::is_unreachable(&e);
+                        this.daemon_down |= failure_marks_down(unreachable, seq, this.query_seq);
+                        this.status = failure_status(
+                            this.daemon_down,
+                            unreachable,
+                            seq.is_some(),
+                            format!("{e:#}"),
+                        )
+                        .map(Into::into);
                         failed(this, &e);
                     }
                 }
@@ -2848,6 +2870,19 @@ fn failure_marks_down(unreachable: bool, seq: Option<u64>, query_seq: u64) -> bo
     unreachable && seq.is_none_or(|s| s == query_seq)
 }
 
+/// The status line after a failed request: the error, except a list/registers query's
+/// (`list_query`) connect error while the list already says "clipborg daemon not running" —
+/// the same news twice, the raw one louder. Any other request (an action, a prompt fetch, a
+/// save) keeps its error: the user asked for it, and an overlay may hide the list.
+fn failure_status(
+    daemon_down: bool,
+    unreachable: bool,
+    list_query: bool,
+    error: String,
+) -> Option<String> {
+    (!(daemon_down && unreachable && list_query)).then_some(error)
+}
+
 /// A down daemon always gets its state. Otherwise: nothing to say before the first answer
 /// (then "Loading…"), and nothing after a daemon's error reply: the status line has the
 /// error, and "Nothing copied yet" under it would be a guess.
@@ -2873,7 +2908,7 @@ fn list_gate(
 }
 
 /// An empty-state message, centred in the list pane: the title, and the hint dimmed below.
-fn render_placeholder(t: &Tokens, title: String, hint: Option<&'static str>) -> impl IntoElement {
+fn render_placeholder(t: &Tokens, title: String, hint: Option<String>) -> impl IntoElement {
     div()
         .size_full()
         .flex()
@@ -2885,7 +2920,9 @@ fn render_placeholder(t: &Tokens, title: String, hint: Option<&'static str>) -> 
         .text_center()
         .child(div().text_color(hsla(t.fg)).child(title))
         .children(hint.map(|h| {
+            // Full width so a long hint (the daemon one) wraps in the narrow popup.
             div()
+                .w_full()
                 .text_size(px(hint_size(t.font_size)))
                 .text_color(hsla(t.subtext))
                 .child(h)
@@ -2895,9 +2932,14 @@ fn render_placeholder(t: &Tokens, title: String, hint: Option<&'static str>) -> 
 impl Popup {
     /// What the list pane shows instead of rows, if anything. Before the first answer an
     /// empty list means "not asked yet": blank, then "Loading…" once the delay has passed.
-    fn list_placeholder(&self, cx: &App) -> Option<(String, Option<&'static str>)> {
+    fn list_placeholder(&self, cx: &App) -> Option<(String, Option<String>)> {
+        // A "Loading…" still inside its minimum counts as not answered yet.
+        let held = empty::loading_held(
+            self.loading_shown_at
+                .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64),
+        );
         match list_gate(
-            self.answered,
+            self.answered && !held,
             self.loading_shown,
             self.daemon_down,
             self.list_failed,
@@ -2906,9 +2948,15 @@ impl Popup {
             ListGate::Loading => Some((empty::LOADING.to_string(), None)),
             ListGate::EmptyState => {
                 let search = self.input.read(cx).value().to_string();
+                let on_tab = !self.model.tab().categories.is_empty();
                 self.model
                     .empty_state(&search, self.daemon_down)
-                    .map(|s: EmptyState| (s.title(), s.hint()))
+                    .map(|s: EmptyState| {
+                        // No key clears the search box (it is plain text); Alt+1 is `all`.
+                        let hint =
+                            s.hint_with(!search.trim().is_empty(), on_tab, None, Some("Alt+1"));
+                        (s.title(), hint)
+                    })
             }
         }
     }
@@ -3819,7 +3867,7 @@ fn clip_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that brings in gpui's own `test` macro.
-    use super::{ListGate, failure_marks_down, list_gate};
+    use super::{ListGate, failure_marks_down, failure_status, list_gate};
 
     #[test]
     fn a_down_daemon_always_gets_its_state() {
@@ -3843,6 +3891,31 @@ mod tests {
     fn a_daemon_error_reply_shows_no_empty_state() {
         assert_eq!(list_gate(true, true, false, true), ListGate::List);
         assert_eq!(list_gate(true, true, false, false), ListGate::EmptyState);
+    }
+
+    /// While the list says "clipborg daemon not running", a list query's raw connect error is
+    /// not repeated in the status line; any other failure still is.
+    #[test]
+    fn a_down_daemon_is_said_once() {
+        assert_eq!(failure_status(true, true, true, "connect".into()), None);
+        assert_eq!(
+            failure_status(false, true, true, "connect".into()).as_deref(),
+            Some("connect")
+        );
+        assert_eq!(
+            failure_status(true, false, true, "bad request".into()).as_deref(),
+            Some("bad request")
+        );
+    }
+
+    /// An action the user asked for (pin, a prompt fetch, save-as-clip) never fails silently:
+    /// its connect error shows even while the daemon is already marked down.
+    #[test]
+    fn a_failed_action_still_says_so_while_the_daemon_is_down() {
+        assert_eq!(
+            failure_status(true, true, false, "connect".into()).as_deref(),
+            Some("connect")
+        );
     }
 
     /// A query sent while the daemon was down can fail after a newer one got through: that

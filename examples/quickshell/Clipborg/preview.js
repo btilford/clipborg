@@ -510,16 +510,20 @@ function modeKey(e) {
     return pageUrl(e) ? "page_thumbnails" : "preview_images";
 }
 
-// The dim line that says remote content exists but [remote] keeps it off. Same words as the
-// GPUI popup's `preview::REMOTE_OFF_HINT`.
-var REMOTE_OFF_HINT = "remote content off · [remote] in config.toml";
+// The dim line that says remote content exists but [remote] keeps it off: the key to set
+// first (an elided line keeps the part to act on), then the noun Ctrl+I's "… are off" uses.
+// Same words as the GPUI popup's `preview::PAGE_OFF_HINT` / `IMAGES_OFF_HINT`.
+var PAGE_OFF_HINT = "set [remote] page_thumbnails = \"ask\" for page previews";
+var IMAGES_OFF_HINT = "set [remote] preview_images = \"ask\" for remote images";
 
-// REMOTE_OFF_HINT when the clip has remote content to show (a URL clip's page card, or
-// `images` remote images) and `mode`, the one modeKey picks for it (the one Ctrl+I / :fetch
-// checks), is off. "" in ask / on (their own line says how to load it) and for clips with
-// nothing remote. Same rule as the GPUI popup's `preview::remote_off_hint`.
+// PAGE_OFF_HINT (a URL clip's page card) or IMAGES_OFF_HINT (`images` remote images) when
+// `mode`, the one modeKey picks for the clip (the one Ctrl+I / :fetch checks), is off. "" in
+// ask / on (their own line says how to load it) and for clips with nothing remote. Same rule
+// as the GPUI popup's `preview::remote_off_hint`.
 function remoteOffHint(mode, page, images) {
-    return mode !== "ask" && mode !== "on" && (page || images > 0) ? REMOTE_OFF_HINT : "";
+    if (mode === "ask" || mode === "on" || !(page || images > 0))
+        return "";
+    return page ? PAGE_OFF_HINT : IMAGES_OFF_HINT;
 }
 
 // The line over a URL clip while it has no thumbnail. "" = nothing to say.

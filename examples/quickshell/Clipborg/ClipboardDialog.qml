@@ -1005,6 +1005,7 @@ PanelWindow {
         // Not asked yet: blank, then "Loading…", never a stale "Nothing copied yet".
         answered = false;
         loadingShown = false;
+        loadingHold.stop();
         treeMode = false;
         collapsed = ({});
         bulkMode = false;
@@ -1065,19 +1066,43 @@ PanelWindow {
         // empty::LOADING_DELAY_MS: a fast answer never flashes "Loading…"
         interval: 150
         running: root.visible && !root.answered && !root.daemonDown
-        onTriggered: root.loadingShown = true
+        onTriggered: {
+            root.loadingShown = true;
+            loadingHold.restart();
+        }
+    }
+    Timer {
+        // empty::LOADING_MIN_MS: once up, "Loading…" stays this long, so an answer that lands
+        // just after the delay doesn't flash it for one frame.
+        id: loadingHold
+        interval: 300
+    }
+    // empty::tab_name's job, by a different rule: the name starts at the first ASCII digit or
+    // cased letter (lower and upper case differ), then trim and lower-case, every word kept.
+    // Rust starts at any alphanumeric, which Qt's JS engine can't test (no working \p{L}).
+    // The two rules match on this dialog's tab labels, a fixed, hardcoded list (`tabs`); they
+    // do not match on every possible input (a caseless script, non-ASCII digits).
+    // Iterating the string walks code points, as Rust's chars() does.
+    function tabName(label) {
+        const cs = Array.from(label);
+        let i = 0;
+        while (i < cs.length && !(/[0-9]/.test(cs[i]) || cs[i].toLowerCase() !== cs[i].toUpperCase()))
+            i++;
+        return cs.slice(i).join("").trim().toLowerCase();
     }
     // { title, hint } for the list pane, or null to show the rows.
     readonly property var emptyState: {
         if (root.daemonDown)
-            return { title: "clipborg daemon not running", hint: "start it: systemctl --user start clipborg.service  (or run: clipborg daemon)" };
+            return { title: "clipborg daemon not running", hint: "run clipborg daemon (or: systemctl --user start clipborg)" };
+        if (root.loadingShown && loadingHold.running)
+            return { title: "Loading…", hint: "" };
         if (root.results.length > 0)
             return null;
         if (!root.answered)
             return root.loadingShown ? { title: "Loading…", hint: "" } : null;
         const q = root.query.trim();
-        // "🖼 images" -> "images", as the GPUI popup names it
-        const t = root.tab.categories !== "" ? root.tab.label.split(" ").pop() : "";
+        // "🖼 images" -> "images": empty::describe_filter's one casing, lower case, no icon
+        const t = root.tab.categories !== "" ? root.tabName(root.tab.label) : "";
         let f = "";
         if (q && t)
             f = "\"" + q + "\" in " + t;
@@ -1085,8 +1110,15 @@ PanelWindow {
             f = "\"" + q + "\"";
         else if (t)
             f = "the " + t + " tab";
+        // empty::no_match_hint, in this dialog's keys: no key clears the search box (it is
+        // plain text), Alt+1 is the `all` tab.
+        const widen = [];
+        if (q)
+            widen.push("clear the search box");
+        if (t)
+            widen.push("Alt+1 shows all");
         if (f)
-            return { title: "No clips match " + f, hint: "" };
+            return { title: "No clips match " + f, hint: widen.join(" · ") };
         if (root.tab.registers)
             return { title: "No live nvim registers", hint: "is nvim running?" };
         return { title: "Nothing copied yet", hint: "copy something and it shows up here" };
@@ -1703,6 +1735,12 @@ PanelWindow {
     // or "harness <name>". `backend` is an `llm_backends` row (an override) or null for the
     // prompt's own; "" when an older daemon sent no `backend`/`locality`.
     function llmCue(p, backend) {
+        const c = root.llmCueParts(p, backend);
+        return c ? c.target + c.tail : "";
+    }
+    // llmCue in two parts (clipborg_ipc::cue_parts): the target, which a narrow row may cut
+    // with "…", and the " · locality" tail, which must always show. null with no cue.
+    function llmCueParts(p, backend) {
         let target = "", locality = "";
         if (backend) {
             target = backend.kind === "harness" ? "harness " + backend.label : backend.key;
@@ -1712,8 +1750,8 @@ PanelWindow {
             locality = p.locality || "";
         }
         if (!target)
-            return "";
-        return (locality && locality !== "harness") ? target + " · " + locality : target;
+            return null;
+        return { target: target, tail: (locality && locality !== "harness") ? " · " + locality : "" };
     }
     function llmPrompt(promptId) {
         return root.llmList.find(x => x.id === promptId) || null;
@@ -3753,7 +3791,8 @@ PanelWindow {
             Text {
                 width: parent.width
                 wrapMode: Text.WordWrap
-                text: root.llmConfirm ? "This clip " + root.llmConfirm.reason + ". Send it to " + (root.llmConfirm.target || "its backend") + " (" + root.llmConfirm.label + ")?" : ""
+                // clipborg_ipc::send_confirm_reason + send_confirm_ask: the TUI and GPUI words
+                text: root.llmConfirm ? "This clip " + root.llmConfirm.reason + ". Send it to " + (root.llmConfirm.target || "its backend") + " (" + root.llmConfirm.label + ")? (y/N)" : ""
                 color: theme.fg
                 font.family: theme.fontUi
                 font.pixelSize: theme.fontSize
@@ -3761,7 +3800,8 @@ PanelWindow {
             DimMono {
                 theme: root.theme
                 width: parent.width
-                text: "y sends  ·  any other key cancels"
+                // clipborg_ipc::SEND_CONFIRM_KEYS
+                text: "y send · any other key cancels"
             }
         }
     }
@@ -4024,15 +4064,29 @@ PanelWindow {
                         anchors.right: parent.right
                         anchors.rightMargin: 8
                         spacing: 1
-                        Text {
+                        // Where Enter sends the clip, so it is never a surprise. A long
+                        // provider/model is cut ("…"); the " · remote" after it never is.
+                        Item {
+                            readonly property var cue: unavailable ? null : root.llmCueParts(modelData, null)
                             width: parent.width
-                            elide: Text.ElideRight
-                            // Where Enter sends the clip, so it is never a surprise.
-                            text: modelData.label + (!unavailable && root.llmCue(modelData, null) ? " — " + root.llmCue(modelData, null) : "")
-                            // Greyed label so a misconfigured prompt reads as inactive.
-                            color: unavailable ? theme.subtext : theme.fg
-                            font.family: theme.fontUi
-                            font.pixelSize: theme.fontSize - 1
+                            height: promptHead.implicitHeight
+                            Text {
+                                id: promptHead
+                                width: Math.min(implicitWidth, parent.width - promptTail.implicitWidth)
+                                elide: Text.ElideRight
+                                text: modelData.label + (parent.cue ? " — " + parent.cue.target : "")
+                                // Greyed label so a misconfigured prompt reads as inactive.
+                                color: unavailable ? theme.subtext : theme.fg
+                                font.family: theme.fontUi
+                                font.pixelSize: theme.fontSize - 1
+                            }
+                            Text {
+                                id: promptTail
+                                anchors.left: promptHead.right
+                                text: parent.cue ? parent.cue.tail : ""
+                                color: promptHead.color
+                                font: promptHead.font
+                            }
                         }
                         Text {
                             width: parent.width
@@ -4102,15 +4156,25 @@ PanelWindow {
                     height: 28
                     radius: 4
                     color: current ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.25) : "transparent"
+                    // The kind prefix is what carries the hierarchy the flat list gives up: a
+                    // harness, or a provider's model. An api row also says whether it leaves
+                    // the machine. A long name is cut ("…"), never the marker or locality.
                     BodyText {
+                        id: backendHead
                         theme: root.theme
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 8
-                        // The kind prefix is what carries the hierarchy the flat
-                        // list gives up: a harness, or a provider's model.
-                        // An api row also says whether it leaves the machine.
-                        text: (modelData.kind === "api" ? "API      " : "Harness  ") + modelData.label + (modelData.key === root.llmBackendDefault ? "  (default)" : "") + (modelData.kind === "api" && modelData.locality ? "  ·  " + modelData.locality : "")
+                        width: Math.min(implicitWidth, parent.width - 16 - backendTail.implicitWidth)
+                        elide: Text.ElideRight
+                        text: (modelData.kind === "api" ? "API      " : "Harness  ") + modelData.label
+                    }
+                    BodyText {
+                        id: backendTail
+                        theme: root.theme
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: backendHead.right
+                        text: (modelData.key === root.llmBackendDefault ? " (default)" : "") + (modelData.kind === "api" && modelData.locality ? " · " + modelData.locality : "")
                     }
                     MouseArea {
                         anchors.fill: parent
