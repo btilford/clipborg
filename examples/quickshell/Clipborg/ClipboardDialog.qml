@@ -1002,6 +1002,9 @@ PanelWindow {
         query = "";
         input.text = "";
         results = [];
+        // Not asked yet: blank, then "Loading…", never a stale "Nothing copied yet".
+        answered = false;
+        loadingShown = false;
         treeMode = false;
         collapsed = ({});
         bulkMode = false;
@@ -1049,6 +1052,46 @@ PanelWindow {
     // correlates them; "get" descriptors carry the requested id for stale-drop below.
     property var reqQueue: []
 
+    // ---- empty states ----
+    // The wording is duplicated from crates/clipborg-ipc/src/empty.rs (QML links no Rust),
+    // which the TUI and the GPUI popup share. Change one, change the other.
+    // `daemonDown`: the list socket errored (the daemon is gone or never started); cleared
+    // when a respawned socket connects. `answered`: a list/registers reply arrived since the
+    // dialog was shown, so an empty list is really empty rather than not asked yet.
+    property bool daemonDown: false
+    property bool answered: false
+    property bool loadingShown: false
+    Timer {
+        // empty::LOADING_DELAY_MS: a fast answer never flashes "Loading…"
+        interval: 150
+        running: root.visible && !root.answered && !root.daemonDown
+        onTriggered: root.loadingShown = true
+    }
+    // { title, hint } for the list pane, or null to show the rows.
+    readonly property var emptyState: {
+        if (root.daemonDown)
+            return { title: "clipborg daemon not running", hint: "start it: systemctl --user start clipborg.service  (or run: clipborg daemon)" };
+        if (root.results.length > 0)
+            return null;
+        if (!root.answered)
+            return root.loadingShown ? { title: "Loading…", hint: "" } : null;
+        const q = root.query.trim();
+        // "🖼 images" -> "images", as the GPUI popup names it
+        const t = root.tab.categories !== "" ? root.tab.label.split(" ").pop() : "";
+        let f = "";
+        if (q && t)
+            f = "\"" + q + "\" in " + t;
+        else if (q)
+            f = "\"" + q + "\"";
+        else if (t)
+            f = "the " + t + " tab";
+        if (f)
+            return { title: "No clips match " + f, hint: "" };
+        if (root.tab.registers)
+            return { title: "No live nvim registers", hint: "is nvim running?" };
+        return { title: "Nothing copied yet", hint: "copy something and it shows up here" };
+    }
+
     Timer {
         id: debounce
         interval: 120
@@ -1085,6 +1128,13 @@ PanelWindow {
             connected: true
             onError: error => {
                 console.log("clipborg: ipc socket error (is the daemon running?)", error);
+                // Say so in the list, not only in the log. What it showed is stale now, and
+                // after the reconnect it is "not asked yet" again rather than empty.
+                root.daemonDown = true;
+                root.answered = false;
+                root.clipData = [];
+                root.registerData = [];
+                root.rebuild();
                 // in-flight responses will never arrive; their descriptors would
                 // mis-correlate every reply after the respawn
                 root.reqQueue = [];
@@ -1092,6 +1142,7 @@ PanelWindow {
             }
             onConnectedChanged: {
                 if (connected) {
+                    root.daemonDown = false;
                     // Capabilities first: the answer decides which affordances exist at all.
                     // Deferred: on the first connect this fires while the Loader is still
                     // building the Socket, so `root.socket` is unset and `sendReq` would drop
@@ -1126,9 +1177,11 @@ PanelWindow {
                     root.remote = msg.remote || {};
                     root.daemonTerminal = msg.terminal || "";
                 } else if (desc.kind === "list") {
+                    root.answered = true;
                     root.clipData = msg.entries || [];
                     root.rebuild();
                 } else if (desc.kind === "registers") {
+                    root.answered = true;
                     root.registerData = msg.registers || [];
                     root.rebuild();
                 } else if (desc.kind === "get") {
@@ -2825,6 +2878,33 @@ PanelWindow {
                     clip: true
                     model: root.results
                     currentIndex: 0
+                    // The empty state (`root.emptyState`), centred over the list. Parented to the
+                    // ListView itself, not its scrolling content, and not a Row sibling, which
+                    // would take width of its own.
+                    Column {
+                        parent: list
+                        anchors.centerIn: parent
+                        width: parent.width - 2 * theme.pad
+                        spacing: 4
+                        visible: root.emptyState !== null
+                        Text {
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            text: root.emptyState ? root.emptyState.title : ""
+                            color: theme.fg
+                            font.family: theme.fontMono
+                            font.pixelSize: theme.fontSize
+                        }
+                        DimMono {
+                            theme: root.theme
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            text: root.emptyState ? root.emptyState.hint : ""
+                            visible: text !== ""
+                        }
+                    }
                     // One highlight instance, owned by the ListView. A `highlightEffect`
                     // belongs here and nowhere else — putting an effect in the delegate
                     // builds a render node per row, so every scroll step pays for effects
