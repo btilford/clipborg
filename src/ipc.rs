@@ -61,16 +61,46 @@ pub fn socket_path() -> PathBuf {
     clipborg_ipc::socket_path()
 }
 
-/// Bind and serve forever. Meant to run on its own thread; a bind failure
-/// (e.g. another daemon already holds the socket) is reported but not fatal
-/// to the caller — the clipboard-capture loop works fine without this.
-pub fn serve(db_path: &Path, config: &Config, subs: Subscribers) -> Result<()> {
-    let path = socket_path();
-    let _ = std::fs::remove_file(&path); // best-effort: clear a stale socket from a crashed daemon
-    let listener = UnixListener::bind(&path)
+/// Another daemon answers on the socket. The caller must not start a second capture loop.
+#[derive(Debug)]
+pub struct AlreadyRunning(pub PathBuf);
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a clipborg daemon is already running (it answers on {})",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// Claim the socket at [`socket_path`]. See [`bind_at`].
+pub fn bind() -> Result<UnixListener> {
+    bind_at(&socket_path())
+}
+
+/// Bind the ipc socket at `path`. If a daemon already answers there this fails with
+/// [`AlreadyRunning`] and leaves its socket alone; only a socket nobody answers on (a
+/// crashed daemon's) is removed first.
+///
+/// Two daemons started in the same instant can both see no answer; the check only rules out
+/// the case that matters in practice, a second start while one is running.
+pub fn bind_at(path: &Path) -> Result<UnixListener> {
+    if UnixStream::connect(path).is_ok() {
+        return Err(AlreadyRunning(path.to_path_buf()).into());
+    }
+    let _ = std::fs::remove_file(path); // a stale socket from a crashed daemon
+    let listener = UnixListener::bind(path)
         .with_context(|| format!("binding ipc socket at {}", path.display()))?;
     debug!(path = %path.display(), "ipc socket listening");
+    Ok(listener)
+}
 
+/// Serve on a listener from [`bind`] forever. Meant to run on its own thread.
+pub fn serve(listener: UnixListener, db_path: &Path, config: &Config, subs: Subscribers) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
         let db_path = db_path.to_path_buf();
@@ -78,7 +108,6 @@ pub fn serve(db_path: &Path, config: &Config, subs: Subscribers) -> Result<()> {
         let subs = subs.clone();
         std::thread::spawn(move || handle_conn(stream, &db_path, &config, &subs));
     }
-    Ok(())
 }
 
 fn handle_conn(mut stream: UnixStream, db_path: &Path, config: &Config, subs: &Subscribers) {
@@ -824,6 +853,33 @@ mod tests {
             };
             db::insert_or_merge(&conn, &e, 5).unwrap();
         }
+    }
+
+    /// A second daemon must not take over the socket of a live one: it would wipe the
+    /// first one's session pins and both would capture.
+    #[test]
+    fn a_second_bind_is_refused_while_the_first_daemon_answers() {
+        let scratch = ScratchDb::new("second-bind");
+        let sock = scratch.0.join("clipborg.sock");
+        let first = bind_at(&sock).unwrap();
+
+        let err = bind_at(&sock).unwrap_err();
+        assert!(format!("{err:#}").contains("already running"), "{err:#}");
+        // the first daemon's socket is still there and still accepts
+        let _client = UnixStream::connect(&sock).unwrap();
+        assert!(first.accept().is_ok());
+    }
+
+    /// A socket file nobody listens on is what a crashed daemon leaves behind: reclaim it.
+    #[test]
+    fn a_stale_socket_is_reclaimed() {
+        let scratch = ScratchDb::new("stale-bind");
+        let sock = scratch.0.join("clipborg.sock");
+        drop(UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists(), "a dropped listener leaves its socket file");
+
+        let _listener = bind_at(&sock).unwrap();
+        assert!(UnixStream::connect(&sock).is_ok());
     }
 
     /// The GUI's "all" tab sends `category: ""`. Listing with it shows everything; a bulk
