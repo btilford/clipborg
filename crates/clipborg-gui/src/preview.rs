@@ -272,6 +272,35 @@ fn images(n: usize) -> String {
     }
 }
 
+/// The dim line that says remote content exists but `[remote]` keeps it off. Same words as the
+/// QML dialog's `REMOTE_OFF_HINT` (`preview.js`).
+pub const REMOTE_OFF_HINT: &str = "remote content off · [remote] in config.toml";
+
+/// [`REMOTE_OFF_HINT`] when the clip has remote content to show — a URL clip (`page`, its page
+/// card) or Markdown holding `images` remote images — and `mode`, the one `remote::mode_key`
+/// picks for that clip (the same one Ctrl-I / `:fetch` checks), is `off`. `None` in `ask` / `on`
+/// (their own line says how to load it) and for clips with nothing remote. Same rule as the QML
+/// dialog's `remoteOffHint`.
+pub fn remote_off_hint(
+    mode: clipborg_ipc::RemoteMode,
+    page: bool,
+    images: usize,
+) -> Option<&'static str> {
+    (mode == clipborg_ipc::RemoteMode::Off && (page || images > 0)).then_some(REMOTE_OFF_HINT)
+}
+
+/// [`remote_off_hint`] for a previewed clip under the daemon's `config`: the mode is the one
+/// `remote::mode_key` picks, exactly as Ctrl-I / `:fetch` does.
+pub fn entry_remote_off_hint(e: &Entry, config: &clipborg_ipc::ConfigResp) -> Option<&'static str> {
+    remote_off_hint(
+        config.remote_mode(clipborg_ipc::remote::mode_key(e)),
+        clipborg_ipc::remote::page_url(e).is_some(),
+        e.content
+            .as_deref()
+            .map_or(0, |t| clipborg_ipc::remote::image_urls(t).len()),
+    )
+}
+
 /// The line over a Markdown preview that holds remote images: what there is, and how to load
 /// it. `None` when there is nothing to say (no images, `off`, or all of them shown). Same
 /// words as the QML dialog's `remoteHint` (`preview.js`).
@@ -970,6 +999,72 @@ mod tests {
             d("\u{E000}0\u{E001} ![a](http://h/a.png)"),
             "0 ![a](file:///data/remote/4/aa.png)"
         );
+    }
+
+    #[test]
+    fn remote_off_hint_by_clip_and_mode() {
+        use clipborg_ipc::RemoteMode::*;
+        // (mode, URL clip, remote images) → hint shown
+        for (mode, page, images, shown) in [
+            // off: only clips that have something remote
+            (Off, true, 0, true),
+            (Off, false, 2, true),
+            (Off, false, 0, false),
+            // ask / on: their own line says how to load it
+            (Ask, true, 0, false),
+            (Ask, false, 2, false),
+            (On, true, 0, false),
+            (On, false, 2, false),
+        ] {
+            assert_eq!(
+                remote_off_hint(mode, page, images),
+                shown.then_some(REMOTE_OFF_HINT),
+                "{mode:?} page={page} images={images}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_off_hint_follows_the_fetch_mode_key() {
+        use clipborg_ipc::ConfigResp;
+        let clip = |content: &str| Entry {
+            kind: "text".into(),
+            content: Some(content.into()),
+            ..Default::default()
+        };
+        // only `off_key` is off; the other mode is `ask`
+        let config = |off_key: &str| {
+            let mode = |k: &str| if k == off_key { "off" } else { "ask" };
+            ConfigResp {
+                remote: serde_json::json!({
+                    "preview_images": mode("preview_images"),
+                    "page_thumbnails": mode("page_thumbnails"),
+                    "media": mode("media"),
+                }),
+                ..Default::default()
+            }
+        };
+        let url = Entry {
+            category: "url".into(),
+            ..clip("https://example.org/page")
+        };
+        let md = clip("# t\n\n![a](https://example.org/a.png)");
+        let plain = clip("just words");
+        // the mode Ctrl-I / `:fetch` checks decides, so the hint and the key always agree
+        let hint = entry_remote_off_hint;
+        assert_eq!(
+            hint(&url, &config("page_thumbnails")),
+            Some(REMOTE_OFF_HINT)
+        );
+        assert_eq!(hint(&url, &config("preview_images")), None);
+        assert_eq!(hint(&md, &config("preview_images")), Some(REMOTE_OFF_HINT));
+        assert_eq!(hint(&md, &config("page_thumbnails")), None);
+        // `media` is not the key for either: a URL clip's hint follows page_thumbnails
+        assert_eq!(hint(&url, &config("media")), None);
+        assert_eq!(hint(&plain, &config("preview_images")), None);
+        // no `[remote]` at all (the default): every mode is off
+        assert_eq!(hint(&url, &ConfigResp::default()), Some(REMOTE_OFF_HINT));
+        assert_eq!(hint(&md, &ConfigResp::default()), Some(REMOTE_OFF_HINT));
     }
 
     #[test]
