@@ -117,11 +117,11 @@ pub fn builtin_actions() -> Vec<Action> {
             mode: Exec,
             cwd: None,
         },
-        // -- file-path --
+        // -- file-path (and image-path: a path that points at an image) --
         Action {
             id: "open-file".into(),
             label: "Open file".into(),
-            categories: vec!["file-path".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
             template: vec![platform::open_command().into(), "{path}".into()],
             mode: Exec,
             cwd: None,
@@ -143,7 +143,7 @@ pub fn builtin_actions() -> Vec<Action> {
         Action {
             id: "reveal-file".into(),
             label: "Reveal in file manager".into(),
-            categories: vec!["file-path".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
             template: vec![platform::open_command().into(), "{dir}".into()],
             mode: Exec,
             cwd: None,
@@ -151,7 +151,7 @@ pub fn builtin_actions() -> Vec<Action> {
         Action {
             id: "tmux-file-dir".into(),
             label: "tmux session here".into(),
-            categories: vec!["file-path".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
             template: vec![
                 "sh".into(),
                 "-c".into(),
@@ -166,7 +166,7 @@ pub fn builtin_actions() -> Vec<Action> {
         Action {
             id: "copy-file-uri".into(),
             label: "Copy as file:// URI".into(),
-            categories: vec!["file-path".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
             template: vec!["file://{path}".into()],
             mode: Copy,
             cwd: None,
@@ -300,7 +300,7 @@ pub(crate) fn entry_path(e: &Entry) -> Option<String> {
             .lines()
             .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .map(|l| crate::uri::file_uri_path(l.trim())),
-        "file-path" => e
+        "file-path" | "image-path" => e
             .content
             .as_deref()
             .map(|c| expand_tilde(&crate::uri::file_uri_path(c.trim()))),
@@ -548,6 +548,28 @@ mod tests {
         let e = entry("files", Some("file:///tmp/a.txt\nfile:///tmp/b.txt"));
         assert_eq!(entry_path(&e).unwrap(), "/tmp/a.txt");
         assert_eq!(entry_dir(&e), "/tmp");
+    }
+
+    /// A path that points at an image is a path: it resolves like `file-path` and gets the
+    /// file actions, except opening it in a text editor.
+    #[test]
+    fn image_paths_are_file_paths() {
+        let e = entry("image-path", Some("file:///tmp/shots/a%20b.png"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/shots/a b.png");
+        assert_eq!(entry_dir(&e), "/tmp/shots");
+        let e = entry("image-path", Some("~/shots/grab.PNG"));
+        assert!(entry_path(&e).unwrap().ends_with("/shots/grab.PNG"));
+        assert!(entry_path(&e).unwrap().starts_with('/'));
+
+        let actions = builtin_actions();
+        let ids: Vec<&str> = applicable(&actions, &e)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        for id in ["open-file", "reveal-file", "tmux-file-dir", "copy-file-uri"] {
+            assert!(ids.contains(&id), "{id}: {ids:?}");
+        }
+        assert!(!ids.contains(&"edit-file"), "{ids:?}");
     }
 
     /// A file manager's uri-list escapes spaces and non-ASCII; the path must not keep them.
