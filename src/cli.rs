@@ -966,7 +966,9 @@ pub(crate) fn age(ts: i64) -> String {
 
 pub fn parse_duration(s: &str) -> Result<i64> {
     let s = s.trim();
-    let (num, unit) = s.split_at(s.len().saturating_sub(1));
+    // Split before the last *char*: a byte split panics inside a multi-byte unit (`5µ`).
+    let split = s.char_indices().next_back().map_or(0, |(i, _)| i);
+    let (num, unit) = s.split_at(split);
     let n: i64 = num
         .parse()
         .with_context(|| format!("invalid duration: {s}"))?;
@@ -978,7 +980,13 @@ pub fn parse_duration(s: &str) -> Result<i64> {
         "w" => 604800,
         _ => bail!("invalid duration unit in {s:?} (use s/m/h/d/w)"),
     };
-    Ok(n * mult)
+    if n <= 0 {
+        bail!("duration must be positive: {s:?}");
+    }
+    // Every caller adds this to now(); half of i64 leaves that addition room to spare.
+    n.checked_mul(mult)
+        .filter(|secs| *secs <= i64::MAX / 2)
+        .with_context(|| format!("duration too long: {s:?}"))
 }
 
 fn confirm(prompt: &str) -> Result<bool> {
@@ -1041,5 +1049,20 @@ mod tests {
         assert_eq!(parse_duration("90s").unwrap(), 90);
         assert!(parse_duration("5x").is_err());
         assert!(parse_duration("").is_err());
+    }
+
+    /// Errors, never panics: a multi-byte unit, an overflowing count, and a duration that
+    /// isn't in the future.
+    #[test]
+    fn bad_durations_are_errors() {
+        for bad in ["5µ", "µ", "9223372036854775807w", "-5m", "0s", "+0h", "s"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_duration(" 2w ").unwrap(), 2 * 604800);
+        // whatever parses is safe to add to now()
+        let long = format!("{}s", i64::MAX / 2);
+        if let Ok(secs) = parse_duration(&long) {
+            assert!(db::now().checked_add(secs).is_some());
+        }
     }
 }
