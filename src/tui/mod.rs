@@ -3340,25 +3340,31 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         ),
         other => other.to_string(),
     };
-    let mut lines = vec![
-        Line::from(match e.meta("subcategory") {
-            Some(sub) => format!(
-                "id: {}  kind: {}  category: {} ({sub})",
-                e.id, kind, category
-            ),
-            None => format!("id: {}  kind: {}  category: {}", e.id, kind, category),
-        }),
-        Line::from(format!("app: {}", display_app_class(e))),
-        Line::from(format!("window: {}", display_window_title(e))),
-        Line::from(format!("source: {}  pin: {}", e.source, pin_desc)),
-        Line::from(format!(
-            "created: {}  modified: {}  used: {} (x{})",
-            fmt_ts(e.created_at),
-            fmt_ts(e.modified_at),
-            fmt_ts(e.last_used_at),
-            e.use_count
-        )),
-    ];
+    let category = match e.meta("subcategory") {
+        Some(sub) => format!("{category} ({sub})"),
+        None => category,
+    };
+    let mut lines = field_lines(
+        &[
+            vec![
+                ("id", e.id.to_string()),
+                ("kind", kind),
+                ("category", category),
+            ],
+            vec![("app", display_app_class(e))],
+            vec![("window", display_window_title(e))],
+            vec![("source", e.source.clone()), ("pin", pin_desc)],
+            vec![
+                ("created", fmt_ts(e.created_at)),
+                ("modified", fmt_ts(e.modified_at)),
+                (
+                    "used",
+                    format!("{} (x{})", fmt_ts(e.last_used_at), e.use_count),
+                ),
+            ],
+        ],
+        inner.width,
+    );
     // Metadata first: it is what the user wrote about the entry (or what its page says).
     let meta = meta_lines(e);
     if !meta.is_empty() {
@@ -3455,6 +3461,37 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     app.detail_max_scroll = total.saturating_sub(inner.height);
     app.detail_scroll = app.detail_scroll.min(app.detail_max_scroll);
     f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
+}
+
+/// The detail pane's fixed `label: value` fields, one group per line. A group's pairs pack
+/// into `width` columns two spaces apart, and a pair that would not fit starts the next
+/// line — so a narrow pane wraps between pairs, never between a label and its value. A
+/// single pair wider than the pane is left to the paragraph's own wrap.
+fn field_lines(groups: &[Vec<(&str, String)>], width: u16) -> Vec<Line<'static>> {
+    const SEP: &str = "  ";
+    let width = usize::from(width);
+    let mut out = Vec::new();
+    for group in groups {
+        let mut line = String::new();
+        for (label, value) in group {
+            let pair = format!("{label}: {value}");
+            if !line.is_empty() {
+                if Span::raw(line.as_str()).width() + SEP.len() + Span::raw(pair.as_str()).width()
+                    <= width
+                {
+                    line.push_str(SEP);
+                    line.push_str(&pair);
+                    continue;
+                }
+                out.push(Line::from(std::mem::take(&mut line)));
+            }
+            line = pair;
+        }
+        if !line.is_empty() {
+            out.push(Line::from(line));
+        }
+    }
+    out
 }
 
 /// The status-bar prompt for typing a filter (list and bulk-delete); the buffer follows `: `.
@@ -4538,6 +4575,40 @@ mod tests {
             app_class: "org.example.Notes".into(),
             window_title: "notes — draft".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn field_pairs_pack_and_wrap_between_pairs() {
+        let groups = [
+            vec![("id", "7".to_string()), ("kind", "text".to_string())],
+            vec![
+                ("created", "1h ago".to_string()),
+                ("modified", "1h ago".to_string()),
+            ],
+        ];
+        let text = |w| -> Vec<String> {
+            field_lines(&groups, w)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            text(40),
+            ["id: 7  kind: text", "created: 1h ago  modified: 1h ago"]
+        );
+        assert_eq!(
+            text(20),
+            ["id: 7  kind: text", "created: 1h ago", "modified: 1h ago"]
+        );
+    }
+
+    /// At 80 columns the detail pane is ~31 wide: every pair still reads on one row.
+    #[test]
+    fn detail_metadata_pairs_stay_whole_at_80_columns() {
+        let s = preview_screen(three_line_clip(), 80, 24);
+        for pair in ["category: text", "modified: 1h ago", "used: 1h ago (x0)"] {
+            assert!(s.lines().any(|l| l.contains(pair)), "{pair} split:\n{s}");
         }
     }
 
