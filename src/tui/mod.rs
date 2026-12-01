@@ -3577,8 +3577,8 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
 /// Single-line, mode- and focus-aware key hints. It is deliberately *not* the full keymap —
 /// that outgrew one line and now lives behind `?`. Hints are ordered most- to least-important
-/// (the last one, the way out, aside) so [`fit_hint`] drops only what the user can most
-/// afford to lose.
+/// (the last one, the way out, aside); on a narrow terminal [`fit_hint`] drops what the user
+/// can most afford to lose, in [`hint_drop_order`] where a mode has one.
 fn footer_hint(app: &App) -> String {
     match &app.mode {
         Mode::Normal | Mode::PendingZ if app.focus == Pane::Detail => {
@@ -3589,8 +3589,7 @@ fn footer_hint(app: &App) -> String {
             if active_filter_summary(&app.filter, db::now(), &app.tab().categories).is_some() {
                 s.push_str(" · Esc clear");
             }
-            // Wider than 80 columns: `fit_hint` drops from `Tab detail` backwards, which is
-            // why the list is ordered by how much the user would miss it.
+            // Wider than 80 columns: `hint_drop_order` says what goes first.
             s.push_str(" · Enter copy · / search · f filter · d/D delete · Tab detail · q quit");
             s
         }
@@ -3626,11 +3625,30 @@ fn footer_hint(app: &App) -> String {
     }
 }
 
+/// Which list-pane hints a narrow terminal loses first. `/ search` and `f filter` are
+/// conventional keys a user tries anyway; `Tab detail` is the only way to learn the detail
+/// pane exists, so it goes last. Modes not listed drop from the end of the middle.
+fn hint_drop_order(app: &App) -> &'static [&'static str] {
+    match &app.mode {
+        Mode::Normal | Mode::PendingZ if app.focus == Pane::List => &[
+            "/ search",
+            "f filter",
+            "[ ] tabs",
+            "Esc clear",
+            "d/D delete",
+            "Enter copy",
+            "Tab detail",
+        ],
+        _ => &[],
+    }
+}
+
 /// Fits a ` · `-separated hint line into `width` columns. The first hint (`? help`, or the
-/// mode's main key) and the last (`q quit`, `Esc cancel`: the way out) always stay; hints
-/// in between are dropped from the end, least important first, until the rest fits. Only
-/// a width too narrow for those two clips.
-fn fit_hint(hint: &str, width: u16) -> String {
+/// mode's main key) and the last (`q quit`, `Esc cancel`: the way out) always stay. Hints
+/// in between go one at a time until the rest fits: those named in `drop_order` first, in
+/// that order, then from the end of the middle, least important first. Only a width too
+/// narrow for the first and last clips.
+fn fit_hint(hint: &str, width: u16, drop_order: &[&str]) -> String {
     const SEP: &str = " · ";
     let width = usize::from(width);
     let fits = |s: &str| Span::raw(s).width() <= width;
@@ -3638,8 +3656,14 @@ fn fit_hint(hint: &str, width: u16) -> String {
         return hint.to_string();
     }
     let mut parts: Vec<&str> = hint.split(SEP).collect();
+    let mut order = drop_order.iter();
     while parts.len() > 2 {
-        parts.remove(parts.len() - 2);
+        let middle = 1..parts.len() - 1;
+        let victim = order
+            .by_ref()
+            .find_map(|d| middle.clone().find(|&i| parts[i] == *d))
+            .unwrap_or(parts.len() - 2);
+        parts.remove(victim);
         let s = parts.join(SEP);
         if fits(&s) {
             return s;
@@ -3650,8 +3674,12 @@ fn fit_hint(hint: &str, width: u16) -> String {
 
 fn draw_help(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(
-        Paragraph::new(fit_hint(&footer_hint(app), area.width))
-            .style(Style::default().fg(app.theme.subtext)),
+        Paragraph::new(fit_hint(
+            &footer_hint(app),
+            area.width,
+            hint_drop_order(app),
+        ))
+        .style(Style::default().fg(app.theme.subtext)),
         area,
     );
 }
@@ -4648,12 +4676,24 @@ mod tests {
     #[test]
     fn narrow_hint_bar_drops_the_middle_and_keeps_help_and_quit() {
         let hint = "? help · a one · b two · c three · q quit";
-        assert_eq!(fit_hint(hint, 80), hint);
-        assert_eq!(fit_hint(hint, 33), "? help · a one · b two · q quit");
-        assert_eq!(fit_hint(hint, 20), "? help · q quit");
+        assert_eq!(fit_hint(hint, 80, &[]), hint);
+        assert_eq!(fit_hint(hint, 33, &[]), "? help · a one · b two · q quit");
+        assert_eq!(fit_hint(hint, 20, &[]), "? help · q quit");
         // Too narrow for even the two: left for the paragraph to clip.
-        assert_eq!(fit_hint(hint, 5), "? help · q quit");
+        assert_eq!(fit_hint(hint, 5, &[]), "? help · q quit");
+        // A drop order goes first; a name not in the line is skipped; then the end.
+        let order = ["a one", "missing", "? help"];
+        assert_eq!(
+            fit_hint(hint, 33, &order),
+            "? help · b two · c three · q quit"
+        );
+        assert_eq!(fit_hint(hint, 25, &order), "? help · b two · q quit");
+    }
 
+    /// At 80 columns the list bar keeps `Tab detail` (the only hint that the detail pane
+    /// exists), `Enter copy` and `d/D delete`, and gives up `/ search` and `f filter` first.
+    #[test]
+    fn list_hint_bar_at_80_columns_keeps_tab_detail() {
         for filtered in [false, true] {
             let s = preview_screen_with(three_line_clip(), 80, 24, |app| {
                 if filtered {
@@ -4662,7 +4702,13 @@ mod tests {
             });
             let bar = s.lines().last().unwrap();
             assert!(bar.starts_with("? help · [ ] tabs"), "{bar}");
-            assert!(bar.ends_with(" · q quit"), "{bar}");
+            assert!(bar.ends_with(" · Tab detail · q quit"), "{bar}");
+            for kept in ["Enter copy", "d/D delete"] {
+                assert!(bar.contains(kept), "{kept}: {bar}");
+            }
+            // Only as much goes as needs to: `f filter` fits until `Esc clear` joins.
+            assert!(!bar.contains("/ search"), "{bar}");
+            assert_eq!(bar.contains("f filter"), !filtered, "{bar}");
             assert_eq!(bar.contains("Esc clear"), filtered, "{bar}");
         }
     }
