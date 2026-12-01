@@ -43,13 +43,20 @@ impl Subscribers {
 
     fn register(&self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
-        self.0.lock().unwrap().push(tx);
+        self.lock().push(tx);
         rx
     }
 
     pub fn notify_all(&self) {
-        let mut subs = self.0.lock().unwrap();
+        let mut subs = self.lock();
         subs.retain(|tx| tx.send(()).is_ok());
+    }
+
+    /// A list of senders can't be left half-updated, so a thread that panicked holding the
+    /// lock leaves nothing to distrust; ignoring the poison keeps one bad connection from
+    /// taking every later capture notification (and the capture loop) down with it.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<mpsc::Sender<()>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1015,6 +1022,23 @@ mod tests {
         let (server_side, _) = listener.accept().unwrap();
         assert_eq!(peer_uid(&server_side).unwrap(), unsafe { libc::geteuid() });
         assert!(peer_is_us(&server_side));
+    }
+
+    #[test]
+    fn a_poisoned_subscriber_list_still_notifies() {
+        let subs = Subscribers::new();
+        let rx = subs.register();
+        let poisoner = subs.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.0.lock().unwrap();
+            panic!("poison the subscriber mutex");
+        })
+        .join();
+        assert!(subs.0.is_poisoned());
+
+        subs.notify_all();
+        assert!(rx.try_recv().is_ok());
+        let _late = subs.register();
     }
 
     #[test]
