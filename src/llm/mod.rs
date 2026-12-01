@@ -289,7 +289,9 @@ impl Locality {
 /// needed, and every unparseable shape falls through to `false` (remote).
 fn url_host_is_loopback(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // `\` ends the authority too: WHATWG URL parsers (and so most HTTP clients) treat it
+    // as `/`, so `http://evil.com\@127.0.0.1` goes to evil.com, not loopback.
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
     // userinfo never contains an unescaped `@`, so the last one ends it.
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if let Some(v6) = hostport.strip_prefix('[') {
@@ -2182,6 +2184,7 @@ mod tests {
             "http://[::2]/v1",
             "http://localhost.example.com/v1",
             "http://localhost@example.com/v1",
+            "http://evil.com\\@127.0.0.1/v1",
             "http://example.com/127.0.0.1",
             "http://[::1/v1",
             "",
