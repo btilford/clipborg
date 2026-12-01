@@ -1077,6 +1077,16 @@ PanelWindow {
         id: loadingHold
         interval: 300
     }
+    // empty::tab_name, the same rule char for char: the name starts at the first ASCII digit
+    // or cased letter (lower and upper case differ), then trim and lower-case, every word kept.
+    // Iterating the string walks code points, as Rust's chars() does.
+    function tabName(label) {
+        const cs = Array.from(label);
+        let i = 0;
+        while (i < cs.length && !(/[0-9]/.test(cs[i]) || cs[i].toLowerCase() !== cs[i].toUpperCase()))
+            i++;
+        return cs.slice(i).join("").trim().toLowerCase();
+    }
     // { title, hint } for the list pane, or null to show the rows.
     readonly property var emptyState: {
         if (root.daemonDown)
@@ -1089,7 +1099,7 @@ PanelWindow {
             return root.loadingShown ? { title: "Loading…", hint: "" } : null;
         const q = root.query.trim();
         // "🖼 images" -> "images": empty::describe_filter's one casing, lower case, no icon
-        const t = root.tab.categories !== "" ? root.tab.label.split(" ").pop().toLowerCase() : "";
+        const t = root.tab.categories !== "" ? root.tabName(root.tab.label) : "";
         let f = "";
         if (q && t)
             f = "\"" + q + "\" in " + t;

@@ -128,10 +128,18 @@ pub fn describe_filter(search: Option<&str>, tab: Option<&str>) -> Option<String
     }
 }
 
-/// A tab label as [`describe_filter`] names it: lower case, leading icon dropped.
+/// A tab label as [`describe_filter`] names it: the leading icon dropped, trimmed, lower case,
+/// every word kept.
+///
+/// The name starts at the first ASCII digit or cased letter (one whose lower and upper case
+/// differ). That rule, not `char::is_alphanumeric`, because the QML dialog has to compute
+/// the very same string (`tabName` in `ClipboardDialog.qml`) with plain JS: `toLowerCase()
+/// !== toUpperCase()` is the same Unicode case mapping, where a Unicode-class regex may not
+/// be available in Qt's engine.
 fn tab_name(label: &str) -> String {
+    let starts_name = |c: char| c.is_ascii_digit() || c.to_lowercase().ne(c.to_uppercase());
     label
-        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_start_matches(|c: char| !starts_name(c))
         .trim()
         .to_lowercase()
 }
@@ -198,6 +206,24 @@ mod tests {
                 Some("the images tab"),
                 "{label}"
             );
+        }
+    }
+
+    /// The same inputs and outputs are checked against the QML `tabName`; keep the two lists
+    /// in step.
+    #[test]
+    fn tab_name_keeps_every_word_and_drops_the_icon() {
+        for (label, name) in [
+            ("🖼 images", "images"),
+            ("Images", "images"),
+            ("  ✉ Images ", "images"),
+            ("⌨ registers", "registers"),
+            ("🔗 My URLs", "my urls"),
+            ("📝 2fa codes", "2fa codes"),
+            ("ÉTÉ", "été"),
+            ("🎨", ""),
+        ] {
+            assert_eq!(tab_name(label), name, "{label}");
         }
     }
 
