@@ -54,6 +54,10 @@ pub struct LlmConfig {
     /// Defaults to all-on, so an `LlmConfig` built directly (tests) behaves as it always did.
     #[serde(skip)]
     pub features: crate::config::LlmFeatures,
+    /// The most a harness may print before the run is failed: `[storage] max_text_bytes`,
+    /// copied in by `Config::load_layered` like `features`.
+    #[serde(skip)]
+    pub max_output_bytes: usize,
     /// Harness used when a prompt doesn't name one. Unset = the first configured harness.
     pub default_harness: Option<String>,
     /// Copy the harness output back to the clipboard (capture mode).
@@ -412,6 +416,7 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             features: crate::config::LlmFeatures::default(),
+            max_output_bytes: 1024 * 1024,
             // No vendor default. clipborg ships no harness list: which CLIs exist, and what
             // they're called, is exactly the kind of knowledge that is stale a release later.
             // `clipborg init` probes `$PATH` and *writes* the harnesses it finds into config,
@@ -952,9 +957,71 @@ pub fn compose_for(prompt: &Prompt, entry: &Entry) -> Result<String> {
     Ok(compose(&template, entry))
 }
 
+/// Read `source` to EOF on its own thread, one chunk per message; the channel
+/// disconnecting is EOF (or a read error, which ends the output the same way).
+/// A thread rather than a blocking read so the caller can stop waiting: a
+/// helper the harness backgrounded can hold the pipe open long after the
+/// harness itself has exited.
+fn pump<R: Read + Send + 'static>(mut source: R) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match source.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+/// Move whatever `rx` already holds into `buf`; false once it has disconnected.
+fn drain_ready(rx: &std::sync::mpsc::Receiver<Vec<u8>>, buf: &mut Vec<u8>) -> bool {
+    use std::sync::mpsc::TryRecvError;
+    loop {
+        match rx.try_recv() {
+            Ok(chunk) => buf.extend_from_slice(&chunk),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+/// How long stdout may stay open after the harness has exited. Normally EOF is
+/// immediate; past this, the writer is a backgrounded helper, not the answer.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Kill the harness's whole process group — the harness and anything it
+/// spawned — then reap the harness. Only called while the harness has not been
+/// reaped, so its pid, which is the group id, can't have been reused.
+fn kill_group(child: &mut std::process::Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id())
+        && group > 0
+    {
+        // SAFETY: plain syscall on the group `run_harness` created, whose leader
+        // is not yet reaped; ESRCH (everyone already gone) is fine.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run a harness argv with the composed prompt, capturing stdout. Blocks until
-/// exit, timeout, or `cancel` is set (checked every 50ms; the child is killed
-/// on both). stderr is captured separately and only surfaces in errors.
+/// exit, timeout, or `cancel` is set (checked every 50ms). The harness runs in
+/// its own process group, and timeout and cancel kill the whole group, helpers
+/// included. stderr is captured separately and only surfaces in errors.
+///
+/// Returns once the harness has exited and stdout reached EOF — or
+/// [`DRAIN_GRACE`] after the exit, with what had arrived by then, when a
+/// backgrounded helper keeps the pipe open. Such a helper is left running: it
+/// outlived a harness that succeeded, so it is the harness's business.
 pub fn run_harness(
     argv: &[String],
     prompt: &str,
@@ -970,6 +1037,7 @@ pub fn run_harness(
     let Some((program, rest)) = rendered.split_first() else {
         bail!("llm harness has an empty argv");
     };
+    use std::os::unix::process::CommandExt;
     let mut child = Command::new(program)
         .args(rest)
         .stdin(if argv_delivery {
@@ -979,6 +1047,7 @@ pub fn run_harness(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .with_context(|| format!("spawning llm harness {program}"))?;
 
@@ -992,43 +1061,60 @@ pub fn run_harness(
             let _ = stdin.write_all(&data);
         });
     }
-    let mut stdout = child.stdout.take().context("child stdout missing")?;
-    let mut stderr = child.stderr.take().context("child stderr missing")?;
-    let out_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
+    let out_rx = pump(child.stdout.take().context("child stdout missing")?);
+    let err_rx = pump(child.stderr.take().context("child stderr missing")?);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out_open, mut err_open) = (true, true);
 
     let started = Instant::now();
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     let status = loop {
-        if let Some(status) = child.try_wait().context("waiting on llm harness")? {
-            break status;
+        if out_open {
+            out_open = drain_ready(&out_rx, &mut out);
         }
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("llm run cancelled");
+        if err_open {
+            err_open = drain_ready(&err_rx, &mut err);
         }
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("llm harness timed out after {}s", timeout.as_secs());
+        match exited {
+            None => {
+                // `try_wait` reaps; until it returns `Some` the pid is still ours, which
+                // is what makes `kill_group` safe below.
+                if let Some(status) = child.try_wait().context("waiting on llm harness")? {
+                    exited = Some((status, Instant::now()));
+                    continue;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    kill_group(&mut child);
+                    bail!("llm run cancelled");
+                }
+                if started.elapsed() > timeout {
+                    kill_group(&mut child);
+                    bail!("llm harness timed out after {}s", timeout.as_secs());
+                }
+            }
+            Some((status, at)) if !out_open || at.elapsed() >= DRAIN_GRACE => break status,
+            Some(_) => {}
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    drain_ready(&out_rx, &mut out);
+    // stderr can trail stdout's EOF by a moment; give it the same grace, no more.
+    let deadline = Instant::now() + DRAIN_GRACE;
+    while err_open {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match err_rx.recv_timeout(left) {
+            Ok(chunk) => err.extend_from_slice(&chunk),
+            Err(_) => err_open = false,
+        }
+    }
 
-    let out = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
+    let err = String::from_utf8_lossy(&err);
     if !status.success() {
         bail!("llm harness exited with {status}: {}", excerpt(&err));
     }
-    Ok(out)
+    Ok(String::from_utf8(out).unwrap_or_default())
 }
 
 /// Run a capture-mode harness on a worker thread, shaped as the same `Delta`
@@ -1508,6 +1594,46 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A wrapper that backgrounds a helper keeps stdout open after it exits.
+    /// The run must not wait for that helper's EOF.
+    #[test]
+    fn a_backgrounded_helper_does_not_hold_the_run_open() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let out = run_harness(
+            &["sh".into(), "-c".into(), "sleep 30 & echo hi".into()],
+            "x",
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out, "hi\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Timeout kills the whole group, so a helper can't keep the pipe — or the
+    /// machine — busy after the run has failed.
+    #[test]
+    fn timeout_kills_the_harness_process_group() {
+        let cancel = AtomicBool::new(false);
+        let marker = std::env::temp_dir().join(format!("clipborg-pg-{}", std::process::id()));
+        let script = format!("(sleep 1; touch '{}') & sleep 30", marker.display());
+        let err = run_harness(
+            &["sh".into(), "-c".into(), script],
+            "x",
+            Duration::from_millis(200),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "the helper survived the timeout");
     }
 
     /// A harness to run on. Every test that resolves a backend needs one now: clipborg ships
