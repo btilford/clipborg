@@ -4478,7 +4478,17 @@ mod tests {
     }
 
     /// `bottom` scrolls the detail pane to its end, where a truncation notice sits.
-    fn preview_screen_at(mut e: Entry, w: u16, h: u16, bottom: bool) -> String {
+    fn preview_screen_at(e: Entry, w: u16, h: u16, bottom: bool) -> String {
+        preview_screen_with(e, w, h, |app| {
+            if bottom {
+                // `draw_detail` clamps this to the real bottom.
+                app.detail_scroll = u16::MAX;
+            }
+        })
+    }
+
+    /// [`preview_screen`] with `setup` run on the app just before the draw.
+    fn preview_screen_with(mut e: Entry, w: u16, h: u16, setup: impl FnOnce(&mut App)) -> String {
         // Ages render relative to now; pin them so captures are stable.
         let t = db::now() - 3600;
         (e.created_at, e.modified_at, e.last_used_at) = (t, t, t);
@@ -4488,11 +4498,88 @@ mod tests {
         app.entries = vec![e];
         app.rebuild_rows();
         app.ensure_preview();
-        if bottom {
-            // `draw_detail` clamps this to the real bottom.
-            app.detail_scroll = u16::MAX;
-        }
+        setup(&mut app);
         screen(w, h, |f| draw(f, &mut app))
+    }
+
+    /// A plain-text clip a little over the preview cap. Fixture text only.
+    fn plain_clip_over_the_cap() -> Entry {
+        let line = "the quick brown fox jumps over the lazy dog\n";
+        let content = line.repeat(PREVIEW_MAX_BYTES / line.len() + 10);
+        Entry {
+            id: 8,
+            kind: "text".into(),
+            category: "text".into(),
+            preview: "the quick brown fox".into(),
+            content: Some(content),
+            source: "wayland".into(),
+            pin_mode: "none".into(),
+            app_class: "org.example.Notes".into(),
+            window_title: "notes — draft".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Prints every screen the detail-pane review looks at; run with `--nocapture` for the
+    /// MR's captures. Assertions live in the per-behaviour tests.
+    #[test]
+    fn detail_pane_captures() {
+        let file_body = "12:00:01 worker-3 processed batch 42 of the nightly import\n"
+            .repeat(PREVIEW_MAX_BYTES / 59 + 50);
+        let file = scratch("capture", file_body.as_bytes());
+        let file_entry = Entry {
+            id: 9,
+            kind: "text".into(),
+            category: "file-path".into(),
+            preview: "/srv/example/nightly-import.log".into(),
+            content: Some(file.to_string_lossy().into_owned()),
+            source: "wayland".into(),
+            pin_mode: "none".into(),
+            ..Default::default()
+        };
+        let mut filtered = three_line_clip();
+        filtered.source = "wayland".into();
+        filtered.pin_mode = "none".into();
+        for (w, h) in [(80, 24), (160, 48)] {
+            let caps = [
+                ("plain 3-line clip", preview_screen(filtered.clone(), w, h)),
+                (
+                    "plain clip over the cap, top",
+                    preview_screen(plain_clip_over_the_cap(), w, h),
+                ),
+                (
+                    "plain clip over the cap, bottom",
+                    preview_screen_at(plain_clip_over_the_cap(), w, h, true),
+                ),
+                (
+                    "file over the cap, top",
+                    preview_screen(file_entry.clone(), w, h),
+                ),
+                (
+                    "file over the cap, bottom",
+                    preview_screen_at(file_entry.clone(), w, h, true),
+                ),
+                (
+                    "empty source and pin",
+                    preview_screen(three_line_clip(), w, h),
+                ),
+                (
+                    "hint bar, list focus, filter active",
+                    preview_screen_with(filtered.clone(), w, h, |app| {
+                        app.filter.app = Some("firefox".into());
+                    }),
+                ),
+                (
+                    "hint bar, detail focus",
+                    preview_screen_with(filtered.clone(), w, h, |app| {
+                        app.focus = Pane::Detail;
+                    }),
+                ),
+            ];
+            for (label, s) in caps {
+                println!("=== {label} — {w}x{h}\n{s}\n");
+            }
+        }
     }
 
     /// A text file a little over the preview cap, as a copied `file-path` entry.
