@@ -2082,7 +2082,7 @@ fn poll_llm_stream(
     config: &crate::config::Config,
 ) -> Result<()> {
     match drain_llm_run(&mut app.mode) {
-        RunEnd::Live => {}
+        RunEnd::NothingEnded => {}
         // The dialog stays up and says so itself (`drain_llm_run` recorded the error in
         // it); the status repeats it, in `urgent`, for after it is dismissed, until the
         // next key.
@@ -2110,11 +2110,12 @@ fn poll_llm_stream(
     Ok(())
 }
 
-/// What one drain of a live `LlmRun` found.
+/// What one drain of an `LlmRun` found.
 #[derive(Debug, PartialEq)]
 enum RunEnd {
-    /// Still running, or not a live run at all.
-    Live,
+    /// Nothing ended on this drain: the run is still going, or there is no live run to drain
+    /// (another mode, or a run that already ended).
+    NothingEnded,
     /// The run reported an error. The dialog stays open with it in `failed`, partial output
     /// or not: closing it left only an easily missed status line to say what went wrong.
     Failed(String),
@@ -2144,10 +2145,10 @@ fn drain_llm_run(mode: &mut Mode) -> RunEnd {
         ..
     } = mode
     else {
-        return RunEnd::Live;
+        return RunEnd::NothingEnded;
     };
     let Some(live) = stream else {
-        return RunEnd::Live;
+        return RunEnd::NothingEnded;
     };
 
     let mut failure = None;
@@ -2174,7 +2175,7 @@ fn drain_llm_run(mode: &mut Mode) -> RunEnd {
         }
     }
     if !ended {
-        return RunEnd::Live;
+        return RunEnd::NothingEnded;
     }
 
     *stream = None;
@@ -4300,7 +4301,7 @@ mod tests {
         use crate::llm::api::Delta;
         let (tx, rx) = std::sync::mpsc::channel();
         let mut mode = llm_run(rx);
-        assert_eq!(drain_llm_run(&mut mode), RunEnd::Live);
+        assert_eq!(drain_llm_run(&mut mode), RunEnd::NothingEnded);
         tx.send(Delta::Error("401 unauthorized".into())).unwrap();
         assert_eq!(
             drain_llm_run(&mut mode),
