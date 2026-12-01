@@ -45,17 +45,3 @@ CLAUDE.local.md
 # Python bytecode from scripts/.
 __pycache__/
 *.pyc
-
-# Generated comic art. It lives under $CLIPBORG_ART_DIR/experiments/ and is
-# deliberately synced nowhere: an exploration produces a lot of throwaway renders and
-# none of them belong in git history, where they are permanent and unremovable. The
-# repo tracks the workflows and the scripts that reproduce the images, not the images.
-# No image file is tracked here today, so this rule costs nothing and closes the
-# `git add -A` foot-gun after a render batch has written into the tree.
-*.png
-*.jpg
-*.jpeg
-*.webp
-# …except the app icon, which is a shipped asset (the GUI embeds one size with include_bytes!,
-# so leaving it out breaks the build). Curated, small, and changed by hand, never by a render.
-!assets/icons/**/*.png
