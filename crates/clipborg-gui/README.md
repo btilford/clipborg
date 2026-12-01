@@ -450,6 +450,22 @@ Placement follows QML: flat rows show the app icon; in tree mode the app header 
 and the rows under it don't repeat it; under a urls-tab site header (which names no app) the
 row keeps it. No match, macOS, or Windows: just the glyph.
 
+## Empty list
+
+The list pane says why it is empty, in the same words as the TUI and the QuickShell dialog
+(they live in `clipborg_ipc::empty`):
+
+- `Nothing copied yet`: no clips, nothing narrowing the list.
+- `No clips match "foo" in images`: the search, the tab, or both, match nothing.
+- `clipborg daemon not running`, with how to start it (`systemctl --user start
+  clipborg.service`, or `clipborg daemon`). Shown when a request cannot reach the socket, and
+  it replaces the rows, which are stale by then. The `subscribe` feed notices the daemon
+  going and coming back, so the list recovers by itself.
+- `No live nvim registers` on the registers tab.
+
+The first query of an open shows nothing for 150 ms and then `Loading…`, so a fast answer
+never flashes it.
+
 ## Open and close
 
 The popup fades in over `anim_med` when it opens and fades out over `anim_med` when it closes

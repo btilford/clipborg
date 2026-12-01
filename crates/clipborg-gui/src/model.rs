@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use clipborg_ipc::empty::{EmptyState, describe_filter};
 use clipborg_ipc::{ConfigResp, Entry, ListReq, Register, Request};
 
 /// A content-type tab. Same set, order and category lists as the QML dialog's `allTabs`.
@@ -335,6 +336,22 @@ impl Model {
                 .then(|| if tab.by_host { "host" } else { "app" }.to_string()),
             ..Default::default()
         })
+    }
+
+    /// What the list pane says instead of rows, if anything: a down daemon replaces even a
+    /// list of rows (they are stale, and acting on one would fail), otherwise only an empty
+    /// list gets a message. `search` is the search box's text.
+    pub fn empty_state(&self, search: &str, daemon_down: bool) -> Option<EmptyState> {
+        if !daemon_down && !self.rows.is_empty() {
+            return None;
+        }
+        let tab = self.tab();
+        let tab_label = (!tab.categories.is_empty()).then_some(tab.label);
+        Some(EmptyState::pick(
+            daemon_down,
+            tab.registers,
+            describe_filter(Some(search), tab_label),
+        ))
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
@@ -831,5 +848,42 @@ mod tests {
         let row = clip_row(&clip);
         assert_eq!(row.label, "Example");
         assert!(row.sub.ends_with("·  #a  #b"), "{}", row.sub);
+    }
+
+    /// POP-13: every reason for an empty list looked the same.
+    #[test]
+    fn empty_state_tells_the_reasons_apart() {
+        let mut m = Model::new();
+        m.set_entries(Vec::new());
+        assert_eq!(m.empty_state("", false), Some(EmptyState::NothingCopied));
+        assert_eq!(
+            m.empty_state("tag:work kittens", false).unwrap().title(),
+            "No clips match \"tag:work kittens\""
+        );
+        assert_eq!(m.empty_state("", true), Some(EmptyState::DaemonDown));
+
+        let images = m.tabs.iter().position(|t| t.label == "images").unwrap();
+        assert!(m.switch_tab(images));
+        assert_eq!(
+            m.empty_state("", false).unwrap().title(),
+            "No clips match the images tab"
+        );
+
+        let regs = m.tabs.iter().position(|t| t.registers).unwrap();
+        assert!(m.switch_tab(regs));
+        m.set_registers(Vec::new());
+        assert_eq!(m.empty_state("", false), Some(EmptyState::NoRegisters));
+    }
+
+    #[test]
+    fn rows_need_no_empty_state_unless_the_daemon_is_down() {
+        let mut m = Model::new();
+        m.set_entries(sample());
+        assert_eq!(m.empty_state("", false), None);
+        assert_eq!(
+            m.empty_state("", true),
+            Some(EmptyState::DaemonDown),
+            "stale rows give way to the daemon state"
+        );
     }
 }

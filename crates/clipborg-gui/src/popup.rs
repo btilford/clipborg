@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use clipborg_ipc::client::Client;
+use clipborg_ipc::client::{self, Client};
+use clipborg_ipc::empty::{self, EmptyState};
 use clipborg_ipc::theme::Rgb;
 use clipborg_ipc::{
     ActionRef, ActionsResp, ConfigResp, DeleteReq, Entry, EntryReq, FetchKind, FetchReq, FetchResp,
@@ -314,6 +315,15 @@ pub struct Popup {
     history_draft: String,
     shell: Option<ShellView>,
     history_loaded: bool,
+    /// The last request failed to reach the daemon (`client::is_unreachable`); the next one
+    /// that gets through clears it. The list pane says so instead of showing rows.
+    daemon_down: bool,
+    /// The first list/registers answer has arrived. Until then an empty list is not "nothing
+    /// copied", it is "not asked yet".
+    answered: bool,
+    /// `empty::LOADING_DELAY_MS` have passed since opening: a first answer still missing now
+    /// is slow enough to say "Loading…" without it flashing on every open.
+    loading_shown: bool,
     shell_scroll: ScrollHandle,
     pending_shell: Option<PendingShell>,
     editor: Option<EditView>,
@@ -437,6 +447,9 @@ impl Popup {
             history_draft: String::new(),
             shell: None,
             history_loaded: false,
+            daemon_down: false,
+            answered: false,
+            loading_shown: false,
             shell_scroll: ScrollHandle::new(),
             pending_shell: None,
             editor: None,
@@ -465,6 +478,16 @@ impl Popup {
         });
         this.schedule_query(Duration::ZERO, cx);
         this.watch_daemon(cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(empty::LOADING_DELAY_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_shown = true;
+                cx.notify();
+            });
+        })
+        .detach();
         this.watch_files(cx);
         if this.opts.open_settings {
             this.open_settings();
@@ -618,8 +641,17 @@ impl Popup {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(v) => done(this, v, cx),
-                    Err(e) => this.status = Some(format!("{e:#}").into()),
+                    Ok(v) => {
+                        this.daemon_down = false;
+                        done(this, v, cx)
+                    }
+                    Err(e) => {
+                        this.daemon_down |= client::is_unreachable(&e);
+                        // A failed first query is an answer too: "Loading…" must not
+                        // outlive it. The error itself is in the status line.
+                        this.answered = true;
+                        this.status = Some(format!("{e:#}").into())
+                    }
                 }
                 cx.notify();
             });
@@ -644,6 +676,7 @@ impl Popup {
         if matches!(req, Request::Registers) {
             self.request(req, cx, move |this, r: RegistersResp, cx| {
                 if seq == this.query_seq {
+                    this.answered = true;
                     this.model.set_registers(r.registers);
                     this.after_rows_changed(cx);
                 }
@@ -656,6 +689,7 @@ impl Popup {
                         this.status = None;
                     }
                     this.history_loaded = true;
+                    this.answered = true;
                     this.model.set_entries(r.entries);
                     this.after_rows_changed(cx);
                 }
@@ -669,30 +703,50 @@ impl Popup {
 
     /// The `subscribe` feed: requery whenever the daemon says the db changed. Reconnects
     /// once a second while the daemon is down.
+    ///
+    /// The feed is also how the list learns the daemon went away and came back: the feed
+    /// ending triggers a requery, whose failure puts up "daemon not running"; a reconnect
+    /// while that is up requeries, which takes it down again.
     fn watch_daemon(&mut self, cx: &mut Context<Self>) {
         type Feed = Box<dyn Iterator<Item = clipborg_ipc::Event> + Send>;
         cx.spawn(async move |this, cx| {
             let mut feed: Option<Feed> = None;
             loop {
                 let bg = cx.background_executor().clone();
-                let (next_feed, event) = bg
-                    .spawn(async move {
-                        let mut f = match feed {
-                            Some(f) => f,
-                            None => match Client::connect().and_then(Client::subscribe) {
-                                Ok(i) => Box::new(i) as Feed,
+                let Some(mut f) = feed.take() else {
+                    feed = bg
+                        .spawn(async move {
+                            match Client::connect().and_then(Client::subscribe) {
+                                Ok(i) => Some(Box::new(i) as Feed),
                                 Err(_) => {
                                     std::thread::sleep(Duration::from_secs(1));
-                                    return (None, None);
+                                    None
                                 }
-                            },
-                        };
+                            }
+                        })
+                        .await;
+                    if feed.is_some()
+                        && this
+                            .update(cx, |this, cx| {
+                                if this.daemon_down {
+                                    this.requery(cx)
+                                }
+                            })
+                            .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                };
+                feed = bg
+                    .spawn(async move {
                         let ev = f.next();
-                        (ev.as_ref().map(|_| f), ev)
+                        ev.map(|_| f)
                     })
                     .await;
-                feed = next_feed;
-                if event.is_some() && this.update(cx, |this, cx| this.requery(cx)).is_err() {
+                // An event: the db changed. No event: the feed ended, so the daemon is
+                // likely gone, and the requery is what finds out and says so.
+                if this.update(cx, |this, cx| this.requery(cx)).is_err() {
                     return;
                 }
             }
@@ -2618,7 +2672,10 @@ impl Render for Popup {
                 }));
 
         // Under the editor the list would ghost through its panel; it isn't usable there anyway.
-        let list = (self.overlay != Overlay::Editor).then(|| self.render_list(&t, cx));
+        let list = (self.overlay != Overlay::Editor).then(|| match self.list_placeholder(cx) {
+            Some((title, hint)) => render_placeholder(&t, title, hint).into_any_element(),
+            None => self.render_list(&t, cx).into_any_element(),
+        });
         // The Markdown TextView paints its text in a later layer than our overlays, so it would
         // show through the settings panel that sits over it. The panel covers the pane anyway.
         let preview = (self.overlay != Overlay::Settings
@@ -2742,7 +2799,41 @@ impl Render for Popup {
     }
 }
 
+/// An empty-state message, centred in the list pane: the title, and the hint dimmed below.
+fn render_placeholder(t: &Tokens, title: String, hint: Option<&'static str>) -> impl IntoElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .p(px(t.pad))
+        .text_center()
+        .child(div().text_color(hsla(t.fg)).child(title))
+        .children(hint.map(|h| {
+            div()
+                .text_size(px(hint_size(t.font_size)))
+                .text_color(hsla(t.subtext))
+                .child(h)
+        }))
+}
+
 impl Popup {
+    /// What the list pane shows instead of rows, if anything. Before the first answer an
+    /// empty list means "not asked yet": blank, then "Loading…" once the delay has passed.
+    fn list_placeholder(&self, cx: &App) -> Option<(String, Option<&'static str>)> {
+        if !self.answered && !self.daemon_down {
+            return self
+                .loading_shown
+                .then(|| (empty::LOADING.to_string(), None));
+        }
+        let search = self.input.read(cx).value().to_string();
+        self.model
+            .empty_state(&search, self.daemon_down)
+            .map(|s: EmptyState| (s.title(), s.hint()))
+    }
+
     fn render_list(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.model.rows.clone();
         let cursor = self.model.cursor;
