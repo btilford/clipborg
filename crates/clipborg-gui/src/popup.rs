@@ -321,6 +321,9 @@ pub struct Popup {
     /// The first list/registers answer has arrived. Until then an empty list is not "nothing
     /// copied", it is "not asked yet".
     answered: bool,
+    /// The last list/registers query got an error reply from a live daemon. The list then
+    /// shows no empty state: "Nothing copied yet" under an error status would be a guess.
+    list_failed: bool,
     /// `empty::LOADING_DELAY_MS` have passed since opening: a first answer still missing now
     /// is slow enough to say "Loading…" without it flashing on every open.
     loading_shown: bool,
@@ -449,6 +452,7 @@ impl Popup {
             history_loaded: false,
             daemon_down: false,
             answered: false,
+            list_failed: false,
             loading_shown: false,
             shell_scroll: ScrollHandle::new(),
             pending_shell: None,
@@ -634,6 +638,17 @@ impl Popup {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
+        self.request_or(req, cx, done, |_, _| {});
+    }
+
+    /// [`Self::request`], plus `failed` after the error has gone to the status line.
+    fn request_or<T: DeserializeOwned + Send + 'static>(
+        &mut self,
+        req: Request,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        failed: impl FnOnce(&mut Self, &anyhow::Error) + 'static,
+    ) {
         let task = cx
             .background_executor()
             .spawn(async move { call::<T>(&req) });
@@ -647,10 +662,8 @@ impl Popup {
                     }
                     Err(e) => {
                         this.daemon_down |= client::is_unreachable(&e);
-                        // A failed first query is an answer too: "Loading…" must not
-                        // outlive it. The error itself is in the status line.
-                        this.answered = true;
-                        this.status = Some(format!("{e:#}").into())
+                        this.status = Some(format!("{e:#}").into());
+                        failed(this, &e);
                     }
                 }
                 cx.notify();
@@ -673,16 +686,34 @@ impl Popup {
     fn run_query(&mut self, seq: u64, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         let req = self.model.query(&text);
+        // A failed query is an answer too: "Loading…" must not outlive it. Only an error
+        // reply from a live daemon is `list_failed`; an unreachable one is `daemon_down`.
+        let failed = move |this: &mut Self, e: &anyhow::Error| {
+            if seq == this.query_seq {
+                this.answered = true;
+                this.list_failed = !client::is_unreachable(e);
+            }
+        };
         if matches!(req, Request::Registers) {
-            self.request(req, cx, move |this, r: RegistersResp, cx| {
-                if seq == this.query_seq {
-                    this.answered = true;
-                    this.model.set_registers(r.registers);
-                    this.after_rows_changed(cx);
-                }
-            });
-        } else {
-            self.request(req, cx, move |this, r: ListResp, cx| {
+            self.request_or(
+                req,
+                cx,
+                move |this, r: RegistersResp, cx| {
+                    if seq == this.query_seq {
+                        this.answered = true;
+                        this.list_failed = false;
+                        this.model.set_registers(r.registers);
+                        this.after_rows_changed(cx);
+                    }
+                },
+                failed,
+            );
+            return;
+        }
+        self.request_or(
+            req,
+            cx,
+            move |this, r: ListResp, cx| {
                 // A slow answer to a query the user has since typed past is dropped.
                 if seq == this.query_seq {
                     if !this.status_sticky {
@@ -690,11 +721,13 @@ impl Popup {
                     }
                     this.history_loaded = true;
                     this.answered = true;
+                    this.list_failed = false;
                     this.model.set_entries(r.entries);
                     this.after_rows_changed(cx);
                 }
-            });
-        }
+            },
+            failed,
+        );
     }
 
     fn requery(&mut self, cx: &mut Context<Self>) {
@@ -705,8 +738,11 @@ impl Popup {
     /// once a second while the daemon is down.
     ///
     /// The feed is also how the list learns the daemon went away and came back: the feed
-    /// ending triggers a requery, whose failure puts up "daemon not running"; a reconnect
-    /// while that is up requeries, which takes it down again.
+    /// ending triggers a requery, whose failure puts up "daemon not running"; every
+    /// reconnect requeries, which takes it down again. Every one, not only while
+    /// `daemon_down` is up: in a fast restart the requery fired by the feed ending can land
+    /// in the gap and fail *after* the reconnect, which a guarded requery would never undo.
+    /// The first connect's requery duplicates the opening query, which costs one `list`.
     fn watch_daemon(&mut self, cx: &mut Context<Self>) {
         type Feed = Box<dyn Iterator<Item = clipborg_ipc::Event> + Send>;
         cx.spawn(async move |this, cx| {
@@ -725,15 +761,7 @@ impl Popup {
                             }
                         })
                         .await;
-                    if feed.is_some()
-                        && this
-                            .update(cx, |this, cx| {
-                                if this.daemon_down {
-                                    this.requery(cx)
-                                }
-                            })
-                            .is_err()
-                    {
+                    if feed.is_some() && this.update(cx, |this, cx| this.requery(cx)).is_err() {
                         return;
                     }
                     continue;
@@ -2799,6 +2827,40 @@ impl Render for Popup {
     }
 }
 
+/// What decides the list pane before the model is asked.
+#[derive(Debug, PartialEq, Eq)]
+enum ListGate {
+    /// Draw the list as it is (blank before the loading delay, or under an error status).
+    List,
+    Loading,
+    /// Ask `Model::empty_state`: the list is empty for a reason it can name.
+    EmptyState,
+}
+
+/// A down daemon always gets its state. Otherwise: nothing to say before the first answer
+/// (then "Loading…"), and nothing after a daemon's error reply: the status line has the
+/// error, and "Nothing copied yet" under it would be a guess.
+fn list_gate(
+    answered: bool,
+    loading_shown: bool,
+    daemon_down: bool,
+    list_failed: bool,
+) -> ListGate {
+    if daemon_down {
+        ListGate::EmptyState
+    } else if !answered {
+        if loading_shown {
+            ListGate::Loading
+        } else {
+            ListGate::List
+        }
+    } else if list_failed {
+        ListGate::List
+    } else {
+        ListGate::EmptyState
+    }
+}
+
 /// An empty-state message, centred in the list pane: the title, and the hint dimmed below.
 fn render_placeholder(t: &Tokens, title: String, hint: Option<&'static str>) -> impl IntoElement {
     div()
@@ -2823,15 +2885,21 @@ impl Popup {
     /// What the list pane shows instead of rows, if anything. Before the first answer an
     /// empty list means "not asked yet": blank, then "Loading…" once the delay has passed.
     fn list_placeholder(&self, cx: &App) -> Option<(String, Option<&'static str>)> {
-        if !self.answered && !self.daemon_down {
-            return self
-                .loading_shown
-                .then(|| (empty::LOADING.to_string(), None));
+        match list_gate(
+            self.answered,
+            self.loading_shown,
+            self.daemon_down,
+            self.list_failed,
+        ) {
+            ListGate::List => None,
+            ListGate::Loading => Some((empty::LOADING.to_string(), None)),
+            ListGate::EmptyState => {
+                let search = self.input.read(cx).value().to_string();
+                self.model
+                    .empty_state(&search, self.daemon_down)
+                    .map(|s: EmptyState| (s.title(), s.hint()))
+            }
         }
-        let search = self.input.read(cx).value().to_string();
-        self.model
-            .empty_state(&search, self.daemon_down)
-            .map(|s: EmptyState| (s.title(), s.hint()))
     }
 
     fn render_list(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3731,4 +3799,33 @@ fn clip_text(s: &str) -> String {
         end -= 1;
     }
     format!("{}\n\n… ({} more bytes)", &s[..end], s.len() - end)
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: that brings in gpui's own `test` macro.
+    use super::{ListGate, list_gate};
+
+    #[test]
+    fn a_down_daemon_always_gets_its_state() {
+        for (answered, shown, failed) in [(false, false, false), (true, true, true)] {
+            assert_eq!(
+                list_gate(answered, shown, true, failed),
+                ListGate::EmptyState
+            );
+        }
+    }
+
+    #[test]
+    fn before_the_first_answer_blank_then_loading() {
+        assert_eq!(list_gate(false, false, false, false), ListGate::List);
+        assert_eq!(list_gate(false, true, false, false), ListGate::Loading);
+    }
+
+    /// Review fix: a daemon's error reply put "Nothing copied yet" under the error status.
+    #[test]
+    fn a_daemon_error_reply_shows_no_empty_state() {
+        assert_eq!(list_gate(true, true, false, true), ListGate::List);
+        assert_eq!(list_gate(true, true, false, false), ListGate::EmptyState);
+    }
 }
