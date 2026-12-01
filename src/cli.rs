@@ -619,8 +619,12 @@ pub fn run() -> Result<()> {
                 // subprocess, and validation already guarantees the prompt never
                 // pins one — so an api run always captures.
                 crate::llm::Backend::Api(target) => {
-                    let rx =
-                        crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel);
+                    let rx = crate::llm::api::run_prompt_streaming(
+                        target,
+                        composed,
+                        config.llm.api_timeouts(),
+                        cancel,
+                    );
                     let mut buf = String::new();
                     for delta in rx {
                         match delta {

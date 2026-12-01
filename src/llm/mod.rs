@@ -63,7 +63,13 @@ pub struct LlmConfig {
     /// Default execution mode. Per-prompt `mode` pins a prompt regardless of
     /// this default.
     pub mode: LlmMode,
+    /// A harness is killed after this long. An api run fails once the provider
+    /// has been silent this long (connecting, or between two reads of the
+    /// stream) — not after this long in total; see `api_total_timeout_secs`.
     pub timeout_secs: u64,
+    /// The cap on a whole api run, however steadily it streams. Separate from
+    /// `timeout_secs` so a slow local model can finish a long answer.
+    pub api_total_timeout_secs: u64,
     pub harnesses: Vec<Harness>,
     pub providers: Vec<Provider>,
     pub prompts: Vec<Prompt>,
@@ -418,6 +424,7 @@ impl Default for LlmConfig {
             insert_result: false,
             mode: LlmMode::Capture,
             timeout_secs: 120,
+            api_total_timeout_secs: 900,
             harnesses: Vec::new(),
             providers: Vec::new(),
             prompts: Vec::new(),
@@ -797,6 +804,16 @@ impl LlmConfig {
             }
         }
         Ok(())
+    }
+
+    /// The timeouts an api run streams under. `total` never drops below `idle`,
+    /// so a config that only raises `timeout_secs` isn't silently capped lower.
+    pub fn api_timeouts(&self) -> api::Timeouts {
+        let idle = Duration::from_secs(self.timeout_secs);
+        api::Timeouts {
+            idle,
+            total: Duration::from_secs(self.api_total_timeout_secs).max(idle),
+        }
     }
 
     pub fn effective_copy(&self, prompt: &Prompt) -> bool {
@@ -1364,9 +1381,12 @@ pub fn run_prompt_blocking(
         // capture-mode harness, which is what keeps `copy_result` /
         // `insert_result` and the "nothing reaches the db unless you ask for
         // it" rule true for both backends without new code.
-        Backend::Api(target) => {
-            drain(api::run_prompt_streaming(target, composed, timeout, cancel))?
-        }
+        Backend::Api(target) => drain(api::run_prompt_streaming(
+            target,
+            composed,
+            llm.api_timeouts(),
+            cancel,
+        ))?,
         Backend::Harness(harness) => match llm.effective_mode(prompt, mode) {
             LlmMode::Tmux => {
                 let session = run_in_tmux(&harness, &composed, entry.id)?;

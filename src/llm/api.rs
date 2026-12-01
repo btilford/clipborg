@@ -121,20 +121,117 @@ fn endpoint(target: &ApiTarget) -> String {
     }
 }
 
+/// How long an api run may take. A stalled stream has no child process to
+/// kill, so these are the only things that end one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// Connect, wait for the response, and the longest silence between two
+    /// reads of the body: `[llm] timeout_secs`. A slow model that keeps
+    /// streaming never hits it; one that goes quiet does.
+    pub idle: Duration,
+    /// The whole request, however steadily it streams:
+    /// `[llm] api_total_timeout_secs`. Deliberately much larger than `idle`, so a
+    /// slow local model can finish a long answer.
+    pub total: Duration,
+}
+
+/// The response body, read on its own thread so that a read blocked on a
+/// silent provider can be abandoned: after `idle` with no bytes, or as soon as
+/// `cancel` is set. The pump thread itself ends when the body does, or at the
+/// agent's total timeout.
+struct IdleReader<'a> {
+    rx: Receiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    pos: usize,
+    idle: Duration,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> IdleReader<'a> {
+    fn new<R: Read + Send + 'static>(
+        mut source: R,
+        idle: Duration,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match source.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        IdleReader {
+            rx,
+            pending: Vec::new(),
+            pos: 0,
+            idle,
+            cancel,
+        }
+    }
+}
+
+impl Read for IdleReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::mpsc::RecvTimeoutError;
+        const TICK: Duration = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        while self.pos == self.pending.len() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("llm run cancelled"));
+            }
+            let waited = started.elapsed();
+            if waited >= self.idle {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("llm provider went quiet for {}s", self.idle.as_secs()),
+                ));
+            }
+            match self.rx.recv_timeout(TICK.min(self.idle - waited)) {
+                Ok(Ok(chunk)) => {
+                    self.pending = chunk;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.pending.len() - self.pos);
+        out[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 /// Open the stream and pump `Delta`s down `tx` until the completion ends, the
 /// caller cancels, or the request times out. Returns an error only for failures
 /// the stream itself can't express (connect, auth, a non-2xx status).
 fn stream_to(
     target: &ApiTarget,
     prompt: &str,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &AtomicBool,
     tx: &Sender<Delta>,
 ) -> Result<()> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        // A stalled stream has no child process to kill, so the global timeout
-        // is the only thing that ends it if the provider goes quiet mid-body.
-        .timeout_global(Some(timeout))
+        // Silence is bounded by `idle`: connecting and waiting for the response
+        // here, reading the body in `IdleReader`. The global cap only stops a
+        // stream that never goes quiet and never ends.
+        .timeout_connect(Some(timeouts.idle))
+        .timeout_recv_response(Some(timeouts.idle))
+        .timeout_global(Some(timeouts.total))
         // Surface the provider's own error body instead of a bare status code.
         .http_status_as_error(false)
         .build()
@@ -170,9 +267,10 @@ fn stream_to(
         );
     }
 
+    let body = response.into_body().into_reader();
     read_stream(
         target.provider.kind,
-        BufReader::new(response.body_mut().as_reader()),
+        BufReader::new(IdleReader::new(body, timeouts.idle, cancel)),
         cancel,
         tx,
     )
@@ -272,12 +370,12 @@ fn parse_frame(kind: ProviderKind, data: &str) -> Option<Delta> {
 pub fn run_prompt_streaming(
     target: ApiTarget,
     prompt: String,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: Arc<AtomicBool>,
 ) -> Receiver<Delta> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        if let Err(e) = stream_to(&target, &prompt, timeout, &cancel, &tx) {
+        if let Err(e) = stream_to(&target, &prompt, timeouts, &cancel, &tx) {
             let _ = tx.send(Delta::Error(format!("{e:#}")));
         }
     });
@@ -314,7 +412,10 @@ mod tests {
         let rx = run_prompt_streaming(
             t,
             "hi".into(),
-            Duration::from_millis(50),
+            Timeouts {
+                idle: Duration::from_millis(50),
+                total: Duration::from_millis(50),
+            },
             Arc::new(AtomicBool::new(false)),
         );
         let deltas: Vec<Delta> = rx.iter().collect();
@@ -425,6 +526,106 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("cancelled"));
+    }
+
+    /// A body that hands out `chunks` one at a time, `gap` apart, then sleeps.
+    struct Trickle {
+        chunks: std::vec::IntoIter<&'static [u8]>,
+        gap: Duration,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.gap);
+            match self.chunks.next() {
+                Some(c) => {
+                    out[..c.len()].copy_from_slice(c);
+                    Ok(c.len())
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    /// The regression: a stream that keeps talking runs past `idle` in total and
+    /// still completes — `idle` bounds silence, not the whole request.
+    #[test]
+    fn a_stream_longer_than_idle_but_never_quiet_completes() {
+        let body = Trickle {
+            chunks: vec![
+                &b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n"[..],
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n",
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n",
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"d\"}}]}\n",
+                b"data: [DONE]\n",
+            ]
+            .into_iter(),
+            gap: Duration::from_millis(80),
+        };
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = IdleReader::new(body, Duration::from_millis(250), &cancel);
+        read_stream(ProviderKind::Openai, BufReader::new(reader), &cancel, &tx).unwrap();
+        assert!(started.elapsed() > Duration::from_millis(250));
+        drop(tx);
+        let text: String = rx
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "abcd");
+    }
+
+    #[test]
+    fn a_quiet_stream_fails_after_idle() {
+        let body = Trickle {
+            chunks: vec![].into_iter(),
+            gap: Duration::from_secs(3),
+        };
+        let cancel = AtomicBool::new(false);
+        let (tx, _rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = IdleReader::new(body, Duration::from_millis(150), &cancel);
+        let err =
+            read_stream(ProviderKind::Openai, BufReader::new(reader), &cancel, &tx).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(format!("{err:#}").contains("went quiet"), "{err:#}");
+    }
+
+    #[test]
+    fn cancel_interrupts_a_blocked_read() {
+        let body = Trickle {
+            chunks: vec![].into_iter(),
+            gap: Duration::from_secs(3),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let mut reader = IdleReader::new(body, Duration::from_secs(60), &cancel);
+        let err = reader.read(&mut [0u8; 16]).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn total_never_drops_below_idle() {
+        let mut cfg = crate::llm::LlmConfig::default();
+        assert_eq!(
+            cfg.api_timeouts(),
+            Timeouts {
+                idle: Duration::from_secs(120),
+                total: Duration::from_secs(900)
+            }
+        );
+        cfg.timeout_secs = 2000;
+        assert_eq!(cfg.api_timeouts().total, Duration::from_secs(2000));
     }
 
     #[test]
