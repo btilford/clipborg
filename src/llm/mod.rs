@@ -1749,6 +1749,34 @@ mod tests {
         assert!(!marker.exists(), "the helper survived the timeout");
     }
 
+    /// What the CLI's Ctrl-C handler relies on: setting the cancel flag kills the
+    /// whole group, a backgrounded helper included, not just the harness.
+    #[test]
+    fn cancel_kills_the_harness_process_group() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let marker =
+            std::env::temp_dir().join(format!("clipborg-pg-cancel-{}", std::process::id()));
+        let script = format!("(sleep 1; touch '{}') & sleep 30", marker.display());
+        let started = Instant::now();
+        let err = run_harness(
+            &["sh".into(), "-c".into(), script],
+            "x",
+            Duration::from_secs(30),
+            1 << 20,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "the helper survived the cancel");
+    }
+
     /// A harness to run on. Every test that resolves a backend needs one now: clipborg ships
     /// no harnesses, so a config that declares none can't run a non-api prompt at all.
     fn harness(id: &str) -> Harness {
