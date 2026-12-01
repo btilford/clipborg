@@ -250,7 +250,7 @@ EXAMPLES
         /// Write to stdout instead of the config file
         #[arg(long)]
         print: bool,
-        /// Write somewhere other than $XDG_CONFIG_HOME/clipborg/config.toml
+        /// Write somewhere other than $CLIPBORG_CONFIG, else $XDG_CONFIG_HOME/clipborg/config.toml
         #[arg(long)]
         path: Option<std::path::PathBuf>,
     },
