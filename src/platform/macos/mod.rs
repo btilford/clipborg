@@ -128,6 +128,10 @@ impl MacSelection {
             auto_generated: has(AUTO_GENERATED),
         };
 
+        // One `NSRunningApplication` for both the bundle id and the pid. Asking `NSWorkspace`
+        // twice could straddle an app switch and pair one app's name with another's window.
+        let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication();
+
         // Attribution: prefer what the writing app *said* over what the window server thinks is
         // frontmost. `org.nspasteboard.source` exists precisely because the two differ — a
         // clipping written by a background agent has a source but was never frontmost.
@@ -142,7 +146,13 @@ impl MacSelection {
                     .map(|s| s.to_string())
             })
             .flatten()
-            .unwrap_or_else(frontmost_app);
+            .or_else(|| {
+                frontmost
+                    .as_ref()
+                    .and_then(|a| a.bundleIdentifier())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
 
         Self {
             pasteboard: pasteboard.clone(),
@@ -156,27 +166,12 @@ impl MacSelection {
             app,
             // Empty when Accessibility isn't granted, which is a supported value everywhere above
             // here: the TUI renders `(no title)` and tree view groups by app alone.
-            title: frontmost_pid()
+            title: frontmost
+                .map(|a| a.processIdentifier())
                 .and_then(titles::focused_window_title)
                 .unwrap_or_default(),
         }
     }
-}
-
-fn frontmost_app() -> String {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .and_then(|a| a.bundleIdentifier())
-        .map(|s| s.to_string())
-        .unwrap_or_default()
-}
-
-/// The pid of the frontmost app, which is what the Accessibility API keys off — an `AXUIElement`
-/// is created per process, not per window.
-fn frontmost_pid() -> Option<i32> {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|a| a.processIdentifier())
 }
 
 impl Selection for MacSelection {
