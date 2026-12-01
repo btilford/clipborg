@@ -272,11 +272,15 @@ fn images(n: usize) -> String {
     }
 }
 
-/// The dim line that says remote content exists but `[remote]` keeps it off. Same words as the
-/// QML dialog's `REMOTE_OFF_HINT` (`preview.js`).
-pub const REMOTE_OFF_HINT: &str = "remote content off · [remote] in config.toml";
+/// The dim line that says a URL clip's page card exists but `[remote] page_thumbnails` keeps
+/// it off. The action leads, so a narrow pane that cuts the line keeps the part to act on, and
+/// the noun is the one Ctrl-I's "page previews are off" uses. Same words as the QML dialog's
+/// `PAGE_OFF_HINT` (`preview.js`).
+pub const PAGE_OFF_HINT: &str = "set [remote] page_thumbnails = \"ask\" for page previews";
+/// [`PAGE_OFF_HINT`] for a Markdown clip's images under `[remote] preview_images`.
+pub const IMAGES_OFF_HINT: &str = "set [remote] preview_images = \"ask\" for remote images";
 
-/// [`REMOTE_OFF_HINT`] when the clip has remote content to show — a URL clip (`page`, its page
+/// [`PAGE_OFF_HINT`] (a URL clip) or [`IMAGES_OFF_HINT`] when the clip has remote content to show — a URL clip (`page`, its page
 /// card) or Markdown holding `images` remote images — and `mode`, the one `remote::mode_key`
 /// picks for that clip (the same one Ctrl-I / `:fetch` checks), is `off`. `None` in `ask` / `on`
 /// (their own line says how to load it) and for clips with nothing remote. Same rule as the QML
@@ -286,7 +290,11 @@ pub fn remote_off_hint(
     page: bool,
     images: usize,
 ) -> Option<&'static str> {
-    (mode == clipborg_ipc::RemoteMode::Off && (page || images > 0)).then_some(REMOTE_OFF_HINT)
+    (mode == clipborg_ipc::RemoteMode::Off && (page || images > 0)).then_some(if page {
+        PAGE_OFF_HINT
+    } else {
+        IMAGES_OFF_HINT
+    })
 }
 
 /// [`remote_off_hint`] for a previewed clip under the daemon's `config`: the mode is the one
@@ -1018,10 +1026,20 @@ mod tests {
         ] {
             assert_eq!(
                 remote_off_hint(mode, page, images),
-                shown.then_some(REMOTE_OFF_HINT),
+                shown.then_some(if page { PAGE_OFF_HINT } else { IMAGES_OFF_HINT }),
                 "{mode:?} page={page} images={images}"
             );
         }
+    }
+
+    /// The hint names the key to set and leads with it (a cut line keeps the action), in
+    /// the same noun as the Ctrl-I message.
+    #[test]
+    fn remote_off_hint_names_its_key_first() {
+        assert!(PAGE_OFF_HINT.starts_with("set [remote] page_thumbnails"));
+        assert!(PAGE_OFF_HINT.ends_with("page previews"));
+        assert!(IMAGES_OFF_HINT.starts_with("set [remote] preview_images"));
+        assert!(IMAGES_OFF_HINT.ends_with("remote images"));
     }
 
     #[test]
@@ -1052,19 +1070,16 @@ mod tests {
         let plain = clip("just words");
         // the mode Ctrl-I / `:fetch` checks decides, so the hint and the key always agree
         let hint = entry_remote_off_hint;
-        assert_eq!(
-            hint(&url, &config("page_thumbnails")),
-            Some(REMOTE_OFF_HINT)
-        );
+        assert_eq!(hint(&url, &config("page_thumbnails")), Some(PAGE_OFF_HINT));
         assert_eq!(hint(&url, &config("preview_images")), None);
-        assert_eq!(hint(&md, &config("preview_images")), Some(REMOTE_OFF_HINT));
+        assert_eq!(hint(&md, &config("preview_images")), Some(IMAGES_OFF_HINT));
         assert_eq!(hint(&md, &config("page_thumbnails")), None);
         // `media` is not the key for either: a URL clip's hint follows page_thumbnails
         assert_eq!(hint(&url, &config("media")), None);
         assert_eq!(hint(&plain, &config("preview_images")), None);
         // no `[remote]` at all (the default): every mode is off
-        assert_eq!(hint(&url, &ConfigResp::default()), Some(REMOTE_OFF_HINT));
-        assert_eq!(hint(&md, &ConfigResp::default()), Some(REMOTE_OFF_HINT));
+        assert_eq!(hint(&url, &ConfigResp::default()), Some(PAGE_OFF_HINT));
+        assert_eq!(hint(&md, &ConfigResp::default()), Some(IMAGES_OFF_HINT));
     }
 
     #[test]

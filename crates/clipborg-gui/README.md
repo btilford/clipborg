@@ -360,7 +360,7 @@ then keeps exactly those images, as `file://` URIs of the cached files, which th
 
 | Mode | Behaviour |
 |---|---|
-| `off` (default) | nothing is fetched; a dim line over the preview says `remote content off · [remote] in config.toml`, and Ctrl-I / `:fetch` say which key to set |
+| `off` (default) | nothing is fetched; a dim line over the preview says `set [remote] preview_images = "ask" for remote images`, and Ctrl-I / `:fetch` say the same |
 | `ask` | a line over the preview says `🖼 3 remote images · Ctrl+I or :fetch to load`; nothing loads until you ask |
 | `on` | the clip's images are fetched as soon as it is previewed |
 
@@ -375,7 +375,7 @@ Ctrl-I while a clip's preview is still loading fetches once it lands, which is a
 A `url` clip (one http(s) URL) gets a card instead: a screenshot of the page's first screen,
 then its title, `site · host` and description, over the URL itself. `[remote] page_thumbnails`
 (`off`/`ask`/`on`, same keys as images: Ctrl-I / `:fetch`) governs it; while it is `off` a URL
-clip shows the same `remote content off · [remote] in config.toml` line. **There is no embedded
+clip shows `set [remote] page_thumbnails = "ask" for page previews`. **There is no embedded
 web view** — `gpui-webview` refuses native Wayland, and the QuickShell dialog's QtWebEngine
 crashes QuickShell — so the card is an image in both GUIs. The daemon makes it: it reads the
 page's `og:` / `twitter:` / `<title>` metadata under the fetch rules, then runs a headless

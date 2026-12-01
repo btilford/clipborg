@@ -460,8 +460,9 @@ Worth knowing before you run a clipboard manager at all:
   prompt.
 - **Previews load nothing from the network unless you opt in.** Rendering a copied
   `![](https://tracker/pixel.gif)` would tell its host what you copied, so both GUIs show
-  remote images as links, with a dim `remote content off` line on URL and remote-image
-  previews so the option can be found. `[remote] preview_images = "ask"` (or `"on"`) lets the **daemon**
+  remote images as links, with a dim line naming the key to set (`set [remote]
+  preview_images = "ask" for remote images`) on URL and remote-image previews so the option
+  can be found. `[remote] preview_images = "ask"` (or `"on"`) lets the **daemon**
   fetch them — the GUIs never do — under fixed rules: never for a clip that looks like a
   credential, http(s) only, no `user:pass@` or token-bearing URLs, no localhost / private /
   link-local / `.local` addresses (checked on every resolved address and every redirect)
