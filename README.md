@@ -29,7 +29,10 @@ replacement with richer metadata and management tooling.
   delete (by id/app/category/kind/age/regex/query), prune.
 - Per-category actions (open in browser, edit file, tmux session, curl,
   web search, save to file, markdown code block, ...) plus user-defined
-  `[[actions]]` in config — `{content_urlenc}` is available for URL templates.
+  `[[actions]]` in config — `{content_urlenc}` is available for URL templates, and
+  `{content_shq}` (the content as one single-quoted POSIX shell word) for a `copy`
+  template that builds a shell command to paste. Never wrap `{content}` in your own quotes
+  for that: a `'` in the clip ends them.
 - `clipborg insert` for external sources (nvim `TextYankPost` hook) with
   filetype/register/line-range metadata.
 - LLM prompt actions: pipe an entry through a prompt file, on either of two
@@ -295,6 +298,11 @@ shows the shape of an override. The excerpt below is the base file, abridged.
 # xdg-open, which picks its own terminal for Terminal=true desktop entries
 # (mimeapps.list / xdg-terminals.list), so an editor handler can still open in
 # a different emulator than this.
+# clipborg runs `<terminal> -e <argv...>` and expects -e to take the rest of the
+# argv as the command (ghostty, kitty, alacritty, foot, wezterm, xterm,
+# konsole). Emulators whose -e takes one *string* instead (xfce4-terminal,
+# gnome-terminal's deprecated -e) break on any argument with a space; point
+# this at a small wrapper script that execs them with the right flag.
 #terminal = "ghostty"
 
 [storage]

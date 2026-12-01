@@ -4,6 +4,10 @@
 //! push feed. Lets a UI (quickshell) avoid spawning a `clipborg` process per
 //! query and avoid polling for new captures.
 //!
+//! The socket is mode 0600 and every connection's peer uid is checked against the
+//! daemon's own: only the user who runs the daemon can talk to it, even when there is no
+//! private `$XDG_RUNTIME_DIR` and the socket sits in the shared temp dir.
+//!
 //! Each request opens its own short-lived `rusqlite::Connection` (WAL +
 //! busy_timeout already make concurrent opens safe — this mirrors how the
 //! CLI already talks to the db, just without the process-spawn cost). Not a
@@ -15,6 +19,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
@@ -39,13 +44,20 @@ impl Subscribers {
 
     fn register(&self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
-        self.0.lock().unwrap().push(tx);
+        self.lock().push(tx);
         rx
     }
 
     pub fn notify_all(&self) {
-        let mut subs = self.0.lock().unwrap();
+        let mut subs = self.lock();
         subs.retain(|tx| tx.send(()).is_ok());
+    }
+
+    /// A list of senders can't be left half-updated, so a thread that panicked holding the
+    /// lock leaves nothing to distrust; ignoring the poison keeps one bad connection from
+    /// taking every later capture notification (and the capture loop) down with it.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<mpsc::Sender<()>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -61,33 +73,189 @@ pub fn socket_path() -> PathBuf {
     clipborg_ipc::socket_path()
 }
 
-/// Bind and serve forever. Meant to run on its own thread; a bind failure
-/// (e.g. another daemon already holds the socket) is reported but not fatal
-/// to the caller — the clipboard-capture loop works fine without this.
-pub fn serve(db_path: &Path, config: &Config, subs: Subscribers) -> Result<()> {
-    let path = socket_path();
-    let _ = std::fs::remove_file(&path); // best-effort: clear a stale socket from a crashed daemon
-    let listener = UnixListener::bind(&path)
-        .with_context(|| format!("binding ipc socket at {}", path.display()))?;
-    debug!(path = %path.display(), "ipc socket listening");
+/// Another daemon answers on the socket. The caller must not start a second capture loop.
+#[derive(Debug)]
+pub struct AlreadyRunning(pub PathBuf);
 
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a clipborg daemon is already running (it answers on {})",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// Claim the socket at [`socket_path`]. See [`bind_at`].
+pub fn bind() -> Result<UnixListener> {
+    bind_at(&socket_path())
+}
+
+/// Bind the ipc socket at `path`. If a daemon already answers there this fails with
+/// [`AlreadyRunning`] and leaves its socket alone; only a socket nobody answers on (a
+/// crashed daemon's) is removed first.
+///
+/// Two daemons started in the same instant can both see no answer; the check only rules out
+/// the case that matters in practice, a second start while one is running.
+pub fn bind_at(path: &Path) -> Result<UnixListener> {
+    if UnixStream::connect(path).is_ok() {
+        return Err(AlreadyRunning(path.to_path_buf()).into());
+    }
+    let _ = std::fs::remove_file(path); // a stale socket from a crashed daemon
+    let listener = UnixListener::bind(path)
+        .with_context(|| format!("binding ipc socket at {}", path.display()))?;
+    // Not left to the umask or to `$XDG_RUNTIME_DIR` being 0700: without a runtime dir the
+    // socket lives in the shared temp dir. `serve` also checks every peer's uid, which covers
+    // the instant between bind and chmod.
+    crate::secure_fs::tighten_file(path)?;
+    debug!(path = %path.display(), "ipc socket listening");
+    Ok(listener)
+}
+
+/// The uid of the process at the other end of `stream`.
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are live, correctly sized out-parameters for SO_PEERCRED.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+/// The uid of the process at the other end of `stream`.
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: `uid` and `gid` are live out-parameters.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+/// Only this daemon's own user may talk to it: the socket serves the whole clipboard
+/// history and runs actions.
+fn peer_is_us(stream: &UnixStream) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let us = unsafe { libc::geteuid() };
+    match peer_uid(stream) {
+        Ok(uid) if uid == us => true,
+        Ok(uid) => {
+            warn!(uid, "ipc: refused a connection from another user");
+            false
+        }
+        Err(e) => {
+            warn!("ipc: refused a connection whose peer can't be identified: {e}");
+            false
+        }
+    }
+}
+
+/// Serve on a listener from [`bind`] forever. Meant to run on its own thread.
+pub fn serve(listener: UnixListener, db_path: &Path, config: &Config, subs: Subscribers) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
+        if !peer_is_us(&stream) {
+            continue;
+        }
         let db_path = db_path.to_path_buf();
         let config = config.clone();
         let subs = subs.clone();
         std::thread::spawn(move || handle_conn(stream, &db_path, &config, &subs));
     }
-    Ok(())
 }
 
+/// The floor of [`max_request_bytes`]. Without a cap one endless line would grow the read
+/// buffer until the daemon runs out of memory.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// The longest request line the daemon reads. Requests are small JSON objects except
+/// `insert`, which carries one clip of up to `max_text_bytes`. JSON escaping can grow that
+/// up to six times (`\u001f` for one control byte), so the cap follows the setting rather
+/// than refusing a clip the daemon would store.
+fn max_request_bytes(config: &Config) -> usize {
+    config
+        .storage
+        .max_text_bytes
+        .saturating_mul(6)
+        .saturating_add(64 * 1024)
+        .max(MAX_REQUEST_BYTES)
+}
+
+enum Request {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Read one newline-terminated request of at most `max` bytes, without the line ending.
+/// `buf` is reused across calls.
+fn read_request(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Request> {
+    use std::io::Read;
+    buf.clear();
+    let n = reader.take(max as u64 + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(Request::Eof);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if buf.len() > max {
+        return Ok(Request::TooLong);
+    }
+    String::from_utf8(std::mem::take(buf))
+        .map(Request::Line)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// One thread per connection, for the life of the connection. Clients are the user's own
+/// front-ends (the peer uid is checked), a handful at a time, so there is no pool.
 fn handle_conn(mut stream: UnixStream, db_path: &Path, config: &Config, subs: &Subscribers) {
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
-    let reader = BufReader::new(reader_stream);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    let mut reader = BufReader::new(reader_stream);
+    let mut buf = Vec::new();
+    let max = max_request_bytes(config);
+    loop {
+        let line = match read_request(&mut reader, &mut buf, max) {
+            Ok(Request::Line(line)) => line,
+            Ok(Request::Eof) | Err(_) => break,
+            Ok(Request::TooLong) => {
+                // The rest of the line is still unread, so there is no next request to
+                // find: answer, then close.
+                let msg = format!("request too long (over {max} bytes)");
+                let _ = write_line(&mut stream, &json!({"error": msg}));
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -189,39 +357,25 @@ fn stream_llm(
         }
     };
 
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
     let timeout = std::time::Duration::from_secs(config.llm.timeout_secs);
     let rx = match backend {
         crate::llm::Backend::Api(target) => crate::llm::api::run_prompt_streaming(
             target,
             composed,
             config.llm.api_timeouts(),
-            cancel,
+            cancel.clone(),
         ),
         crate::llm::Backend::Harness(harness) => crate::llm::run_harness_streaming(
             harness,
             composed,
             timeout,
             config.llm.max_output_bytes,
-            cancel,
+            cancel.clone(),
         ),
     };
 
-    let mut buf = String::new();
-    let mut failure = None;
-    for delta in rx {
-        match delta {
-            crate::llm::api::Delta::Text(text) => {
-                write_line(stream, &json!({"event": "delta", "text": text}))?;
-                buf.push_str(&text);
-            }
-            crate::llm::api::Delta::Done => break,
-            crate::llm::api::Delta::Error(msg) => {
-                failure = Some(msg);
-                break;
-            }
-        }
-    }
+    let (buf, failure) = relay_deltas(stream, &rx, &cancel)?;
 
     if let Some(msg) = failure {
         write_line(stream, &json!({"event": "error", "message": msg}))?;
@@ -257,6 +411,67 @@ fn stream_llm(
         }
     }
     write_line(stream, &done)
+}
+
+/// Sets the run's cancel flag when dropped, so every way out of [`relay_deltas`] (a failed
+/// write, a hung-up client) stops the harness or the HTTP stream. After a normal finish the
+/// producer is already done and the flag is moot.
+struct CancelOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How often a stream that has nothing to write checks whether its client is still there.
+const HANGUP_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Write each text delta to the client as it arrives. Returns the whole text and the
+/// producer's error, if it sent one; `Err` only when the client is gone, which cancels the
+/// run.
+///
+/// A harness sends nothing until it exits, and a model can think for a long time before its
+/// first token, so a failed write alone would notice a disconnect only at the very end, after
+/// the tokens were spent. The wait therefore also polls the socket for a hang-up.
+fn relay_deltas(
+    stream: &mut UnixStream,
+    rx: &mpsc::Receiver<crate::llm::api::Delta>,
+    cancel: &AtomicBool,
+) -> std::io::Result<(String, Option<String>)> {
+    use crate::llm::api::Delta;
+    let _cancel = CancelOnDrop(cancel);
+    let mut buf = String::new();
+    loop {
+        match rx.recv_timeout(HANGUP_POLL) {
+            Ok(Delta::Text(text)) => {
+                write_line(stream, &json!({"event": "delta", "text": text}))?;
+                buf.push_str(&text);
+            }
+            Ok(Delta::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok((buf, None)),
+            Ok(Delta::Error(msg)) => return Ok((buf, Some(msg))),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if peer_hung_up(stream) {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+            }
+        }
+    }
+}
+
+/// Whether the client closed its end. `POLLHUP` only, not end-of-input: a client that is
+/// done *sending* (`shutdown(SHUT_WR)`, as `socat` does at the end of its stdin) is still
+/// reading the answer.
+fn peer_hung_up(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one live pollfd, count 1, zero timeout.
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 fn write_line(stream: &mut UnixStream, v: &Value) -> std::io::Result<()> {
@@ -367,14 +582,11 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(e) => e,
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
-            let all = config.all_actions();
-            let Some(action) = all.iter().find(|a| a.id == action_id) else {
-                return (
-                    json!({"error": format!("no such action: {action_id}")}),
-                    false,
-                );
+            let action = match config.action_for(&entry, &action_id) {
+                Ok(a) => a,
+                Err(e) => return (json!({"error": e.to_string()}), false),
             };
-            match crate::actions::run(action, &entry, config.terminal.as_deref()) {
+            match crate::actions::run(&action, &entry, config.terminal.as_deref()) {
                 Ok(()) => {
                     let _ = db::touch(&conn, id);
                     (json!({"ok": true}), true)
@@ -824,6 +1036,217 @@ mod tests {
             };
             db::insert_or_merge(&conn, &e, 5).unwrap();
         }
+    }
+
+    /// A second daemon must not take over the socket of a live one: it would wipe the
+    /// first one's session pins and both would capture.
+    #[test]
+    fn a_second_bind_is_refused_while_the_first_daemon_answers() {
+        let scratch = ScratchDb::new("second-bind");
+        let sock = scratch.0.join("clipborg.sock");
+        let first = bind_at(&sock).unwrap();
+
+        let err = bind_at(&sock).unwrap_err();
+        assert!(format!("{err:#}").contains("already running"), "{err:#}");
+        // the first daemon's socket is still there and still accepts
+        let _client = UnixStream::connect(&sock).unwrap();
+        assert!(first.accept().is_ok());
+    }
+
+    /// The socket is the user's alone, whatever the umask, and a same-user peer is let in.
+    #[test]
+    fn the_socket_is_private_and_admits_its_own_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDb::new("private-bind");
+        let sock = scratch.0.join("clipborg.sock");
+        let listener = bind_at(&sock).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+
+        let _client = UnixStream::connect(&sock).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        assert_eq!(peer_uid(&server_side).unwrap(), unsafe { libc::geteuid() });
+        assert!(peer_is_us(&server_side));
+    }
+
+    /// A client that hangs up while nothing is being written (a harness still running, a
+    /// model still thinking) cancels the run instead of letting it burn tokens to the end.
+    #[test]
+    fn a_hung_up_client_cancels_a_silent_stream() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        drop(client);
+        let t = std::time::Instant::now();
+        assert!(relay_deltas(&mut server, &rx, &cancel).is_err());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_failed_write_cancels_the_stream() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        drop(client);
+        tx.send(crate::llm::api::Delta::Text("token".into()))
+            .unwrap();
+        assert!(relay_deltas(&mut server, &rx, &cancel).is_err());
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    /// Done-sending is not gone: a client that shut down its write half still gets the answer.
+    #[test]
+    fn a_half_closed_client_still_gets_the_stream() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(HANGUP_POLL * 2);
+            tx.send(crate::llm::api::Delta::Text("late".into()))
+                .unwrap();
+            tx.send(crate::llm::api::Delta::Done).unwrap();
+        });
+        let (text, failure) = relay_deltas(&mut server, &rx, &cancel).unwrap();
+        producer.join().unwrap();
+        assert_eq!((text.as_str(), failure), ("late", None));
+        let mut reply = String::new();
+        BufReader::new(&client).read_line(&mut reply).unwrap();
+        assert!(reply.contains("late"), "{reply}");
+    }
+
+    /// `act` runs only an action the entry's category offers, as `actions` lists them: a
+    /// file action on a text clip would run `xdg-open ""`.
+    #[test]
+    fn act_refuses_an_action_for_another_category() {
+        let scratch = ScratchDb::new("act-category");
+        let db = scratch.path();
+        seed(&db);
+        let config = Config::default();
+        let (resp, changed) = handle_op(
+            "act",
+            &json!({"op": "act", "id": 1, "action": "open-file"}),
+            &db,
+            &config,
+        );
+        assert!(!changed);
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("does not apply")),
+            "{resp}"
+        );
+        let (resp, _) = handle_op(
+            "act",
+            &json!({"op": "act", "id": 1, "action": "no-such"}),
+            &db,
+            &config,
+        );
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("no such action")),
+            "{resp}"
+        );
+    }
+
+    #[test]
+    fn a_poisoned_subscriber_list_still_notifies() {
+        let subs = Subscribers::new();
+        let rx = subs.register();
+        let poisoner = subs.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.0.lock().unwrap();
+            panic!("poison the subscriber mutex");
+        })
+        .join();
+        assert!(subs.0.is_poisoned());
+
+        subs.notify_all();
+        assert!(rx.try_recv().is_ok());
+        let _late = subs.register();
+    }
+
+    #[test]
+    fn request_lines_are_bounded() {
+        let max = 64;
+        let mut r = std::io::Cursor::new(b"{\"op\":\"get\"}\r\n\nlast".to_vec());
+        let mut buf = Vec::new();
+        let mut next = |r: &mut std::io::Cursor<Vec<u8>>| read_request(r, &mut buf, max).unwrap();
+        assert!(matches!(next(&mut r), Request::Line(l) if l == "{\"op\":\"get\"}"));
+        assert!(matches!(next(&mut r), Request::Line(l) if l.is_empty()));
+        assert!(matches!(next(&mut r), Request::Line(l) if l == "last"));
+        assert!(matches!(next(&mut r), Request::Eof));
+
+        let mut exact = vec![b'x'; max];
+        exact.push(b'\n');
+        let mut r = std::io::Cursor::new(exact);
+        assert!(matches!(next(&mut r), Request::Line(l) if l.len() == max));
+
+        let mut r = std::io::Cursor::new(vec![b'x'; max + 1]);
+        assert!(matches!(next(&mut r), Request::TooLong));
+    }
+
+    /// The cap never refuses an `insert` of a clip the daemon would store.
+    #[test]
+    fn the_request_cap_fits_the_largest_storable_clip() {
+        let mut config = Config::default();
+        assert!(max_request_bytes(&config) >= MAX_REQUEST_BYTES);
+        config.storage.max_text_bytes = 10;
+        assert_eq!(max_request_bytes(&config), MAX_REQUEST_BYTES);
+
+        config.storage.max_text_bytes = 1000;
+        let clip = "\u{1f}".repeat(1000);
+        let req = serde_json::to_string(&json!({"op": "insert", "text": clip})).unwrap();
+        config.storage.max_text_bytes = MAX_REQUEST_BYTES;
+        let big = "\u{1f}".repeat(MAX_REQUEST_BYTES);
+        let big_req = serde_json::to_string(&json!({"op": "insert", "text": big})).unwrap();
+        assert!(req.len() <= max_request_bytes(&config));
+        assert!(
+            big_req.len() <= max_request_bytes(&config),
+            "{}",
+            big_req.len()
+        );
+    }
+
+    /// An endless line gets an error reply and the connection is closed, instead of the
+    /// daemon buffering it until it runs out of memory.
+    #[test]
+    fn an_over_long_request_is_answered_with_an_error_and_closed() {
+        let scratch = ScratchDb::new("long-line");
+        let db = scratch.path();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let config = Config::default();
+        let max = max_request_bytes(&config);
+        let subs = Subscribers::new();
+        let t = std::thread::spawn(move || handle_conn(server, &db, &config, &subs));
+
+        let writer = {
+            let mut client = client.try_clone().unwrap();
+            // the server stops reading at the cap, so this write may fail midway: fine
+            std::thread::spawn(move || {
+                let _ = client.write_all(&vec![b'x'; max * 2]);
+            })
+        };
+        let mut reply = String::new();
+        BufReader::new(&mut client).read_line(&mut reply).unwrap();
+        assert!(reply.contains("too long"), "{reply}");
+        t.join().unwrap();
+        drop(client);
+        writer.join().unwrap();
+    }
+
+    /// A socket file nobody listens on is what a crashed daemon leaves behind: reclaim it.
+    #[test]
+    fn a_stale_socket_is_reclaimed() {
+        let scratch = ScratchDb::new("stale-bind");
+        let sock = scratch.0.join("clipborg.sock");
+        drop(UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists(), "a dropped listener leaves its socket file");
+
+        let _listener = bind_at(&sock).unwrap();
+        assert!(UnixStream::connect(&sock).is_ok());
     }
 
     /// The GUI's "all" tab sends `category: ""`. Listing with it shows everything; a bulk

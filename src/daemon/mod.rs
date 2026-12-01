@@ -22,6 +22,17 @@ pub fn run(config: &Config) -> Result<()> {
     if crate::secure_fs::ensure_data_dir(&image_dir, data_root.as_deref())? {
         crate::secure_fs::tighten_files_in(&image_dir)?;
     }
+    // Claim the socket before anything that assumes this is the only daemon: a second one
+    // would wipe the first one's session pins below, then capture alongside it. Any other
+    // bind failure only costs the ipc front-ends — capture works without it.
+    let listener = match crate::ipc::bind() {
+        Ok(l) => Some(l),
+        Err(e) if e.is::<crate::ipc::AlreadyRunning>() => return Err(e),
+        Err(e) => {
+            warn!("ipc server not started: {e:#}");
+            None
+        }
+    };
     let conn_db = db::open(&db_path)?;
     // Session-scoped pins protect an entry only until the daemon restarts. This
     // must live here, not in db::open(), which every CLI subcommand also calls —
@@ -36,15 +47,11 @@ pub fn run(config: &Config) -> Result<()> {
 
     let subs = crate::ipc::Subscribers::new();
     crate::remote::metadata::start(db_path.clone(), config.clone(), subs.clone());
-    {
+    if let Some(listener) = listener {
         let db_path = db_path.clone();
         let config = config.clone();
         let subs = subs.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = crate::ipc::serve(&db_path, &config, subs) {
-                warn!("ipc server exited: {e:#}");
-            }
-        });
+        std::thread::spawn(move || crate::ipc::serve(listener, &db_path, &config, subs));
     }
 
     // Fill the model cache for any `discover = true` provider, off the capture

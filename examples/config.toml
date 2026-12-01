@@ -29,6 +29,10 @@
 # Does NOT affect `open`-mode actions: those go through xdg-open, which picks its own
 # terminal for Terminal=true desktop entries (mimeapps.list / xdg-terminals.list), so an
 # editor handler can still open in a different emulator than this.
+# Run as `<terminal> -e <argv...>`: -e must take the rest of the argv as the command, as in
+# ghostty, kitty, alacritty, foot, wezterm, xterm and konsole. An emulator whose -e takes a
+# single command *string* (xfce4-terminal, gnome-terminal's deprecated -e) breaks on any
+# argument with a space — point this at a wrapper script that execs it the right way.
 terminal = "ghostty"
 
 [storage]
@@ -262,7 +266,11 @@ zed = ""
 id = "open-url"              # stable id; matching a built-in's id replaces it
 label = "Open URL"           # shown in the action menu
 categories = ["url"]         # entry categories this applies to; [] = all
-template = ["xdg-open", "{content}"]  # argv; {content} is substituted per-element
+template = ["xdg-open", "{content}"]  # argv; {content} is substituted per-element.
+                             # Also: {content_urlenc} (URL query value), {content_shq}
+                             # (one single-quoted shell word, for a copy-mode command
+                             # line), {file_uri} (file:// URI of {path}, escaped), {url}
+                             # {path} {dir} {basename} {id} {first_line}
 mode = "exec"                # exec: spawn detached | copy: replace clipboard with stdout
                              # terminal: run inside the `terminal` emulator above
 cwd = "~"                    # working dir for the spawn; unset = clipborg's cwd

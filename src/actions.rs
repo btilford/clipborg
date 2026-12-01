@@ -10,7 +10,9 @@
 //! into a shell string: `Exec`/`Terminal` actions pass the rendered Vec<String>
 //! straight to `Command`, so clipboard content containing shell metacharacters
 //! can't break out of the intended argv. `Copy` actions never execute
-//! anything — the rendered text just becomes the new clipboard content.
+//! anything — the rendered text just becomes the new clipboard content. That text
+//! may still be a command line the user pastes into a shell (`curl-cmd`), so such a
+//! template uses `{content_shq}`, never `'{content}'`.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -29,6 +31,10 @@ pub enum ActionMode {
     Exec,
     /// Render the template, run it inside the configured terminal
     /// (`terminal` in config, else `$TERMINAL`, else `ghostty`) with `-e`.
+    ///
+    /// The argv guarantee holds only for an emulator whose `-e` takes the rest of the argv
+    /// as the command (ghostty, kitty, alacritty, foot, xterm, ...). One whose `-e` takes a
+    /// single string (xfce4-terminal) re-splits it; the README says to wrap such a terminal.
     Terminal,
 }
 
@@ -72,7 +78,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "curl-cmd".into(),
             label: "Copy as curl command".into(),
             categories: vec!["url".into()],
-            template: vec!["curl -sL '{content}'".into()],
+            template: vec!["curl -sL {content_shq}".into()],
             mode: Copy,
             cwd: None,
         },
@@ -115,11 +121,11 @@ pub fn builtin_actions() -> Vec<Action> {
             mode: Exec,
             cwd: None,
         },
-        // -- file-path --
+        // -- file-path (and image-path: a path that points at an image) --
         Action {
             id: "open-file".into(),
             label: "Open file".into(),
-            categories: vec!["file-path".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
             template: vec![platform::open_command().into(), "{path}".into()],
             mode: Exec,
             cwd: None,
@@ -141,7 +147,7 @@ pub fn builtin_actions() -> Vec<Action> {
         Action {
             id: "reveal-file".into(),
             label: "Reveal in file manager".into(),
-            categories: vec!["file-path".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
             template: vec![platform::open_command().into(), "{dir}".into()],
             mode: Exec,
             cwd: None,
@@ -149,7 +155,7 @@ pub fn builtin_actions() -> Vec<Action> {
         Action {
             id: "tmux-file-dir".into(),
             label: "tmux session here".into(),
-            categories: vec!["file-path".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
             template: vec![
                 "sh".into(),
                 "-c".into(),
@@ -164,8 +170,8 @@ pub fn builtin_actions() -> Vec<Action> {
         Action {
             id: "copy-file-uri".into(),
             label: "Copy as file:// URI".into(),
-            categories: vec!["file-path".into()],
-            template: vec!["file://{path}".into()],
+            categories: vec!["file-path".into(), "image-path".into()],
+            template: vec!["{file_uri}".into()],
             mode: Copy,
             cwd: None,
         },
@@ -278,10 +284,6 @@ pub fn applicable<'a>(actions: &'a [Action], entry: &Entry) -> Vec<&'a Action> {
         .collect()
 }
 
-fn strip_file_uri(s: &str) -> &str {
-    s.strip_prefix("file://").unwrap_or(s)
-}
-
 fn expand_tilde(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
@@ -301,11 +303,11 @@ pub(crate) fn entry_path(e: &Entry) -> Option<String> {
             .as_deref()?
             .lines()
             .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
-            .map(|l| strip_file_uri(l.trim()).to_string()),
-        "file-path" => e
+            .map(|l| crate::uri::file_uri_path(l.trim())),
+        "file-path" | "image-path" => e
             .content
             .as_deref()
-            .map(|c| expand_tilde(strip_file_uri(c.trim()))),
+            .map(|c| expand_tilde(&crate::uri::file_uri_path(c.trim()))),
         _ => e.file_path.clone(),
     }
 }
@@ -343,6 +345,12 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+/// One POSIX shell word: `s` in single quotes, each `'` written as `'\''`. Nothing inside
+/// single quotes is special to `sh`, so the word is always exactly `s`.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let content = e.content.clone().unwrap_or_default();
     let path = entry_path(e).unwrap_or_default();
@@ -350,8 +358,13 @@ pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let basename = entry_basename(&dir);
     let id = e.id.to_string();
     let urlenc = urlencode(&content);
-    let values: [(&str, &str); 8] = [
+    let shq = shell_quote(&content);
+    // `{path}` is a decoded path; a URI of it escapes everything but the separators.
+    let file_uri = format!("file://{}", urlencode(&path).replace("%2F", "/"));
+    let values: [(&str, &str); 10] = [
         ("{content_urlenc}", &urlenc),
+        ("{content_shq}", &shq),
+        ("{file_uri}", &file_uri),
         ("{content}", &content),
         ("{url}", &content),
         ("{path}", &path),
@@ -402,19 +415,21 @@ pub fn run(action: &Action, entry: &Entry, terminal: Option<&str>) -> Result<()>
             let text = args.join(" ");
             copyback::copy_text(&text)
         }
-        ActionMode::Exec => spawn_detached(&args, action.cwd.as_deref(), entry),
+        ActionMode::Exec => spawn_detached(&args, action.cwd.as_deref(), entry).map(drop),
         ActionMode::Terminal => {
             let terminal = terminal
                 .map(str::to_owned)
                 .unwrap_or_else(|| std::env::var("TERMINAL").unwrap_or_else(|_| "ghostty".into()));
             let mut full = vec![terminal, "-e".into()];
             full.extend(args);
-            spawn_detached(&full, action.cwd.as_deref(), entry)
+            spawn_detached(&full, action.cwd.as_deref(), entry).map(drop)
         }
     }
 }
 
-fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<()> {
+/// Spawn `args` in its own session and return its pid once it has survived a short grace
+/// window (or exited cleanly within it).
+fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<u32> {
     let Some((program, rest)) = args.split_first() else {
         bail!("action has an empty template");
     };
@@ -439,6 +454,7 @@ fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<(
         cmd.current_dir(expand_tilde(&render_one(cwd, entry)));
     }
     let mut child = cmd.spawn().with_context(|| format!("spawning {program}"))?;
+    let pid = child.id();
     // Fire-and-forget, but give it a ~300ms grace window: a handler that dies
     // immediately (bad path, terminal-only app with no terminal) gets reported
     // instead of silently doing nothing. Anything still running is fine.
@@ -448,10 +464,13 @@ fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<(
             if !status.success() {
                 bail!("{program} exited immediately with {status}");
             }
-            return Ok(());
+            return Ok(pid);
         }
     }
-    Ok(())
+    // Still running, and still our child: someone has to wait for it, or every launch
+    // that outlives the grace window (an editor, a viewer) stays a zombie in the daemon.
+    std::thread::spawn(move || child.wait());
+    Ok(pid)
 }
 
 #[cfg(test)]
@@ -544,6 +563,57 @@ mod tests {
         assert_eq!(entry_dir(&e), "/tmp");
     }
 
+    /// A path that points at an image is a path: it resolves like `file-path` and gets the
+    /// file actions, except opening it in a text editor.
+    #[test]
+    fn image_paths_are_file_paths() {
+        let e = entry("image-path", Some("file:///tmp/shots/a%20b.png"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/shots/a b.png");
+        assert_eq!(entry_dir(&e), "/tmp/shots");
+        let e = entry("image-path", Some("~/shots/grab.PNG"));
+        assert!(entry_path(&e).unwrap().ends_with("/shots/grab.PNG"));
+        assert!(entry_path(&e).unwrap().starts_with('/'));
+
+        let actions = builtin_actions();
+        let ids: Vec<&str> = applicable(&actions, &e)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        for id in ["open-file", "reveal-file", "tmux-file-dir", "copy-file-uri"] {
+            assert!(ids.contains(&id), "{id}: {ids:?}");
+        }
+        assert!(!ids.contains(&"edit-file"), "{ids:?}");
+    }
+
+    /// `{path}` is decoded, so the URI built from it has to be encoded again.
+    #[test]
+    fn copy_file_uri_round_trips_escapes() {
+        let copy = builtin_actions()
+            .into_iter()
+            .find(|a| a.id == "copy-file-uri")
+            .unwrap();
+        for (clip, uri) in [
+            ("file:///tmp/a%20b.txt", "file:///tmp/a%20b.txt"),
+            ("/tmp/€ #1.txt", "file:///tmp/%E2%82%AC%20%231.txt"),
+            ("/tmp/plain-file_1.txt", "file:///tmp/plain-file_1.txt"),
+        ] {
+            let e = entry("file-path", Some(clip));
+            assert_eq!(render(&copy.template, &e).join(" "), uri, "{clip}");
+        }
+    }
+
+    /// A file manager's uri-list escapes spaces and non-ASCII; the path must not keep them.
+    #[test]
+    fn file_uris_are_percent_decoded() {
+        let e = entry("files", Some("file:///tmp/a%20b.txt\nfile:///tmp/c.txt"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/a b.txt");
+        let e = entry("file-path", Some("file:///tmp/%E2%82%AC%20x.txt"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/€ x.txt");
+        // a plain path is already a path: its `%` is part of the name
+        let e = entry("file-path", Some("/tmp/100%25.txt"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/100%25.txt");
+    }
+
     #[test]
     fn exec_action_reports_immediate_failure() {
         let a = Action {
@@ -575,6 +645,25 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 
+    /// A launch that outlives the grace window is still reaped when it exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_running_launch_is_reaped() {
+        let args: Vec<String> = ["sleep", "0.5"].map(String::from).into();
+        let pid = spawn_detached(&args, None, &entry("text", Some("x"))).unwrap();
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // gone from /proc entirely once reaped; a zombie would stay, in state Z
+        while std::path::Path::new(&stat).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pid {pid} not reaped: {}",
+                std::fs::read_to_string(&stat).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn text_entries_have_actions() {
         let actions = builtin_actions();
@@ -596,6 +685,33 @@ mod tests {
             rendered,
             "https://duckduckgo.com/?q=rust%20ratatui%20%26%20100%25%20jazz%3F"
         );
+    }
+
+    /// `curl-cmd` builds a shell string for the user to paste. A URL may contain `'`
+    /// (`\S+` matches it), so the content must be quoted, not wrapped in bare quotes.
+    #[test]
+    fn curl_cmd_quotes_content_for_the_shell() {
+        let url = "https://x/'$(touch pwned)'";
+        let e = entry("url", Some(url));
+        let curl = builtin_actions()
+            .into_iter()
+            .find(|a| a.id == "curl-cmd")
+            .unwrap();
+        let cmd = render(&curl.template, &e).join(" ");
+        assert_eq!(cmd, r#"curl -sL 'https://x/'\''$(touch pwned)'\'''"#);
+        // and a POSIX shell hands curl exactly the URL back, running nothing
+        let out = Command::new("sh")
+            .args(["-c", &cmd.replacen("curl -sL", "printf %s", 1)])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), url);
+    }
+
+    #[test]
+    fn shell_quote_edge_cases() {
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("'"), r#"''\'''"#);
     }
 
     #[test]
