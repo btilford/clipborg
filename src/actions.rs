@@ -10,7 +10,9 @@
 //! into a shell string: `Exec`/`Terminal` actions pass the rendered Vec<String>
 //! straight to `Command`, so clipboard content containing shell metacharacters
 //! can't break out of the intended argv. `Copy` actions never execute
-//! anything — the rendered text just becomes the new clipboard content.
+//! anything — the rendered text just becomes the new clipboard content. That text
+//! may still be a command line the user pastes into a shell (`curl-cmd`), so such a
+//! template uses `{content_shq}`, never `'{content}'`.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -72,7 +74,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "curl-cmd".into(),
             label: "Copy as curl command".into(),
             categories: vec!["url".into()],
-            template: vec!["curl -sL '{content}'".into()],
+            template: vec!["curl -sL {content_shq}".into()],
             mode: Copy,
             cwd: None,
         },
@@ -343,6 +345,12 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+/// One POSIX shell word: `s` in single quotes, each `'` written as `'\''`. Nothing inside
+/// single quotes is special to `sh`, so the word is always exactly `s`.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let content = e.content.clone().unwrap_or_default();
     let path = entry_path(e).unwrap_or_default();
@@ -350,8 +358,10 @@ pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let basename = entry_basename(&dir);
     let id = e.id.to_string();
     let urlenc = urlencode(&content);
-    let values: [(&str, &str); 8] = [
+    let shq = shell_quote(&content);
+    let values: [(&str, &str); 9] = [
         ("{content_urlenc}", &urlenc),
+        ("{content_shq}", &shq),
         ("{content}", &content),
         ("{url}", &content),
         ("{path}", &path),
@@ -596,6 +606,33 @@ mod tests {
             rendered,
             "https://duckduckgo.com/?q=rust%20ratatui%20%26%20100%25%20jazz%3F"
         );
+    }
+
+    /// `curl-cmd` builds a shell string for the user to paste. A URL may contain `'`
+    /// (`\S+` matches it), so the content must be quoted, not wrapped in bare quotes.
+    #[test]
+    fn curl_cmd_quotes_content_for_the_shell() {
+        let url = "https://x/'$(touch pwned)'";
+        let e = entry("url", Some(url));
+        let curl = builtin_actions()
+            .into_iter()
+            .find(|a| a.id == "curl-cmd")
+            .unwrap();
+        let cmd = render(&curl.template, &e).join(" ");
+        assert_eq!(cmd, r#"curl -sL 'https://x/'\''$(touch pwned)'\'''"#);
+        // and a POSIX shell hands curl exactly the URL back, running nothing
+        let out = Command::new("sh")
+            .args(["-c", &cmd.replacen("curl -sL", "printf %s", 1)])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), url);
+    }
+
+    #[test]
+    fn shell_quote_edge_cases() {
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("'"), r#"''\'''"#);
     }
 
     #[test]

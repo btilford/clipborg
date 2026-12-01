@@ -29,7 +29,10 @@ replacement with richer metadata and management tooling.
   delete (by id/app/category/kind/age/regex/query), prune.
 - Per-category actions (open in browser, edit file, tmux session, curl,
   web search, save to file, markdown code block, ...) plus user-defined
-  `[[actions]]` in config — `{content_urlenc}` is available for URL templates.
+  `[[actions]]` in config — `{content_urlenc}` is available for URL templates, and
+  `{content_shq}` (the content as one single-quoted POSIX shell word) for a `copy`
+  template that builds a shell command to paste. Never wrap `{content}` in your own quotes
+  for that: a `'` in the clip ends them.
 - `clipborg insert` for external sources (nvim `TextYankPost` hook) with
   filetype/register/line-range metadata.
 - LLM prompt actions: pipe an entry through a prompt file, on either of two
