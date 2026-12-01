@@ -167,7 +167,7 @@ pub fn builtin_actions() -> Vec<Action> {
             id: "copy-file-uri".into(),
             label: "Copy as file:// URI".into(),
             categories: vec!["file-path".into(), "image-path".into()],
-            template: vec!["file://{path}".into()],
+            template: vec!["{file_uri}".into()],
             mode: Copy,
             cwd: None,
         },
@@ -355,9 +355,12 @@ pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let id = e.id.to_string();
     let urlenc = urlencode(&content);
     let shq = shell_quote(&content);
-    let values: [(&str, &str); 9] = [
+    // `{path}` is a decoded path; a URI of it escapes everything but the separators.
+    let file_uri = format!("file://{}", urlencode(&path).replace("%2F", "/"));
+    let values: [(&str, &str); 10] = [
         ("{content_urlenc}", &urlenc),
         ("{content_shq}", &shq),
+        ("{file_uri}", &file_uri),
         ("{content}", &content),
         ("{url}", &content),
         ("{path}", &path),
@@ -570,6 +573,23 @@ mod tests {
             assert!(ids.contains(&id), "{id}: {ids:?}");
         }
         assert!(!ids.contains(&"edit-file"), "{ids:?}");
+    }
+
+    /// `{path}` is decoded, so the URI built from it has to be encoded again.
+    #[test]
+    fn copy_file_uri_round_trips_escapes() {
+        let copy = builtin_actions()
+            .into_iter()
+            .find(|a| a.id == "copy-file-uri")
+            .unwrap();
+        for (clip, uri) in [
+            ("file:///tmp/a%20b.txt", "file:///tmp/a%20b.txt"),
+            ("/tmp/€ #1.txt", "file:///tmp/%E2%82%AC%20%231.txt"),
+            ("/tmp/plain-file_1.txt", "file:///tmp/plain-file_1.txt"),
+        ] {
+            let e = entry("file-path", Some(clip));
+            assert_eq!(render(&copy.template, &e).join(" "), uri, "{clip}");
+        }
     }
 
     /// A file manager's uri-list escapes spaces and non-ASCII; the path must not keep them.
