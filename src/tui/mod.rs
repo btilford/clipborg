@@ -3466,14 +3466,15 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
 /// The detail pane's fixed `label: value` fields, one group per line. A group's pairs pack
 /// into `width` columns two spaces apart, and a pair that would not fit starts the next
 /// line — so a narrow pane wraps between pairs, never between a label and its value. A
-/// single pair wider than the pane is left to the paragraph's own wrap.
+/// single pair wider than the pane is left to the paragraph's own wrap. A field with no
+/// value is left out, label and all.
 fn field_lines(groups: &[Vec<(&str, String)>], width: u16) -> Vec<Line<'static>> {
     const SEP: &str = "  ";
     let width = usize::from(width);
     let mut out = Vec::new();
     for group in groups {
         let mut line = String::new();
-        for (label, value) in group {
+        for (label, value) in group.iter().filter(|(_, v)| !v.trim().is_empty()) {
             let pair = format!("{label}: {value}");
             if !line.is_empty() {
                 if Span::raw(line.as_str()).width() + SEP.len() + Span::raw(pair.as_str()).width()
@@ -4601,6 +4602,21 @@ mod tests {
             text(20),
             ["id: 7  kind: text", "created: 1h ago", "modified: 1h ago"]
         );
+    }
+
+    /// An entry with no source and no pin mode shows neither label; with them, both show.
+    #[test]
+    fn empty_metadata_fields_are_hidden() {
+        let s = preview_screen(three_line_clip(), 160, 48);
+        assert!(!s.contains("source:"), "{s}");
+        assert!(!s.contains("pin:"), "{s}");
+        let mut e = three_line_clip();
+        (e.source, e.pin_mode) = ("wayland".into(), "none".into());
+        let s = preview_screen(e, 160, 48);
+        assert!(s.contains("source: wayland  pin: none"), "{s}");
+
+        let groups = [vec![("a", String::new()), ("b", " ".to_string())]];
+        assert!(field_lines(&groups, 80).is_empty());
     }
 
     /// At 80 columns the detail pane is ~31 wide: every pair still reads on one row.
