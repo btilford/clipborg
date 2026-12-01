@@ -415,8 +415,10 @@ move on.
 **Ctrl-Space does what Space does from any pane** — filter, list or preview — on the selected
 media clip (the player only ever holds the selected clip, so that is also the one playing). With
 no media clip selected it does nothing and the filter gets no space. While a clip is open the
-status line, in every pane, says `▶ playing · Ctrl+Space pause` or `⏸ paused · Ctrl+Space play`,
-which also covers audio-only clips, which have no video surface. If an input method (fcitx5,
+status line, in every pane, says `▶ playing · Ctrl+Space pause`, `⏸ paused · Ctrl+Space play`
+or, once it has run out, `■ ended · Ctrl+Space replay`, which also covers audio-only clips, which
+have no video surface. The hint stays out of the way while a clip is still loading (Space pressed,
+not started yet) and while a status message is up. If an input method (fcitx5,
 ibus) grabs `Ctrl-Space`, `:play` / `:pl` still works.
 
 A URL clip plays too when `[remote] media = "ask"`: Space asks the daemon (`fetch kind=media`,
@@ -524,7 +526,7 @@ are logical, because of its exclusive keyboard grab).
 | click a tab / ⚙ | switch tab / settings | ✅ | |
 | Ctrl-I | load the previewed clip's remote images, or a URL clip's page card (`fetch`) | ✅ | any focus; `[remote]` ask/on; also `:fetch` |
 | Space, ←/→, m (preview, media clip) | play / pause (fetching remote media first), seek 5 s, mute | ✅ | only on a media clip in preview focus; also `:play`; never autoplays |
-| Ctrl-Space | play / pause the selected media clip | ✅ | any focus; playing / paused hint in the status line; also `:play` |
+| Ctrl-Space | play / pause the selected media clip | ✅ | any focus; playing / paused / ended hint in the status line (hidden while loading or while a status shows); also `:play` |
 | Ctrl-L | LLM prompt list (`llm_prompts`) | ✅ | gated on `features.llm.enabled`; greyed rows show their reason; also `:llm` |
 | Enter / click (LLM list) | run, streamed into the result view (`llm_stream`) | ✅ | a greyed prompt shows its reason instead of running |
 | t (LLM list) | run in a background tmux session (`llm` op, `mode: tmux`) | ✅ | gated on `features.llm.tmux`; notify-send, then the popup closes |

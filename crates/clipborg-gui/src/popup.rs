@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::keymap::{self, Cmd, Focus, Key, Overlay, SettingsMode};
-use crate::media_slot::MediaPlayer;
+use crate::media_slot::{MediaPlayer, PlayState};
 use crate::model::{Click, Model, Row, RowKind, parse_duration_secs};
 use crate::preview;
 use crate::settings;
@@ -638,13 +638,16 @@ impl Popup {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        self.request_or(req, cx, done, |_, _| {});
+        self.request_or(req, None, cx, done, |_, _| {});
     }
 
     /// [`Self::request`], plus `failed` after the error has gone to the status line.
+    /// `seq` is a list/registers query's [`Self::query_seq`]: once a newer query has gone
+    /// out, this one's failure no longer says whether the daemon is down.
     fn request_or<T: DeserializeOwned + Send + 'static>(
         &mut self,
         req: Request,
+        seq: Option<u64>,
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         failed: impl FnOnce(&mut Self, &anyhow::Error) + 'static,
@@ -661,7 +664,8 @@ impl Popup {
                         done(this, v, cx)
                     }
                     Err(e) => {
-                        this.daemon_down |= client::is_unreachable(&e);
+                        this.daemon_down |=
+                            failure_marks_down(client::is_unreachable(&e), seq, this.query_seq);
                         this.status = Some(format!("{e:#}").into());
                         failed(this, &e);
                     }
@@ -697,6 +701,7 @@ impl Popup {
         if matches!(req, Request::Registers) {
             self.request_or(
                 req,
+                Some(seq),
                 cx,
                 move |this, r: RegistersResp, cx| {
                     if seq == this.query_seq {
@@ -712,6 +717,7 @@ impl Popup {
         }
         self.request_or(
             req,
+            Some(seq),
             cx,
             move |this, r: ListResp, cx| {
                 // A slow answer to a query the user has since typed past is dropped.
@@ -2785,12 +2791,10 @@ impl Render for Popup {
                     // left out while a status message is up, so it never squeezes that out
                     self.media_entry()
                         .filter(|_| self.status.is_none())
-                        .and_then(|e| self.player.playing_for(e.id))
-                        .map_or("", |playing| if playing {
-                            "  ·  ▶ playing · Ctrl+Space pause"
-                        } else {
-                            "  ·  ⏸ paused · Ctrl+Space play"
-                        }),
+                        .and_then(|e| self.player.state_for(e.id))
+                        .map(PlayState::hint)
+                        .filter(|h| !h.is_empty())
+                        .map_or(String::new(), |h| format!("  ·  {h}")),
                 )))
                 .children(self.status.clone().map(|s| {
                     let c = if is_error(&s) { hsla(t.urgent) } else { fg };
@@ -2835,6 +2839,13 @@ enum ListGate {
     Loading,
     /// Ask `Model::empty_state`: the list is empty for a reason it can name.
     EmptyState,
+}
+
+/// Whether a failed request puts up "daemon not running": only an unreachable daemon, and for
+/// a list/registers query (`seq`) only the latest one — a slow failure must not undo the
+/// answer of a newer query that got through. Other requests carry no sequence.
+fn failure_marks_down(unreachable: bool, seq: Option<u64>, query_seq: u64) -> bool {
+    unreachable && seq.is_none_or(|s| s == query_seq)
 }
 
 /// A down daemon always gets its state. Otherwise: nothing to say before the first answer
@@ -3808,7 +3819,7 @@ fn clip_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that brings in gpui's own `test` macro.
-    use super::{ListGate, list_gate};
+    use super::{ListGate, failure_marks_down, list_gate};
 
     #[test]
     fn a_down_daemon_always_gets_its_state() {
@@ -3832,5 +3843,18 @@ mod tests {
     fn a_daemon_error_reply_shows_no_empty_state() {
         assert_eq!(list_gate(true, true, false, true), ListGate::List);
         assert_eq!(list_gate(true, true, false, false), ListGate::EmptyState);
+    }
+
+    /// A query sent while the daemon was down can fail after a newer one got through: that
+    /// late failure must not put "daemon not running" back over the newer answer.
+    #[test]
+    fn only_the_latest_query_failure_marks_the_daemon_down() {
+        assert!(failure_marks_down(true, Some(4), 4));
+        assert!(!failure_marks_down(true, Some(3), 4));
+        // a live daemon's error reply never does
+        assert!(!failure_marks_down(false, Some(4), 4));
+        // a request with no sequence (an action, a get) still does
+        assert!(failure_marks_down(true, None, 4));
+        assert!(!failure_marks_down(false, None, 4));
     }
 }
