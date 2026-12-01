@@ -420,7 +420,7 @@ function extend(line, word, candidates) {
 function help() {
     return ":set opt=v|opt?|opt&|noopt  ·  :w  :q  :q!  :wq  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  " +
            ":pin forever|session|none|24h  ·  :delete  ·  :!cmd (% = the clip as a file)  :yank  :save  ·  " +
-           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  :fetch (remote images)  :play (media)  ·  " +
+           ":term cmd  ·  :edit [editor]  :gedit [editor]  ·  Ctrl+I / :fetch (remote images, page card; needs [remote] … = ask or on in config.toml)  :play (media)  ·  " +
            ":title :note :category [v]  :tag :untag TAG…  ·  options: " +
            OPTIONS.map(function (o) { return o.name; }).join(" ");
 }

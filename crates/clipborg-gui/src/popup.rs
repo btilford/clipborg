@@ -3195,13 +3195,16 @@ impl Popup {
                         )
                         .children(meta.description.map(|d| div().whitespace_normal().child(d)))
                 });
-                // `[remote]`: a line saying what there is to load, and how.
+                // `[remote]`: a line saying what there is to load, and how — or, with its mode `off`,
+                // that it is off and where to turn it on.
+                let off_hint = || preview::entry_remote_off_hint(e, &self.config).map(String::from);
                 let remote_hint = match (&e.content, e.kind.as_str()) {
                     _ if page_url.is_some() => preview::page_hint(
                         self.config.remote_mode("page_thumbnails"),
                         fetched,
                         self.fetching == Some(e.id),
-                    ),
+                    )
+                    .or_else(off_hint),
                     (Some(text), "text")
                         if matches!(preview::classify(e, text), preview::Kind::Markdown) =>
                     {
@@ -3211,6 +3214,7 @@ impl Popup {
                             fetched,
                             self.fetching == Some(e.id),
                         )
+                        .or_else(off_hint)
                     }
                     _ => None,
                 }

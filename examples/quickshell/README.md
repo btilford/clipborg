@@ -243,7 +243,7 @@ stays a `🖼` link.
 
 | Mode | Behaviour |
 |---|---|
-| `off` (default) | nothing is fetched; `Ctrl+I` / `:fetch` say how to turn it on |
+| `off` (default) | nothing is fetched; a dim line over the preview says `remote content off · [remote] in config.toml`, and `Ctrl+I` / `:fetch` say which key to set |
 | `ask` | a line over the preview says `🖼 3 remote images · Ctrl+I or :fetch to load`; nothing loads until you ask |
 | `on` | the clip's images are fetched as soon as it is previewed |
 
@@ -261,7 +261,9 @@ n-th swapped file (`preview.js` `swappedPaths`), and its rectangle comes from th
 
 A `url` clip (one http(s) URL) gets a card instead: a screenshot of the page's first screen
 (at most half the pane), then its title, `site · host` and description, over the URL itself.
-`[remote] page_thumbnails` (`off`/`ask`/`on`, same keys: `Ctrl+I` / `:fetch`) governs it.
+`[remote] page_thumbnails` (`off`/`ask`/`on`, same keys: `Ctrl+I` / `:fetch`) governs it; while
+it is `off` a URL clip shows the same `remote content off · [remote] in config.toml` line,
+in the slot the `ask` line uses over the card, so it costs the pane no more height than `ask`.
 **There is no embedded web view** — QtWebEngine crashes QuickShell (and the GPUI popup's
 `gpui-webview` refuses native Wayland) — so the card is an image in both GUIs. The daemon
 makes it: it reads the page's `og:` / `twitter:` / `<title>` metadata under the fetch rules,

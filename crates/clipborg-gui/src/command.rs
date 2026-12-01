@@ -383,7 +383,7 @@ fn meta_tags(add: bool, rest: &str) -> Result<clipborg_ipc::MetaEditReq, String>
 pub fn help() -> String {
     let opts: Vec<&str> = FIELDS.iter().map(|f| option_name(*f)).collect();
     format!(
-        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit [editor|builtin]  ·  :gedit [editor]  ·  :llm [PROMPT [?|BACKEND]]  ·  :fetch (remote images)  ·  :play (media)  ·  :title :note :category [v]  ·  :tag :untag TAG…  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
+        ":!cmd (% = clip file)  ·  :yank :save  ·  :term cmd  ·  :edit [editor|builtin]  ·  :gedit [editor]  ·  :llm [PROMPT [?|BACKEND]]  ·  Ctrl-I / :fetch (remote images, page card; needs [remote] … = ask or on in config.toml)  ·  :play (media)  ·  :title :note :category [v]  ·  :tag :untag TAG…  ·  :set {{{}}} [=v | +=n | -=n | ? | &]  ·  :w :wq :q :q!  ·  :settings  ·  :tab NAME|N  ·  :tree  ·  :pin MODE|24h  ·  :delete",
         opts.join(",")
     )
 }

@@ -3267,17 +3267,24 @@ PanelWindow {
                             wrapMode: Text.WrapAnywhere
                         }
 
-                        // `[remote]`: what there is to load, and how
+                        // `[remote]`: what there is to load, and how — or, with its mode off,
+                        // that it is off and where to turn it on. One slot for both, so the
+                        // off line costs no more height than the `ask` line the pane already
+                        // makes room for (the column doesn't scroll).
                         Text {
                             id: remoteHint
                             readonly property var entry: previewPane.entry
                             readonly property var fetched: entry ? root.remoteFetchFor(entry.id) : null
+                            readonly property bool page: !!entry && !!Preview.pageUrl(entry)
+                            readonly property int images: entry && !page ? Preview.imageUrls(entry.content || "").length : 0
+                            // same mode as Ctrl+I / :fetch (Preview.modeKey), so the two agree
+                            readonly property string offHint: entry ? Preview.remoteOffHint(root.remoteMode(entry), page, images) : ""
                             text: !entry || previewPane.isImage ? ""
-                                : Preview.pageUrl(entry)
-                                ? Preview.pageHint(root.remoteMode(entry), fetched ? fetched.items : null, root.isFetching(entry.id))
+                                : page
+                                ? Preview.pageHint(root.remoteMode(entry), fetched ? fetched.items : null, root.isFetching(entry.id)) || offHint
                                 : previewPane.shownAs.kind === "markdown"
-                                ? Preview.remoteHint(root.remoteImagesMode, Preview.imageUrls(entry.content || "").length,
-                                    fetched ? fetched.items : null, root.isFetching(entry.id))
+                                ? Preview.remoteHint(root.remoteImagesMode, images,
+                                    fetched ? fetched.items : null, root.isFetching(entry.id)) || offHint
                                 : ""
                             visible: text.length > 0
                             width: parent.width
