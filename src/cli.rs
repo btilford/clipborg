@@ -675,13 +675,17 @@ pub fn run() -> Result<()> {
                     // terminal's Ctrl-C; route SIGINT/SIGTERM/SIGHUP to the cancel flag so
                     // `run_harness` kills that group instead of orphaning it.
                     cancel_on_signals();
-                    crate::llm::run_harness(
+                    let result = crate::llm::run_harness(
                         &h.argv,
                         &composed,
                         timeout,
                         config.llm.max_output_bytes,
                         &INTERRUPTED,
-                    )?
+                    );
+                    // The harness is gone, so a signal from here on may end the
+                    // process as usual — including mid-`route_result`.
+                    restore_default_signals();
+                    unless_interrupted(&INTERRUPTED, result)?
                 }
             };
             if stdout {
@@ -882,6 +886,31 @@ fn cancel_on_signals() {
     }
 }
 
+/// Undo [`cancel_on_signals`] once the harness has returned: past that point there is
+/// nothing to kill, and a Ctrl-C must stop clipborg rather than be noted and ignored
+/// while the output is stored and copied.
+fn restore_default_signals() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: `signal` with SIG_DFL installs no handler.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+    }
+}
+
+/// The harness's result, unless a signal arrived after `run_harness` last checked the
+/// flag and before [`restore_default_signals`] ran. A cancelled run stores and copies
+/// nothing, and the command fails.
+fn unless_interrupted(
+    flag: &std::sync::atomic::AtomicBool,
+    result: Result<String>,
+) -> Result<String> {
+    if flag.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("llm run cancelled");
+    }
+    result
+}
+
 fn relaunch_in_terminal(config: &Config, args: &[&str]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let terminal = config
@@ -1016,15 +1045,37 @@ mod tests {
         use std::sync::atomic::Ordering;
         INTERRUPTED.store(false, Ordering::Relaxed);
         cancel_on_signals();
-        // SAFETY: the handler installed above only stores to an atomic. Restored to the
-        // default afterwards so the test binary keeps normal Ctrl-C behaviour.
+        // SAFETY: the handler installed above only stores to an atomic.
         unsafe {
             libc::raise(libc::SIGINT);
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
         }
+        // Also what keeps the test binary's normal Ctrl-C behaviour.
+        restore_default_signals();
         assert!(INTERRUPTED.swap(false, Ordering::Relaxed));
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: a null new action only reads the current disposition.
+            let current = unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, std::ptr::null(), &mut old);
+                old.sa_sigaction
+            };
+            assert_eq!(current, libc::SIG_DFL, "signal {sig} still caught");
+        }
+    }
+
+    /// A signal that lands after `run_harness`'s last look at the flag, but before the
+    /// handlers are gone, still cancels: nothing is stored, nothing copied, exit non-zero.
+    #[test]
+    fn a_flag_set_after_the_harness_returned_cancels_the_run() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(true);
+        let err = unless_interrupted(&flag, Ok("answer".into())).unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        flag.store(false, Ordering::Relaxed);
+        assert_eq!(
+            unless_interrupted(&flag, Ok("answer".into())).unwrap(),
+            "answer"
+        );
     }
 
     #[test]
