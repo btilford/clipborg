@@ -1740,6 +1740,9 @@ PanelWindow {
     }
     // llmCue in two parts (clipborg_ipc::cue_parts): the target, which a narrow row may cut
     // with "…", and the " · locality" tail, which must always show. null with no cue.
+    // Two Rust rules are copied here: "harness <label>" is clipborg_ipc::harness_target, and
+    // no " · locality" for a harness is clipborg_ipc::Locality::shows_in_cue. Change one,
+    // change the other.
     function llmCueParts(p, backend) {
         let target = "", locality = "";
         if (backend) {
@@ -4159,6 +4162,7 @@ PanelWindow {
                     // The kind prefix is what carries the hierarchy the flat list gives up: a
                     // harness, or a provider's model. An api row also says whether it leaves
                     // the machine. A long name is cut ("…"), never the marker or locality.
+                    // No locality on a harness row: the rule in clipborg_ipc::Locality::shows_in_cue.
                     BodyText {
                         id: backendHead
                         theme: root.theme

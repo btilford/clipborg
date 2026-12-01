@@ -316,19 +316,20 @@ impl BackendCue {
         clipborg_ipc::cue_text(Some(&self.target), Some(self.locality.as_str()))
             .unwrap_or_else(|| self.target.clone())
     }
-}
 
-fn harness_cue(h: &Harness) -> BackendCue {
-    BackendCue {
-        target: format!("harness {}", h.label.as_deref().unwrap_or(&h.id)),
-        locality: Locality::Harness,
+    /// A harness's cue: [`clipborg_ipc::harness_target`], with no locality word after it.
+    fn harness(label: &str) -> Self {
+        BackendCue {
+            target: clipborg_ipc::harness_target(label),
+            locality: Locality::Harness,
+        }
     }
 }
 
 impl Backend {
     pub fn cue(&self) -> BackendCue {
         match self {
-            Backend::Harness(h) => harness_cue(h),
+            Backend::Harness(h) => BackendCue::harness(h.label.as_deref().unwrap_or(&h.id)),
             Backend::Api(t) => BackendCue {
                 target: format!("{}/{}", t.provider.id, t.model),
                 locality: locality_of_url(t.provider.base_url()),
@@ -350,10 +351,7 @@ impl LlmConfig {
     /// remote: unknown is never local.
     pub fn backend_ref_cue(&self, b: &BackendRef) -> BackendCue {
         match b {
-            BackendRef::Harness { label, .. } => BackendCue {
-                target: format!("harness {label}"),
-                locality: Locality::Harness,
-            },
+            BackendRef::Harness { label, .. } => BackendCue::harness(label),
             BackendRef::Api { provider, model } => BackendCue {
                 target: format!("{provider}/{model}"),
                 locality: self

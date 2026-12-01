@@ -2883,15 +2883,29 @@ fn failure_status(
     (!(daemon_down && unreachable && list_query)).then_some(error)
 }
 
+/// Where the list query stands, as [`list_gate`] reads it: the popup's own flags, by name.
+#[derive(Debug, Clone, Copy)]
+struct ListPhase {
+    /// The latest query has an answer (rows, or an error), and no "Loading…" is being held.
+    answered: bool,
+    /// "Loading…" is up: the loading delay has passed.
+    loading_shown: bool,
+    /// The last request could not reach the daemon.
+    daemon_down: bool,
+    /// The latest query's answer was a running daemon's error reply.
+    list_failed: bool,
+}
+
 /// A down daemon always gets its state. Otherwise: nothing to say before the first answer
 /// (then "Loading…"), and nothing after a daemon's error reply: the status line has the
 /// error, and "Nothing copied yet" under it would be a guess.
-fn list_gate(
-    answered: bool,
-    loading_shown: bool,
-    daemon_down: bool,
-    list_failed: bool,
-) -> ListGate {
+fn list_gate(phase: ListPhase) -> ListGate {
+    let ListPhase {
+        answered,
+        loading_shown,
+        daemon_down,
+        list_failed,
+    } = phase;
     if daemon_down {
         ListGate::EmptyState
     } else if !answered {
@@ -2938,12 +2952,12 @@ impl Popup {
             self.loading_shown_at
                 .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64),
         );
-        match list_gate(
-            self.answered && !held,
-            self.loading_shown,
-            self.daemon_down,
-            self.list_failed,
-        ) {
+        match list_gate(ListPhase {
+            answered: self.answered && !held,
+            loading_shown: self.loading_shown,
+            daemon_down: self.daemon_down,
+            list_failed: self.list_failed,
+        }) {
             ListGate::List => None,
             ListGate::Loading => Some((empty::LOADING.to_string(), None)),
             ListGate::EmptyState => {
@@ -3867,13 +3881,26 @@ fn clip_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that brings in gpui's own `test` macro.
-    use super::{ListGate, failure_marks_down, failure_status, list_gate};
+    use super::{ListGate, ListPhase, failure_marks_down, failure_status, list_gate};
+
+    /// Nothing answered, nothing shown, nothing failed: each test sets what it is about.
+    const FRESH: ListPhase = ListPhase {
+        answered: false,
+        loading_shown: false,
+        daemon_down: false,
+        list_failed: false,
+    };
 
     #[test]
     fn a_down_daemon_always_gets_its_state() {
         for (answered, shown, failed) in [(false, false, false), (true, true, true)] {
             assert_eq!(
-                list_gate(answered, shown, true, failed),
+                list_gate(ListPhase {
+                    answered,
+                    loading_shown: shown,
+                    daemon_down: true,
+                    list_failed: failed,
+                }),
                 ListGate::EmptyState
             );
         }
@@ -3881,16 +3908,33 @@ mod tests {
 
     #[test]
     fn before_the_first_answer_blank_then_loading() {
-        assert_eq!(list_gate(false, false, false, false), ListGate::List);
-        assert_eq!(list_gate(false, true, false, false), ListGate::Loading);
+        assert_eq!(list_gate(FRESH), ListGate::List);
+        assert_eq!(
+            list_gate(ListPhase {
+                loading_shown: true,
+                ..FRESH
+            }),
+            ListGate::Loading
+        );
     }
 
     /// An error reply from a running daemon already says what went wrong in the status
     /// line; "Nothing copied yet" under it would claim the history is empty.
     #[test]
     fn a_daemon_error_reply_shows_no_empty_state() {
-        assert_eq!(list_gate(true, true, false, true), ListGate::List);
-        assert_eq!(list_gate(true, true, false, false), ListGate::EmptyState);
+        let answered = ListPhase {
+            answered: true,
+            loading_shown: true,
+            ..FRESH
+        };
+        assert_eq!(
+            list_gate(ListPhase {
+                list_failed: true,
+                ..answered
+            }),
+            ListGate::List
+        );
+        assert_eq!(list_gate(answered), ListGate::EmptyState);
     }
 
     /// While the list says "clipborg daemon not running", a list query's raw connect error is
