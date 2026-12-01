@@ -198,9 +198,13 @@ fn stream_llm(
             config.llm.api_timeouts(),
             cancel,
         ),
-        crate::llm::Backend::Harness(harness) => {
-            crate::llm::run_harness_streaming(harness, composed, timeout, cancel)
-        }
+        crate::llm::Backend::Harness(harness) => crate::llm::run_harness_streaming(
+            harness,
+            composed,
+            timeout,
+            config.llm.max_output_bytes,
+            cancel,
+        ),
     };
 
     let mut buf = String::new();

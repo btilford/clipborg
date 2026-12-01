@@ -982,17 +982,27 @@ fn pump<R: Read + Send + 'static>(mut source: R) -> std::sync::mpsc::Receiver<Ve
     rx
 }
 
-/// Move whatever `rx` already holds into `buf`; false once it has disconnected.
-fn drain_ready(rx: &std::sync::mpsc::Receiver<Vec<u8>>, buf: &mut Vec<u8>) -> bool {
+/// Move whatever `rx` already holds into `buf`, keeping at most `cap` bytes
+/// (the rest is read and dropped, so the writer never blocks on a full pipe);
+/// false once it has disconnected.
+fn drain_ready(rx: &std::sync::mpsc::Receiver<Vec<u8>>, buf: &mut Vec<u8>, cap: usize) -> bool {
     use std::sync::mpsc::TryRecvError;
     loop {
         match rx.try_recv() {
-            Ok(chunk) => buf.extend_from_slice(&chunk),
+            Ok(chunk) => keep_up_to(buf, &chunk, cap),
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Disconnected) => return false,
         }
     }
 }
+
+fn keep_up_to(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    let room = cap.saturating_sub(buf.len());
+    buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+}
+
+/// stderr only ever surfaces as a 200-char excerpt in an error.
+const STDERR_CAP: usize = 64 * 1024;
 
 /// How long stdout may stay open after the harness has exited. Normally EOF is
 /// immediate; past this, the writer is a backgrounded helper, not the answer.
@@ -1022,10 +1032,15 @@ fn kill_group(child: &mut std::process::Child) {
 /// [`DRAIN_GRACE`] after the exit, with what had arrived by then, when a
 /// backgrounded helper keeps the pipe open. Such a helper is left running: it
 /// outlived a harness that succeeded, so it is the harness's business.
+///
+/// Output is bytes, decoded lossily: one invalid UTF-8 sequence used to turn a
+/// whole answer into an empty "success". More than `max_output_bytes` of it
+/// (`[storage] max_text_bytes` — it could never be stored) fails the run.
 pub fn run_harness(
     argv: &[String],
     prompt: &str,
     timeout: Duration,
+    max_output_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<String> {
     let argv_delivery = argv.iter().any(|a| a.contains("{prompt}"));
@@ -1068,12 +1083,21 @@ pub fn run_harness(
 
     let started = Instant::now();
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    // One byte over the limit is enough to know it was exceeded.
+    let out_cap = max_output_bytes.saturating_add(1);
+    let too_big = || anyhow::anyhow!("llm harness printed more than {max_output_bytes} bytes");
     let status = loop {
         if out_open {
-            out_open = drain_ready(&out_rx, &mut out);
+            out_open = drain_ready(&out_rx, &mut out, out_cap);
         }
         if err_open {
-            err_open = drain_ready(&err_rx, &mut err);
+            err_open = drain_ready(&err_rx, &mut err, STDERR_CAP);
+        }
+        if out.len() > max_output_bytes {
+            if exited.is_none() {
+                kill_group(&mut child);
+            }
+            return Err(too_big());
         }
         match exited {
             None => {
@@ -1097,7 +1121,10 @@ pub fn run_harness(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    drain_ready(&out_rx, &mut out);
+    drain_ready(&out_rx, &mut out, out_cap);
+    if out.len() > max_output_bytes {
+        return Err(too_big());
+    }
     // stderr can trail stdout's EOF by a moment; give it the same grace, no more.
     let deadline = Instant::now() + DRAIN_GRACE;
     while err_open {
@@ -1105,7 +1132,7 @@ pub fn run_harness(
             break;
         };
         match err_rx.recv_timeout(left) {
-            Ok(chunk) => err.extend_from_slice(&chunk),
+            Ok(chunk) => keep_up_to(&mut err, &chunk, STDERR_CAP),
             Err(_) => err_open = false,
         }
     }
@@ -1114,7 +1141,7 @@ pub fn run_harness(
     if !status.success() {
         bail!("llm harness exited with {status}: {}", excerpt(&err));
     }
-    Ok(String::from_utf8(out).unwrap_or_default())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Run a capture-mode harness on a worker thread, shaped as the same `Delta`
@@ -1125,11 +1152,12 @@ pub fn run_harness_streaming(
     harness: Harness,
     prompt: String,
     timeout: Duration,
+    max_output_bytes: usize,
     cancel: Arc<AtomicBool>,
 ) -> std::sync::mpsc::Receiver<api::Delta> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = match run_harness(&harness.argv, &prompt, timeout, &cancel) {
+        let _ = match run_harness(&harness.argv, &prompt, timeout, max_output_bytes, &cancel) {
             Ok(output) => tx
                 .send(api::Delta::Text(output))
                 .and_then(|()| tx.send(api::Delta::Done)),
@@ -1484,7 +1512,13 @@ pub fn run_prompt_blocking(
                 });
             }
             LlmMode::Foreground => bail!("foreground mode requires a terminal"),
-            LlmMode::Capture => run_harness(&harness.argv, &composed, timeout, &cancel)?,
+            LlmMode::Capture => run_harness(
+                &harness.argv,
+                &composed,
+                timeout,
+                llm.max_output_bytes,
+                &cancel,
+            )?,
         },
     };
     route_result(
@@ -1548,6 +1582,7 @@ mod tests {
             &["cat".into()],
             "the composed prompt",
             Duration::from_secs(5),
+            1 << 20,
             &cancel,
         )
         .unwrap();
@@ -1561,6 +1596,7 @@ mod tests {
             &["echo".into(), "{prompt}".into()],
             "hi there",
             Duration::from_secs(5),
+            1 << 20,
             &cancel,
         )
         .unwrap();
@@ -1574,6 +1610,7 @@ mod tests {
             &["sh".into(), "-c".into(), "echo boom >&2; exit 3".into()],
             "x",
             Duration::from_secs(5),
+            1 << 20,
             &cancel,
         )
         .unwrap_err();
@@ -1589,11 +1626,54 @@ mod tests {
             &["sleep".into(), "10".into()],
             "x",
             Duration::from_millis(200),
+            1 << 20,
             &cancel,
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn non_utf8_output_is_decoded_lossily_not_dropped() {
+        let cancel = AtomicBool::new(false);
+        let out = run_harness(
+            &["printf".into(), "ok \\377 done".into()],
+            "x",
+            Duration::from_secs(5),
+            1 << 20,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out, "ok \u{FFFD} done");
+    }
+
+    #[test]
+    fn output_over_the_storage_cap_fails_the_run() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let err =
+            run_harness(&["yes".into()], "x", Duration::from_secs(10), 4096, &cancel).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("more than 4096 bytes"),
+            "{err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let at_cap = run_harness(
+            &[
+                "head".into(),
+                "-c".into(),
+                "4096".into(),
+                "/dev/zero".into(),
+            ],
+            "x",
+            Duration::from_secs(5),
+            4096,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(at_cap.len(), 4096);
     }
 
     /// A wrapper that backgrounds a helper keeps stdout open after it exits.
@@ -1606,6 +1686,7 @@ mod tests {
             &["sh".into(), "-c".into(), "sleep 30 & echo hi".into()],
             "x",
             Duration::from_secs(2),
+            1 << 20,
             &cancel,
         )
         .unwrap();
@@ -1628,6 +1709,7 @@ mod tests {
             &["sh".into(), "-c".into(), script],
             "x",
             Duration::from_millis(200),
+            1 << 20,
             &cancel,
         )
         .unwrap_err();

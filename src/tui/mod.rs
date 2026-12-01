@@ -2054,9 +2054,13 @@ fn dispatch_llm_run(
             crate::llm::LlmMode::Foreground => {
                 return Ok(Some(crate::llm::foreground_argv(&harness, &composed)));
             }
-            crate::llm::LlmMode::Capture => {
-                crate::llm::run_harness_streaming(harness, composed, timeout, cancel.clone())
-            }
+            crate::llm::LlmMode::Capture => crate::llm::run_harness_streaming(
+                harness,
+                composed,
+                timeout,
+                app.llm.max_output_bytes,
+                cancel.clone(),
+            ),
         },
     };
     app.mode = Mode::LlmRun {

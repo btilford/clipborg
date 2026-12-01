@@ -257,8 +257,15 @@ fn stream_to(
 
     let status = response.status();
     if !status.is_success() {
-        let mut body = String::new();
-        let _ = response.body_mut().as_reader().read_to_string(&mut body);
+        // Only an excerpt is shown, so read a bounded prefix, as bytes: a non-UTF-8
+        // body made `read_to_string` give up and the error came out empty.
+        let mut raw = Vec::new();
+        let _ = response
+            .body_mut()
+            .as_reader()
+            .take(64 * 1024)
+            .read_to_end(&mut raw);
+        let body = String::from_utf8_lossy(&raw);
         bail!(
             "llm api provider {} returned {}: {}",
             target.provider.id,

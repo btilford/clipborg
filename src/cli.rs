@@ -670,7 +670,13 @@ pub fn run() -> Result<()> {
                         let err = std::process::Command::new(program).args(rest).exec();
                         bail!("exec failed for foreground harness {program}: {err}");
                     }
-                    crate::llm::run_harness(&h.argv, &composed, timeout, &cancel)?
+                    crate::llm::run_harness(
+                        &h.argv,
+                        &composed,
+                        timeout,
+                        config.llm.max_output_bytes,
+                        &cancel,
+                    )?
                 }
             };
             if stdout {
