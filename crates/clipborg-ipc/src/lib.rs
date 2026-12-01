@@ -658,21 +658,37 @@ impl LlmPrompt {
     }
 }
 
-/// Where an llm backend sends the clip, as the daemon reports it (`locality` on
-/// `llm_prompts` and `llm_backends` rows). Parsed leniently: a value this client doesn't
-/// know, or none at all (an older daemon), is [`Locality::Unknown`].
+/// Where an llm backend sends the clip, as far as clipborg can tell. The daemon classifies
+/// each backend (`clipborg::llm::locality_of_url`) and reports it as `locality` on
+/// `llm_prompts` and `llm_backends` rows; one type on both sides of the wire (ADR-001).
+/// Parsed leniently: a value this client doesn't know, or none at all (an older daemon),
+/// is [`Locality::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Locality {
-    /// A provider on a loopback host: the clip stays on this machine.
+    /// An api provider whose endpoint host is loopback (`localhost`, `127.0.0.0/8`,
+    /// `::1`): the clip stays on this machine.
     Local,
-    /// A provider anywhere else.
+    /// An api provider anywhere else.
     Remote,
-    /// A subprocess; it may well call a remote API itself.
+    /// A subprocess clipborg spawns. It runs here, but what it does with the clip is up
+    /// to it — a CLI agent usually calls a remote API itself — so it is neither `Local`
+    /// nor provably `Remote`, and is treated like `Remote` where it matters.
     Harness,
+    /// Client side only: the daemon sent nothing this client understands.
     Unknown,
 }
 
 impl Locality {
+    /// The wire / display name: `local`, `remote`, `harness`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Locality::Local => "local",
+            Locality::Remote => "remote",
+            Locality::Harness => "harness",
+            Locality::Unknown => "unknown",
+        }
+    }
+
     pub fn parse(s: Option<&str>) -> Self {
         match s {
             Some("local") => Locality::Local,
@@ -683,7 +699,8 @@ impl Locality {
     }
 
     /// Whether a credential-shaped clip needs a `y` before it goes to this backend:
-    /// anything not known to be local does. Mirrors `clipborg::llm::send_needs_confirm`.
+    /// anything not known to be local does. The one copy of this rule: the daemon's
+    /// `clipborg::llm::send_needs_confirm` calls it too.
     pub fn needs_secret_confirm(self) -> bool {
         self != Locality::Local
     }

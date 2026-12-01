@@ -1648,16 +1648,15 @@ PanelWindow {
             return "";
         return (locality && locality !== "harness") ? target + " · " + locality : target;
     }
-    // Anything not known to be local (remote, a harness — which may call a remote API
-    // itself — or an older daemon that doesn't say) asks before a credential-shaped clip
-    // goes to it. Same rule as `clipborg::llm::send_needs_confirm`.
     function llmPrompt(promptId) {
         return root.llmList.find(x => x.id === promptId) || null;
     }
     // `backend` is one row from `llm_backends` ({kind, key, label, locality}), or null
-    // for the prompt's own backend. A run whose backend isn't known to be local asks the
-    // daemon (`inspect`) first; a credential-shaped clip, or one that couldn't be checked,
-    // gets the y-only confirm.
+    // for the prompt's own backend. A run whose backend isn't known to be local (remote,
+    // a harness — which may call a remote API itself — or an older daemon that doesn't
+    // say) asks the daemon (`inspect`) first; a credential-shaped clip, or one that
+    // couldn't be checked, gets the y-only confirm. Same rule as
+    // `clipborg_ipc::Locality::needs_secret_confirm`.
     function runLlm(promptId, label, mode, backend) {
         if (root.llmInspecting)
             return;

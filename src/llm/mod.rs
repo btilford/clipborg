@@ -246,41 +246,19 @@ impl BackendRef {
     }
 }
 
-/// Where a backend sends the clip, as far as clipborg can tell. Shown next to every
-/// prompt and backend so nobody sends a clip somewhere without seeing where, and the
-/// input to [`send_needs_confirm`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Locality {
-    /// An api provider whose endpoint host is loopback (`localhost`, `127.0.0.0/8`,
-    /// `::1`): the clip stays on this machine.
-    Local,
-    /// An api provider anywhere else.
-    Remote,
-    /// A subprocess clipborg spawns. It runs here, but what it does with the clip is up
-    /// to it — a CLI agent usually calls a remote API itself — so it is neither `Local`
-    /// nor provably `Remote`, and is treated like `Remote` where it matters.
-    Harness,
-}
+/// Where a backend sends the clip. Shown next to every prompt and backend so nobody sends
+/// a clip somewhere without seeing where, and the input to [`send_needs_confirm`]. The
+/// type is shared with the GUIs; the daemon never produces `Unknown`.
+pub use clipborg_ipc::Locality;
 
-impl Locality {
-    /// The wire / display name: `local`, `remote`, `harness`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Locality::Local => "local",
-            Locality::Remote => "remote",
-            Locality::Harness => "harness",
-        }
-    }
-
-    /// An api endpoint's locality, from its URL's host. Anything that doesn't parse as a
-    /// loopback host is remote: a wrong "remote" costs one confirm, a wrong "local" could
-    /// cost a leaked credential.
-    pub fn of_url(url: &str) -> Locality {
-        if url_host_is_loopback(url) {
-            Locality::Local
-        } else {
-            Locality::Remote
-        }
+/// An api endpoint's locality, from its URL's host. Anything that doesn't parse as a
+/// loopback host is remote: a wrong "remote" costs one confirm, a wrong "local" could
+/// cost a leaked credential.
+pub fn locality_of_url(url: &str) -> Locality {
+    if url_host_is_loopback(url) {
+        Locality::Local
+    } else {
+        Locality::Remote
     }
 }
 
@@ -320,7 +298,7 @@ fn url_host_is_loopback(url: &str) -> bool {
 /// and the backend isn't provably local. A harness asks too — it may well forward the
 /// clip to a remote API.
 pub fn send_needs_confirm(locality: Locality, secret: Option<&str>) -> bool {
-    secret.is_some() && locality != Locality::Local
+    secret.is_some() && locality.needs_secret_confirm()
 }
 
 /// What a picker shows about a backend: where a run goes (`provider/model`, or
@@ -335,10 +313,8 @@ impl BackendCue {
     /// `provider/model · remote`, `provider/model · local`, or `harness <name>` — a
     /// harness's marker is already the word "harness".
     pub fn text(&self) -> String {
-        match self.locality {
-            Locality::Harness => self.target.clone(),
-            l => format!("{} · {}", self.target, l.as_str()),
-        }
+        clipborg_ipc::cue_text(Some(&self.target), Some(self.locality.as_str()))
+            .unwrap_or_else(|| self.target.clone())
     }
 }
 
@@ -355,7 +331,7 @@ impl Backend {
             Backend::Harness(h) => harness_cue(h),
             Backend::Api(t) => BackendCue {
                 target: format!("{}/{}", t.provider.id, t.model),
-                locality: Locality::of_url(t.provider.base_url()),
+                locality: locality_of_url(t.provider.base_url()),
             },
         }
     }
@@ -382,7 +358,7 @@ impl LlmConfig {
                 target: format!("{provider}/{model}"),
                 locality: self
                     .provider(provider)
-                    .map_or(Locality::Remote, |p| Locality::of_url(p.base_url())),
+                    .map_or(Locality::Remote, |p| locality_of_url(p.base_url())),
             },
         }
     }
@@ -2174,7 +2150,7 @@ mod tests {
             "http://user@localhost:1234/v1",
             "localhost:11434",
         ] {
-            assert_eq!(Locality::of_url(url), Locality::Local, "{url}");
+            assert_eq!(locality_of_url(url), Locality::Local, "{url}");
         }
         for url in [
             "https://api.anthropic.com",
@@ -2189,7 +2165,7 @@ mod tests {
             "http://[::1/v1",
             "",
         ] {
-            assert_eq!(Locality::of_url(url), Locality::Remote, "{url}");
+            assert_eq!(locality_of_url(url), Locality::Remote, "{url}");
         }
     }
 
