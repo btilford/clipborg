@@ -556,20 +556,21 @@ impl App {
         } else if is_md {
             let mut text = owned_text(tui_markdown::from_str(content));
             if truncated {
-                text.lines.push(truncated_notice(full_content.len()));
+                text.lines
+                    .push(truncated_notice(content.len(), full_content.len()));
             }
             PreviewCache::Markdown(text)
         } else if is_code {
             let mut lines = self.highlighter.highlight(content, filetype.as_deref());
             if truncated {
-                lines.push(truncated_notice(full_content.len()));
+                lines.push(truncated_notice(content.len(), full_content.len()));
             }
             PreviewCache::Highlighted(lines)
         } else {
             let mut lines: Vec<Line<'static>> =
                 content.lines().map(|l| Line::from(l.to_string())).collect();
             if truncated {
-                lines.push(truncated_notice(full_content.len()));
+                lines.push(truncated_notice(content.len(), full_content.len()));
             }
             PreviewCache::Plain(lines)
         };
@@ -592,18 +593,19 @@ impl App {
             };
         }
         match read_file_head(path, PREVIEW_MAX_BYTES) {
-            Ok((content, truncated, total)) => {
+            Ok((head, truncated, total)) => {
                 let total = usize::try_from(total).unwrap_or(usize::MAX);
+                let content = if truncated { whole_lines(&head) } else { &head };
                 if matches!(ext.as_deref(), Some("md" | "markdown")) {
-                    let mut text = owned_text(tui_markdown::from_str(&content));
+                    let mut text = owned_text(tui_markdown::from_str(content));
                     if truncated {
-                        text.lines.push(truncated_notice(total));
+                        text.lines.push(truncated_notice(content.len(), total));
                     }
                     PreviewCache::Markdown(text)
                 } else {
-                    let mut lines = self.highlighter.highlight(&content, ext.as_deref());
+                    let mut lines = self.highlighter.highlight(content, ext.as_deref());
                     if truncated {
-                        lines.push(truncated_notice(total));
+                        lines.push(truncated_notice(content.len(), total));
                     }
                     PreviewCache::Highlighted(lines)
                 }
@@ -3714,8 +3716,8 @@ fn is_markdown(e: &Entry) -> bool {
 /// mean re-parsing hundreds of KB of text on every selection change.
 const PREVIEW_MAX_BYTES: usize = 200_000;
 
-/// Truncates `s` to at most `max_bytes` (at a char boundary). Returns the possibly-truncated
-/// slice and whether truncation happened.
+/// Truncates `s` to at most `max_bytes`, ending on the last whole line that fits (see
+/// [`whole_lines`]). Returns the possibly-truncated slice and whether truncation happened.
 fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
     if s.len() <= max_bytes {
         return (s, false);
@@ -3724,7 +3726,16 @@ fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    (&s[..end], true)
+    (whole_lines(&s[..end]), true)
+}
+
+/// A cut-off preview ends on its last full line, not mid-word: everything after the last
+/// newline goes. Text with no newline at all (one huge line) is kept as it is.
+fn whole_lines(s: &str) -> &str {
+    match s.rfind('\n') {
+        Some(i) => &s[..=i],
+        None => s,
+    }
 }
 
 /// Reads the head of a file for the preview: at most `cap` bytes of text, whether it was
@@ -3758,10 +3769,12 @@ fn read_file_head(path: &std::path::Path, cap: usize) -> std::io::Result<(String
     Ok((text, truncated, total))
 }
 
-fn truncated_notice(total_bytes: usize) -> Line<'static> {
+/// The line under a cut-off preview: how much of how much is on screen.
+fn truncated_notice(shown_bytes: usize, total_bytes: usize) -> Line<'static> {
     Line::styled(
         format!(
-            "… preview truncated ({} total)",
+            "… showing first {} of {}",
+            humanize_bytes(shown_bytes),
             humanize_bytes(total_bytes)
         ),
         Style::default().add_modifier(Modifier::ITALIC),
@@ -4766,14 +4779,36 @@ mod tests {
             content: Some(path.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let size = humanize_bytes(body.len());
+        // The head ends on the last whole line under the cap.
+        let shown = PREVIEW_MAX_BYTES / line.len() * line.len();
+        let notice = format!(
+            "… showing first {} of {}",
+            humanize_bytes(shown),
+            humanize_bytes(body.len())
+        );
         for (w, h) in [(80, 24), (160, 48)] {
             let s = preview_screen_at(e.clone(), w, h, true);
             println!("--- file {w}x{h}\n{s}");
-            assert!(s.contains("… preview truncated ("), "{s}");
-            assert!(s.contains(&size), "{size} missing:\n{s}");
-            assert!(s.contains("nightly import"), "{s}");
+            let detail = detail_text(&s);
+            assert!(detail.contains(&notice), "{notice} missing:\n{s}");
+            assert!(
+                detail.ends_with(&format!("nightly import {notice}")),
+                "not cut at a line end:\n{s}"
+            );
         }
+    }
+
+    /// The detail pane's text, rows joined and runs of spaces collapsed, so a check can
+    /// span a line the pane wrapped.
+    fn detail_text(screen: &str) -> String {
+        screen
+            .lines()
+            .filter_map(|l| l.strip_suffix('│')?.rsplit('│').next())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// A file holding `body`, removed when the guard drops — on a failed assertion too.
@@ -4862,20 +4897,42 @@ mod tests {
             content: Some(content.clone()),
             ..Default::default()
         };
-        let (_, truncated) = truncate_for_preview(&content, PREVIEW_MAX_BYTES);
+        let (shown, truncated) = truncate_for_preview(&content, PREVIEW_MAX_BYTES);
         assert!(truncated);
+        assert!(shown.ends_with(line), "cut mid-line");
+        assert_eq!(shown.len(), PREVIEW_MAX_BYTES / line.len() * line.len());
         let mut app = App::new(
             &Config::default(),
             ImagePreview::with_picker(ratatui_image::picker::Picker::halfblocks()),
         );
-        app.entries = vec![e];
+        app.entries = vec![e.clone()];
         app.rebuild_rows();
         app.ensure_preview();
         let Some((_, PreviewCache::Plain(lines))) = &app.preview else {
             panic!("not a plain preview");
         };
         let last = lines.last().unwrap().to_string();
-        assert_eq!(last, truncated_notice(content.len()).to_string());
+        assert_eq!(
+            last,
+            truncated_notice(shown.len(), content.len()).to_string()
+        );
+        assert_eq!(last, "… showing first 195.3KB of 195.7KB");
+        assert_eq!(lines[lines.len() - 2].to_string(), line.trim_end());
+
+        let notice = format!("{} {last}", line.trim_end());
+        for (w, h) in [(80, 24), (160, 48)] {
+            let s = preview_screen_at(e.clone(), w, h, true);
+            assert!(detail_text(&s).ends_with(&notice), "{s}");
+        }
+    }
+
+    /// One huge line has no line end to cut back to: it is cut at the cap.
+    #[test]
+    fn a_preview_with_no_newline_is_cut_at_the_cap() {
+        let content = "x".repeat(50);
+        assert_eq!(truncate_for_preview(&content, 20), (&content[..20], true));
+        assert_eq!(whole_lines("ab\ncd"), "ab\n");
+        assert_eq!(whole_lines("abcd"), "abcd");
     }
 
     /// The panic hook is process-wide but the terminal belongs to the TUI thread: a worker
