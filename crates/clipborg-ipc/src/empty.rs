@@ -131,15 +131,16 @@ pub fn describe_filter(search: Option<&str>, tab: Option<&str>) -> Option<String
 /// A tab label as [`describe_filter`] names it: the leading icon dropped, trimmed, lower case,
 /// every word kept.
 ///
-/// The name starts at the first ASCII digit or cased letter (one whose lower and upper case
-/// differ). That rule, not `char::is_alphanumeric`, because the QML dialog has to compute
-/// the very same string (`tabName` in `ClipboardDialog.qml`) with plain JS: `toLowerCase()
-/// !== toUpperCase()` is the same Unicode case mapping, where a Unicode-class regex may not
-/// be available in Qt's engine.
+/// The name starts at the first alphanumeric character, in any script: a TUI tab label is
+/// user config, so `图片`, `עברית` and `١٢ x` must survive whole.
+///
+/// The QML dialog's `tabName` (`ClipboardDialog.qml`) can't use this rule: Qt's JS engine has
+/// no working Unicode-class regex. It starts at the first ASCII digit or cased letter instead.
+/// The two rules agree on QS's own tab labels, which are a fixed, hardcoded list; they do not
+/// agree on every possible input (a label in a caseless script, or with non-ASCII digits).
 fn tab_name(label: &str) -> String {
-    let starts_name = |c: char| c.is_ascii_digit() || c.to_lowercase().ne(c.to_uppercase());
     label
-        .trim_start_matches(|c: char| !starts_name(c))
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
         .trim()
         .to_lowercase()
 }
@@ -209,8 +210,9 @@ mod tests {
         }
     }
 
-    /// The same inputs and outputs are checked against the QML `tabName`; keep the two lists
-    /// in step.
+    /// The cased-script cases were checked once, by hand, against the QML `tabName`; nothing
+    /// in the repo runs that comparison. The caseless-script and non-ASCII-digit cases are
+    /// TUI-only (user tab labels): the QML rule would drop them, and QS has no such label.
     #[test]
     fn tab_name_keeps_every_word_and_drops_the_icon() {
         for (label, name) in [
@@ -222,6 +224,11 @@ mod tests {
             ("📝 2fa codes", "2fa codes"),
             ("ÉTÉ", "été"),
             ("🎨", ""),
+            // user-configured TUI labels in caseless scripts and with non-ASCII digits
+            ("图片", "图片"),
+            ("עברית", "עברית"),
+            ("中文 code", "中文 code"),
+            ("١٢ x", "١٢ x"),
         ] {
             assert_eq!(tab_name(label), name, "{label}");
         }

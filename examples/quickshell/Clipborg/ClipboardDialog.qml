@@ -1077,8 +1077,11 @@ PanelWindow {
         id: loadingHold
         interval: 300
     }
-    // empty::tab_name, the same rule char for char: the name starts at the first ASCII digit
-    // or cased letter (lower and upper case differ), then trim and lower-case, every word kept.
+    // empty::tab_name's job, by a different rule: the name starts at the first ASCII digit or
+    // cased letter (lower and upper case differ), then trim and lower-case, every word kept.
+    // Rust starts at any alphanumeric, which Qt's JS engine can't test (no working \p{L}).
+    // The two rules match on this dialog's tab labels, a fixed, hardcoded list (`tabs`); they
+    // do not match on every possible input (a caseless script, non-ASCII digits).
     // Iterating the string walks code points, as Rust's chars() does.
     function tabName(label) {
         const cs = Array.from(label);
