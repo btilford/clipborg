@@ -580,6 +580,22 @@ impl Default for Capture {
 }
 
 impl Capture {
+    /// The shortest poll interval honoured. Zero would make the macOS watcher a busy loop on
+    /// one core; anything under this buys nothing a person could notice.
+    pub const MIN_POLL_INTERVAL_MS: u64 = 50;
+
+    /// Raise a too-short `poll_interval_ms` to the floor, and say so.
+    fn clamp_poll_interval(&mut self) {
+        if self.poll_interval_ms < Self::MIN_POLL_INTERVAL_MS {
+            tracing::warn!(
+                configured = self.poll_interval_ms,
+                used = Self::MIN_POLL_INTERVAL_MS,
+                "capture.poll_interval_ms is below the minimum; using the minimum"
+            );
+            self.poll_interval_ms = Self::MIN_POLL_INTERVAL_MS;
+        }
+    }
+
     /// Whether an offer of this mime may be ingested. Applied to the offered mime *list*
     /// before one is chosen, not to the choice afterwards: a clipboard that offers both
     /// `image/png` and `text/plain` with images switched off should still capture the text,
@@ -705,6 +721,7 @@ impl Config {
         config.llm.validate()?;
         config.storage.validate()?;
         config.remote.validate()?;
+        config.capture.clamp_poll_interval();
         Ok(config)
     }
 
@@ -1368,6 +1385,23 @@ mod tests {
     /// Write the given layers to a scratch dir and load them. `files` are (name, contents);
     /// a `None` body means "this layer doesn't exist", which is a case the loader must
     /// tolerate on either side.
+    #[test]
+    fn a_zero_poll_interval_is_raised_to_the_minimum() {
+        let cfg =
+            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 0\n"))]).unwrap();
+        assert_eq!(cfg.capture.poll_interval_ms, Capture::MIN_POLL_INTERVAL_MS);
+    }
+
+    #[test]
+    fn a_poll_interval_at_or_above_the_minimum_is_kept() {
+        let cfg =
+            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 50\n"))]).unwrap();
+        assert_eq!(cfg.capture.poll_interval_ms, 50);
+        let cfg =
+            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 400\n"))]).unwrap();
+        assert_eq!(cfg.capture.poll_interval_ms, 400);
+    }
+
     fn load_files(files: &[(&str, Option<&str>)]) -> Result<Config> {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);

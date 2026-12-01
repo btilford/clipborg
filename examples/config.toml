@@ -59,7 +59,7 @@ files = true
 # the daemon asks the pasteboard's changeCount on a timer. (Wayland gets a real selection event
 # and ignores this.) Lower notices a clip sooner and is less likely to miss one that gets
 # replaced quickly; higher means fewer wakeups. It's an integer read, not a content read, so
-# neither end of the range is expensive.
+# neither end of the range is expensive. Values under 50 are raised to 50.
 poll_interval_ms = 400
 
 # ── Features ──────────────────────────────────────────────────────────────────────────
