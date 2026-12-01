@@ -459,12 +459,8 @@ pub fn run() -> Result<()> {
         }
         Command::Act { id, action } => {
             let e = db::get(&conn, id)?;
-            let all = config.all_actions();
-            let act = all
-                .iter()
-                .find(|a| a.id == action)
-                .with_context(|| format!("no such action: {action}"))?;
-            crate::actions::run(act, &e, config.terminal.as_deref())?;
+            let act = config.action_for(&e, &action)?;
+            crate::actions::run(&act, &e, config.terminal.as_deref())?;
             db::touch(&conn, id)?;
         }
         Command::Pin { id, session, until } => {

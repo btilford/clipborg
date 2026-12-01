@@ -582,14 +582,11 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(e) => e,
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
-            let all = config.all_actions();
-            let Some(action) = all.iter().find(|a| a.id == action_id) else {
-                return (
-                    json!({"error": format!("no such action: {action_id}")}),
-                    false,
-                );
+            let action = match config.action_for(&entry, &action_id) {
+                Ok(a) => a,
+                Err(e) => return (json!({"error": e.to_string()}), false),
             };
-            match crate::actions::run(action, &entry, config.terminal.as_deref()) {
+            match crate::actions::run(&action, &entry, config.terminal.as_deref()) {
                 Ok(()) => {
                     let _ = db::touch(&conn, id);
                     (json!({"ok": true}), true)
@@ -1117,6 +1114,41 @@ mod tests {
         let mut reply = String::new();
         BufReader::new(&client).read_line(&mut reply).unwrap();
         assert!(reply.contains("late"), "{reply}");
+    }
+
+    /// `act` runs only an action the entry's category offers, as `actions` lists them: a
+    /// file action on a text clip would run `xdg-open ""`.
+    #[test]
+    fn act_refuses_an_action_for_another_category() {
+        let scratch = ScratchDb::new("act-category");
+        let db = scratch.path();
+        seed(&db);
+        let config = Config::default();
+        let (resp, changed) = handle_op(
+            "act",
+            &json!({"op": "act", "id": 1, "action": "open-file"}),
+            &db,
+            &config,
+        );
+        assert!(!changed);
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("does not apply")),
+            "{resp}"
+        );
+        let (resp, _) = handle_op(
+            "act",
+            &json!({"op": "act", "id": 1, "action": "no-such"}),
+            &db,
+            &config,
+        );
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("no such action")),
+            "{resp}"
+        );
     }
 
     #[test]

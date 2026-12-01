@@ -807,6 +807,23 @@ impl Config {
             .collect()
     }
 
+    /// The action `id` for `entry`, if its category offers it — what `act` may run. An
+    /// action of another category is an error, not a run: a file action on a text clip
+    /// would open `""`.
+    pub fn action_for(&self, entry: &crate::db::Entry, id: &str) -> Result<Action> {
+        let all = self.all_actions();
+        let Some(action) = all.iter().find(|a| a.id == id) else {
+            anyhow::bail!("no such action: {id}");
+        };
+        if crate::actions::applicable(std::slice::from_ref(action), entry).is_empty() {
+            anyhow::bail!(
+                "action {id} does not apply to a {:?} entry (see `actions` for the ones that do)",
+                entry.category
+            );
+        }
+        Ok(action.clone())
+    }
+
     /// Compiled blocklists, or nothing at all when the feature is off. Still compiles the
     /// regexes when it's on, so a bad pattern is a load error either way it's used.
     pub fn compiled_filters(&self) -> Result<CompiledFilters> {
