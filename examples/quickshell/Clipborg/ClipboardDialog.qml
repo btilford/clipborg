@@ -1138,6 +1138,8 @@ PanelWindow {
                 // in-flight responses will never arrive; their descriptors would
                 // mis-correlate every reply after the respawn
                 root.reqQueue = [];
+                // an `inspect` among them never answers: let Enter through again
+                root.llmInspecting = false;
                 socketRespawn.restart();
             }
             onConnectedChanged: {
@@ -1227,12 +1229,14 @@ PanelWindow {
         onTriggered: root.respawn(socketLoader)
     }
 
+    // False when the socket is down: nothing was queued and `desc.cb` will never run.
     function sendReq(desc, req) {
         if (!root.socket || !root.socket.connected)
-            return; // socket is down/respawning; the reconnect re-queries
+            return false; // socket is down/respawning; the reconnect re-queries
         root.reqQueue.push(desc);
         root.socket.write(JSON.stringify(req) + "\n");
         root.socket.flush();
+        return true;
     }
     function runQuery() {
         // Registers are queried live from a running nvim, not from the db — no search, no
@@ -1506,7 +1510,13 @@ PanelWindow {
         const e = root.previewEntry;
         if (!p || !e || root.mediaArmedId !== e.id)
             return "";
-        return p.playing ? "▶ playing · Ctrl+Space pause" : "⏸ paused · Ctrl+Space play";
+        // Same text as the GPUI popup's `PlayState::hint`: nothing while it loads (Space was
+        // pressed, it hasn't started), "ended" once it has run out, as Space replays it.
+        if (p.loading)
+            return "";
+        if (p.playing)
+            return "▶ playing · Ctrl+Space pause";
+        return p.ended ? "■ ended · Ctrl+Space replay" : "⏸ paused · Ctrl+Space play";
     }
     function isMediaClip(e) {
         return !!e && e.id >= 0 && (!!Preview.localMedia(e) || (!!Preview.pageUrl(e) && root.remoteMediaMode === "ask"));
@@ -1671,6 +1681,10 @@ PanelWindow {
     // prompt would resolve to, then let the user send this run somewhere else —
     // another harness, or a provider/model.
     function openLlmBackend(promptId, label, mode) {
+        // An `inspect` still in flight from Enter belongs to the prompt's own backend: drop
+        // its reply, or it would start that run under the picker.
+        llmCheckSeq += 1;
+        llmInspecting = false;
         llmPendingPrompt = promptId;
         llmPendingLabel = label || promptId;
         llmPendingMode = mode || "";
@@ -1722,9 +1736,10 @@ PanelWindow {
         }
         const target = root.llmCue(p, backend);
         root.llmCheckSeq += 1;
-        root.llmInspecting = true;
         const token = root.llmCheckSeq;
-        root.sendReq({
+        // Set only once the request is queued: a down socket drops it, and its callback
+        // would never clear the flag.
+        root.llmInspecting = root.sendReq({
             kind: "inspect",
             cb: msg => {
                 if (token === root.llmCheckSeq)

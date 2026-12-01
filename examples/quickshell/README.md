@@ -169,7 +169,7 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 | `Ctrl+A` | — | actions (open in browser, edit, tmux, curl, …) |
 | `Ctrl+I` | anywhere | load the previewed clip's remote images, or a URL clip's page card (`[remote]` `ask`) |
 | `Space`, `←`/`→`, `m` | preview, on a media clip | play / pause (fetching remote media first), seek 5 s, mute |
-| `Ctrl+Space` | anywhere, on a media clip | the same play / pause as `Space`, from the filter, list or preview; the status line shows `▶ playing · Ctrl+Space pause` / `⏸ paused · Ctrl+Space play` in every pane. With no media clip selected it does nothing (no space is typed). If an input method grabs it, `:play` still works |
+| `Ctrl+Space` | anywhere, on a media clip | the same play / pause as `Space`, from the filter, list or preview; the status line shows `▶ playing · Ctrl+Space pause` / `⏸ paused · Ctrl+Space play` / `■ ended · Ctrl+Space replay` in every pane, except while the clip is still loading or a status message is up. With no media clip selected it does nothing (no space is typed). If an input method grabs it, `:play` still works |
 | `Ctrl+L` | — | LLM prompts: `Enter` run (streams), `t` background tmux, `h` pick the backend; result: `c`/`y` copy, `i` store, `j`/`k` scroll, `Enter` copy + close, `Esc` discard. Each row says where the clip goes (`— provider/model · remote`, `· local`, or `— harness <name>`); a credential-shaped clip headed anywhere not `local` asks first, and only `y` sends |
 | `Alt+P` | — | pin: none / session / until (then a duration, `24h`) / forever |
 | `Ctrl+D` / `Ctrl+Shift+D` | — | delete the entry / every unpinned entry from its app (asks first: `y` deletes) |

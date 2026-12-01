@@ -16,6 +16,10 @@ Item {
     property bool playWhenReady: false
     property var theme
     readonly property bool playing: mp.playbackState === MediaPlayer.PlayingState
+    // Space was pressed and the source isn't ready to play yet
+    readonly property bool loading: player.playWhenReady
+    // ran to the end; `togglePlay()` starts it over
+    readonly property bool ended: mp.mediaStatus === MediaPlayer.EndOfMedia
     readonly property bool hasVideo: mp.hasVideo
     readonly property string error: mp.errorString
 
