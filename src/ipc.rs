@@ -421,18 +421,21 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 Ok(r) => r,
                 Err(e) => return (json!({"error": e.to_string()}), false),
             };
+            // Blank filters are no filters (the "all" tab sends `category: ""`);
+            // `delete_candidates` then refuses them without `all`.
+            let blank = |s: &String| s.trim().is_empty();
             let filter = DeleteFilter {
                 ids: r.ids,
                 list: ListFilter {
                     app: r.app,
-                    category: r.category,
+                    category: r.category.filter(|s| !blank(s)),
                     kind: r.kind,
                     pin_mode: r.pin_mode,
                     expiring_before: r.expiring_before,
-                    query: r.query,
+                    query: r.query.filter(|s| !blank(s)),
                     ..Default::default()
                 },
-                pattern: r.pattern,
+                pattern: r.pattern.filter(|p| !p.is_empty()),
                 all: r.all,
                 include_pinned: r.include_pinned,
             };
@@ -776,5 +779,90 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
             warn!(op = other, "ipc: unknown op");
             (json!({"error": format!("unknown op: {other}")}), false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scratch database file, removed on drop. `handle_op` opens by path, like the daemon.
+    struct ScratchDb(std::path::PathBuf);
+
+    impl ScratchDb {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "clipborg-ipc-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> std::path::PathBuf {
+            self.0.join("db.sqlite3")
+        }
+    }
+
+    impl Drop for ScratchDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed(db: &Path) {
+        let conn = db::open(db).unwrap();
+        for text in ["alpha", "beta"] {
+            let e = db::NewEntry {
+                hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
+                kind: "text".into(),
+                category: "text".into(),
+                preview: text.into(),
+                content: Some(text.into()),
+                ..Default::default()
+            };
+            db::insert_or_merge(&conn, &e, 5).unwrap();
+        }
+    }
+
+    /// The GUI's "all" tab sends `category: ""`. Listing with it shows everything; a bulk
+    /// delete with it must not *delete* everything unless `all` says so.
+    #[test]
+    fn empty_filters_list_everything_but_delete_nothing_without_all() {
+        let scratch = ScratchDb::new("empty-filter");
+        let db = scratch.path();
+        seed(&db);
+        let config = Config::default();
+
+        let (list, _) = handle_op("list", &json!({"op": "list", "category": ""}), &db, &config);
+        assert_eq!(list["entries"].as_array().map(Vec::len), Some(2), "{list}");
+
+        for req in [
+            json!({"op": "delete", "category": ""}),
+            json!({"op": "delete", "category": ","}),
+            json!({"op": "delete", "query": ""}),
+            json!({"op": "delete", "query": "  ", "category": " "}),
+            json!({"op": "delete", "pattern": ""}),
+        ] {
+            let (resp, changed) = handle_op("delete", &req, &db, &config);
+            assert!(!changed, "{req}");
+            assert!(
+                resp["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("unconstrained")),
+                "{req}: {resp}"
+            );
+        }
+        let (list, _) = handle_op("list", &json!({"op": "list"}), &db, &config);
+        assert_eq!(list["entries"].as_array().map(Vec::len), Some(2), "{list}");
+
+        let (resp, _) = handle_op(
+            "delete",
+            &json!({"op": "delete", "category": "", "all": true, "dry_run": true}),
+            &db,
+            &config,
+        );
+        assert_eq!(resp["count"], 2, "{resp}");
     }
 }

@@ -922,32 +922,22 @@ pub struct DeleteFilter {
     pub include_pinned: bool,
 }
 
-impl DeleteFilter {
-    pub fn is_unconstrained(&self) -> bool {
-        self.ids.is_empty()
-            && self.pattern.is_none()
-            && self.list.query.is_none()
-            && self.list.app.is_none()
-            && self.list.category.is_none()
-            && self.list.kind.is_none()
-            && self.list.pin_mode.is_none()
-            && self.list.expiring_before.is_none()
-            && self.list.older_than_secs.is_none()
-            && self.list.tag.is_none()
-            && self.list.subcategory.is_none()
-    }
-}
-
 /// Select candidate rows for deletion. Regex `pattern` is applied in Rust
 /// (no REGEXP function in bundled sqlite). Protected rows (favorites, session
 /// pins, not-yet-expired manual pins) are excluded unless `include_pinned`.
+///
+/// Whether the filter constrains anything is decided from the SQL it actually builds, not
+/// from which fields are `Some`: `--category ''`, `--category ','` or a blank query are
+/// present but build no clause, so they would select every row. An empty `pattern` is the
+/// same (an empty regex matches everything).
 pub fn delete_candidates(conn: &Connection, f: &DeleteFilter) -> Result<Vec<Entry>> {
-    if f.is_unconstrained() && !f.all {
-        bail!("refusing unconstrained delete; pass --all to delete everything");
-    }
     let mut clauses = Vec::new();
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     build_where(&f.list, &mut clauses, &mut args);
+    let pattern = f.pattern.as_deref().filter(|p| !p.is_empty());
+    if clauses.is_empty() && f.ids.is_empty() && pattern.is_none() && !f.all {
+        bail!("refusing unconstrained delete; pass --all to delete everything");
+    }
     if !f.ids.is_empty() {
         let marks = f.ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         clauses.push(format!("id IN ({marks})"));
@@ -972,7 +962,7 @@ pub fn delete_candidates(conn: &Connection, f: &DeleteFilter) -> Result<Vec<Entr
             row_to_entry,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if let Some(pat) = &f.pattern {
+    if let Some(pat) = pattern {
         let re = regex::Regex::new(pat).with_context(|| format!("invalid --pattern: {pat}"))?;
         rows.retain(|e| {
             e.content
@@ -1210,6 +1200,44 @@ mod tests {
     fn unconstrained_delete_refused() {
         let conn = mem();
         assert!(delete_candidates(&conn, &DeleteFilter::default()).is_err());
+    }
+
+    /// A filter that is present but builds no clause selects every row, so it must count as
+    /// no filter at all: `--category ''`, `--category ','`, `--pattern ''`, `query: "  "`.
+    #[test]
+    fn empty_filters_are_not_constraints() {
+        let conn = mem();
+        insert_or_merge(&conn, &text_entry("alpha"), 5).unwrap();
+        insert_or_merge(&conn, &text_entry("beta"), 5).unwrap();
+        let with_list = |list: ListFilter| DeleteFilter {
+            list,
+            ..Default::default()
+        };
+        let cases = [
+            with_list(ListFilter {
+                category: Some(String::new()),
+                ..Default::default()
+            }),
+            with_list(ListFilter {
+                category: Some(" , ,".into()),
+                ..Default::default()
+            }),
+            with_list(ListFilter {
+                query: Some("   ".into()),
+                ..Default::default()
+            }),
+            DeleteFilter {
+                pattern: Some(String::new()),
+                ..Default::default()
+            },
+        ];
+        for f in cases {
+            let err = delete_candidates(&conn, &f).expect_err(&format!("{f:?}"));
+            assert!(err.to_string().contains("unconstrained"), "{err}");
+            // ...and the same filter with `all` is the explicit delete-everything
+            let all = DeleteFilter { all: true, ..f };
+            assert_eq!(delete_candidates(&conn, &all).unwrap().len(), 2);
+        }
     }
 
     #[test]

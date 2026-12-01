@@ -497,7 +497,7 @@ pub fn run() -> Result<()> {
                 list: ListFilter {
                     query: none_if_empty(query),
                     app,
-                    category,
+                    category: none_if_empty(category),
                     kind,
                     pin_mode,
                     expiring_before: expiring_before
@@ -508,7 +508,8 @@ pub fn run() -> Result<()> {
                     older_than_secs: older_than.as_deref().map(parse_duration).transpose()?,
                     ..Default::default()
                 },
-                pattern,
+                // an empty regex matches everything; `delete_candidates` refuses it too
+                pattern: pattern.filter(|p| !p.is_empty()),
                 all,
                 include_pinned,
             };
