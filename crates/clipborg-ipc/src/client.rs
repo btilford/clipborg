@@ -27,19 +27,34 @@ impl Closer {
     }
 }
 
+/// The daemon closed the connection before it answered: end of stream where a response
+/// line was due. A [`Client`] returns it inside its `anyhow::Error`; [`is_unreachable`]
+/// recognises it by type. The Display text is what users see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionClosed;
+
+impl std::fmt::Display for ConnectionClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("daemon closed the connection")
+    }
+}
+
+impl std::error::Error for ConnectionClosed {}
+
 /// Whether `err` (from [`Client::connect`] or a call on it) means the daemon isn't there —
-/// no socket, nobody listening, or the connection dropped — rather than a daemon that
-/// answered with an error. Drives the "daemon not running" empty state.
+/// no socket, nobody listening, or the connection dropped ([`ConnectionClosed`]) — rather
+/// than a daemon that answered with an error. Drives the "daemon not running" empty state.
 pub fn is_unreachable(err: &anyhow::Error) -> bool {
     use std::io::ErrorKind::*;
     err.chain().any(|e| {
-        e.downcast_ref::<std::io::Error>().is_some_and(|io| {
-            matches!(
-                io.kind(),
-                NotFound | ConnectionRefused | ConnectionReset | BrokenPipe
-            )
-        })
-    }) || err.to_string() == "daemon closed the connection"
+        e.is::<ConnectionClosed>()
+            || e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    NotFound | ConnectionRefused | ConnectionReset | BrokenPipe
+                )
+            })
+    })
 }
 
 pub struct Client {
@@ -98,7 +113,7 @@ impl Client {
     fn read_value(&mut self) -> Result<Value> {
         let mut buf = String::new();
         if self.reader.read_line(&mut buf)? == 0 {
-            bail!("daemon closed the connection");
+            return Err(ConnectionClosed.into());
         }
         serde_json::from_str(&buf).context("daemon sent malformed JSON")
     }
@@ -226,6 +241,32 @@ mod tests {
         assert!(!is_unreachable(&err));
         daemon.join().unwrap();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A daemon that hangs up instead of answering: the typed error, still worded for the
+    /// user as before, and unreachable by type rather than by its text.
+    #[test]
+    fn a_closed_connection_is_unreachable_by_type() {
+        let (path, daemon) = fake_daemon(drop);
+        let err = Client::connect_to(&path)
+            .unwrap()
+            .call_raw(&Request::Registers)
+            .unwrap_err();
+        daemon.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(err.is::<ConnectionClosed>());
+        assert_eq!(err.to_string(), "daemon closed the connection");
+        assert!(is_unreachable(&err));
+        // wrapped in context it is still the same error underneath
+        assert!(is_unreachable(&err.context("listing entries")));
+    }
+
+    /// Unreachable is decided by type: an error that merely says the same words is not it.
+    #[test]
+    fn the_closed_wording_alone_is_not_unreachable() {
+        assert!(!is_unreachable(&anyhow::anyhow!(
+            "daemon closed the connection"
+        )));
     }
 
     #[test]
