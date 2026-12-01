@@ -21,6 +21,7 @@ mod secure_fs;
 mod sites;
 mod theme;
 mod tui;
+mod uri;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()

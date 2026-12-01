@@ -280,10 +280,6 @@ pub fn applicable<'a>(actions: &'a [Action], entry: &Entry) -> Vec<&'a Action> {
         .collect()
 }
 
-fn strip_file_uri(s: &str) -> &str {
-    s.strip_prefix("file://").unwrap_or(s)
-}
-
 fn expand_tilde(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
@@ -303,11 +299,11 @@ pub(crate) fn entry_path(e: &Entry) -> Option<String> {
             .as_deref()?
             .lines()
             .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
-            .map(|l| strip_file_uri(l.trim()).to_string()),
+            .map(|l| crate::uri::file_uri_path(l.trim())),
         "file-path" => e
             .content
             .as_deref()
-            .map(|c| expand_tilde(strip_file_uri(c.trim()))),
+            .map(|c| expand_tilde(&crate::uri::file_uri_path(c.trim()))),
         _ => e.file_path.clone(),
     }
 }
@@ -552,6 +548,18 @@ mod tests {
         let e = entry("files", Some("file:///tmp/a.txt\nfile:///tmp/b.txt"));
         assert_eq!(entry_path(&e).unwrap(), "/tmp/a.txt");
         assert_eq!(entry_dir(&e), "/tmp");
+    }
+
+    /// A file manager's uri-list escapes spaces and non-ASCII; the path must not keep them.
+    #[test]
+    fn file_uris_are_percent_decoded() {
+        let e = entry("files", Some("file:///tmp/a%20b.txt\nfile:///tmp/c.txt"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/a b.txt");
+        let e = entry("file-path", Some("file:///tmp/%E2%82%AC%20x.txt"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/€ x.txt");
+        // a plain path is already a path: its `%` is part of the name
+        let e = entry("file-path", Some("/tmp/100%25.txt"));
+        assert_eq!(entry_path(&e).unwrap(), "/tmp/100%25.txt");
     }
 
     #[test]
