@@ -222,6 +222,19 @@ mod tests {
                 "dop_v1_0000000000000000000000000000000000000000000000000000000000000000",
                 "digitalocean-pat",
             ),
+            // The legacy `s.` form, which a prefilter of upstream's `hvs.` keyword hid.
+            ("s.000000000000000000000000", "vault-service-token"),
+            // Azure storage key with no `AccountKey` in sight: upstream dropped the `key`
+            // keyword in v1.10, and the prefilter derived from the first branch hid this.
+            (
+                "storage_key = 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000==",
+                "azure-storage-account-key",
+            ),
+            // Bitbucket Data Center, new in betterleaks v1.9.
+            (
+                "BBDC-00000000000000000000000000000000",
+                "bitbucket-data-center-token",
+            ),
             // Private keys, in any of their forms.
             (
                 "-----BEGIN OPENSSH PRIVATE KEY-----\n\
