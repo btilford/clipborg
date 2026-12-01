@@ -576,7 +576,7 @@ impl App {
     /// Reads a resolved on-disk path (from a `files`/`file-path` clipboard entry) and
     /// renders it the same way a native text/image entry would — an image path gets
     /// `ratatui-image`, everything else gets read as text and highlighted by extension.
-    fn build_file_preview(&self, path: &PathBuf) -> PreviewCache {
+    fn build_file_preview(&self, path: &std::path::Path) -> PreviewCache {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -587,19 +587,19 @@ impl App {
                 None => PreviewCache::ImageFailed,
             };
         }
-        match std::fs::read_to_string(path) {
-            Ok(full) => {
-                let (content, truncated) = truncate_for_preview(&full, PREVIEW_MAX_BYTES);
+        match read_file_head(path, PREVIEW_MAX_BYTES) {
+            Ok((content, truncated, total)) => {
+                let total = usize::try_from(total).unwrap_or(usize::MAX);
                 if matches!(ext.as_deref(), Some("md" | "markdown")) {
-                    let mut text = owned_text(tui_markdown::from_str(content));
+                    let mut text = owned_text(tui_markdown::from_str(&content));
                     if truncated {
-                        text.lines.push(truncated_notice(full.len()));
+                        text.lines.push(truncated_notice(total));
                     }
                     PreviewCache::Markdown(text)
                 } else {
-                    let mut lines = self.highlighter.highlight(content, ext.as_deref());
+                    let mut lines = self.highlighter.highlight(&content, ext.as_deref());
                     if truncated {
-                        lines.push(truncated_notice(full.len()));
+                        lines.push(truncated_notice(total));
                     }
                     PreviewCache::Highlighted(lines)
                 }
@@ -3611,6 +3611,37 @@ fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
+/// Reads the head of a file for the preview: at most `cap` bytes of text, whether it was
+/// cut, and the file's real size. Reading only `cap + 1` bytes keeps a multi-GB log or a
+/// slow network mount from freezing the draw thread; the size comes from `metadata`.
+///
+/// A char split by the cap is dropped, not an error. Anything else that is not UTF-8 is
+/// the same error `read_to_string` gave, so a binary file still says it cannot preview.
+fn read_file_head(path: &std::path::Path, cap: usize) -> std::io::Result<(String, bool, u64)> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut buf = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut buf)?;
+    let truncated = buf.len() > cap;
+    // Some files (procfs) report a size of 0; never claim fewer bytes than were read.
+    let total = len.max(buf.len() as u64);
+    buf.truncate(cap);
+    let valid = match std::str::from_utf8(&buf) {
+        Ok(_) => buf.len(),
+        Err(e) if truncated && e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ));
+        }
+    };
+    buf.truncate(valid);
+    let text = String::from_utf8(buf).expect("validated above");
+    Ok((text, truncated, total))
+}
+
 fn truncated_notice(total_bytes: usize) -> Line<'static> {
     Line::styled(
         format!(
@@ -4445,6 +4476,78 @@ mod tests {
             app.detail_scroll = u16::MAX;
         }
         screen(w, h, |f| draw(f, &mut app))
+    }
+
+    /// A text file a little over the preview cap, as a copied `file-path` entry.
+    #[test]
+    fn file_preview_over_the_cap_shows_the_head_and_the_real_size() {
+        let path =
+            std::env::temp_dir().join(format!("clipborg-preview-test-{}.log", std::process::id()));
+        let line = "12:00:01 worker-3 processed batch 42 of the nightly import\n";
+        let body = line.repeat(PREVIEW_MAX_BYTES / line.len() + 50);
+        std::fs::write(&path, &body).unwrap();
+        let e = Entry {
+            id: 9,
+            kind: "text".into(),
+            category: "file-path".into(),
+            preview: path.to_string_lossy().into_owned(),
+            content: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let size = humanize_bytes(body.len());
+        for (w, h) in [(80, 24), (160, 48)] {
+            let s = preview_screen_at(e.clone(), w, h, true);
+            println!("--- file {w}x{h}\n{s}");
+            assert!(s.contains("… preview truncated ("), "{s}");
+            assert!(s.contains(&size), "{size} missing:\n{s}");
+            assert!(s.contains("nightly import"), "{s}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn scratch(tag: &str, body: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "clipborg-head-test-{tag}-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn file_head_reads_at_most_the_cap_and_reports_the_real_size() {
+        let path = scratch("big", &b"0123456789".repeat(10));
+        let (text, truncated, total) = read_file_head(&path, 25).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text, "0123456789012345678901234");
+        assert!(truncated);
+        assert_eq!(total, 100);
+
+        let path = scratch("small", b"short\nfile\n");
+        let (text, truncated, total) = read_file_head(&path, 25).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            (text.as_str(), truncated, total),
+            ("short\nfile\n", false, 11)
+        );
+    }
+
+    /// The cap can land inside a multi-byte char: that is a cut, not a binary file.
+    #[test]
+    fn file_head_cut_mid_char_drops_the_partial_char() {
+        let path = scratch("mid", "ab€€€".as_bytes());
+        let (text, truncated, total) = read_file_head(&path, 4).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((text.as_str(), truncated, total), ("ab", true, 11));
+    }
+
+    /// A binary file stays "cannot preview", as it was with `read_to_string`.
+    #[test]
+    fn file_head_of_a_binary_file_is_an_error() {
+        let path = scratch("bin", &[0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x00, 0x80]);
+        let err = read_file_head(&path, 1000).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.to_string(), "stream did not contain valid UTF-8");
     }
 
     /// Fixture text only. Prints the screen so a run with `--nocapture` doubles as the
