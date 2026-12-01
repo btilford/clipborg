@@ -406,10 +406,11 @@ it (a CLI agent usually calls a remote API), so it is labelled `harness`, not `l
 
 **Credential confirm.** Sending a clip that matches a built-in credential pattern (checked
 whatever `skip_secrets` says) to a `remote` or `harness` backend asks first:
-`This clip looks like a credential (<rule>). Send it to <backend>? (y/N)`. Only `y` sends;
-any other key cancels. A `local` backend doesn't ask. The GUI popup and the QuickShell
-dialog show the same cue and ask the same question, naming the prompt too:
-`… Send it to <backend> (<prompt>)?`. They also ask when the clip couldn't be checked.
+`This clip looks like a credential (<rule>). Send it to <backend> (<prompt>)? (y/N)`, over
+`y send · any other key cancels`. A `local` backend doesn't ask. The GUI popup and the
+QuickShell dialog show the same cue and ask the same question in the same words; they also
+ask when the clip couldn't be checked. A row too narrow for a long `provider/model` cuts the
+model with `…`; the `· remote` / `· local` after it always shows.
 
 Database: `~/.local/share/clipborg/db.sqlite3`. Images:
 `~/.local/share/clipborg/images/`.

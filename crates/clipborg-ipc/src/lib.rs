@@ -657,6 +657,15 @@ impl LlmPrompt {
             None => self.label.clone(),
         }
     }
+
+    /// [`Self::display`] in two parts, `label — backend` and ` · locality`, so a narrow row
+    /// can cut the first with `…` and keep the second whole (see [`cue_parts`]).
+    pub fn display_parts(&self) -> (String, String) {
+        match cue_parts(self.backend.as_deref(), self.locality.as_deref()) {
+            Some((target, tail)) => (format!("{} — {target}", self.label), tail),
+            None => (self.label.clone(), String::new()),
+        }
+    }
 }
 
 /// Where an llm backend sends the clip, as far as clipborg can tell. The daemon classifies
@@ -715,6 +724,49 @@ pub fn cue_text(backend: Option<&str>, locality: Option<&str>) -> Option<String>
         Some("harness") | None => backend.to_string(),
         Some(l) => format!("{backend} · {l}"),
     })
+}
+
+/// [`cue_text`] split where a narrow row may cut it: the target, which can be cut (with
+/// `…`), and the ` · locality` tail, which must always show — it is the part that says the
+/// clip leaves the machine. The tail is empty for a harness (its target already says
+/// `harness`) and for an older daemon that sends no locality.
+pub fn cue_parts(backend: Option<&str>, locality: Option<&str>) -> Option<(String, String)> {
+    let backend = backend.filter(|b| !b.is_empty())?;
+    let tail = match locality {
+        Some("harness") | None => String::new(),
+        Some(l) => format!(" · {l}"),
+    };
+    Some((backend.to_string(), tail))
+}
+
+/// A finished title such as `Summarize — provider/model · remote`, split before its ` ·
+/// locality` tail (one word after the last ` · `), so a narrow title can cut the head and
+/// keep the tail. A title with no such tail (a harness, an older daemon) is all head.
+pub fn split_locality(title: &str) -> (&str, &str) {
+    match title.rfind(" · ") {
+        Some(i)
+            if !title[i + " · ".len()..].is_empty() && !title[i + " · ".len()..].contains(' ') =>
+        {
+            title.split_at(i)
+        }
+        _ => (title, ""),
+    }
+}
+
+/// The llm send confirm, in the same words on every surface (the QML dialog duplicates
+/// these next to a comment pointing here). The keys line under the question.
+pub const SEND_CONFIRM_KEYS: &str = "y send · any other key cancels";
+
+/// The confirm's first sentence: why it asks. `reason` is "looks like a credential (<rule>)"
+/// or "couldn't be checked for secrets".
+pub fn send_confirm_reason(reason: &str) -> String {
+    format!("This clip {reason}.")
+}
+
+/// The confirm's question: where the clip goes (`target`, a [`cue_text`]) and for which
+/// prompt. `(y/N)`: only `y` sends, so anything else is the default, no.
+pub fn send_confirm_ask(target: &str, prompt: &str) -> String {
+    format!("Send it to {target} ({prompt})? (y/N)")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -882,6 +934,59 @@ mod llm_cue_tests {
             serde_json::from_str(r#"{"kind":"api","key":"a/m","label":"a"}"#).unwrap();
         assert_eq!(b.locality(), Locality::Unknown);
         assert_eq!(Locality::parse(Some("martian")), Locality::Unknown);
+    }
+
+    /// A narrow row cuts the first part and keeps the locality: the two parts are always the
+    /// whole of `display()`.
+    #[test]
+    fn display_parts_keep_the_locality_apart() {
+        for json in [
+            r#"{"id":"s","label":"S","backend":"anthropic/m","locality":"remote"}"#,
+            r#"{"id":"s","label":"S","backend":"harness claude","locality":"harness"}"#,
+            r#"{"id":"s","label":"S"}"#,
+        ] {
+            let p: LlmPrompt = serde_json::from_str(json).unwrap();
+            let (head, tail) = p.display_parts();
+            assert_eq!(format!("{head}{tail}"), p.display(), "{json}");
+        }
+        assert_eq!(
+            cue_parts(Some("anthropic/m"), Some("remote")),
+            Some(("anthropic/m".into(), " · remote".into()))
+        );
+        assert_eq!(
+            cue_parts(Some("harness claude"), Some("harness")),
+            Some(("harness claude".into(), String::new()))
+        );
+        assert_eq!(cue_parts(None, Some("remote")), None);
+    }
+
+    #[test]
+    fn a_title_splits_before_its_locality() {
+        assert_eq!(
+            split_locality("Summarize — anthropic/m · remote"),
+            ("Summarize — anthropic/m", " · remote")
+        );
+        assert_eq!(
+            split_locality("Rewrite — harness claude"),
+            ("Rewrite — harness claude", "")
+        );
+        // a ` · ` inside the label is not a locality
+        assert_eq!(split_locality("a · b c"), ("a · b c", ""));
+        assert_eq!(split_locality("S"), ("S", ""));
+    }
+
+    #[test]
+    fn the_send_confirm_reads_the_same_everywhere() {
+        assert_eq!(
+            format!(
+                "{} {}",
+                send_confirm_reason("looks like a credential (gitlab-pat)"),
+                send_confirm_ask("anthropic/m · remote", "Summarize")
+            ),
+            "This clip looks like a credential (gitlab-pat). \
+             Send it to anthropic/m · remote (Summarize)? (y/N)"
+        );
+        assert_eq!(SEND_CONFIRM_KEYS, "y send · any other key cancels");
     }
 
     #[test]

@@ -550,8 +550,9 @@ A port of the QML dialog's (`src/popup/llm.rs`), on the same ops:
 - **Credential confirm.** Before a run whose backend isn't `local` (including an older
   daemon that doesn't say), the popup asks the daemon (`inspect`) whether the clip matches a
   credential pattern. If it does, or couldn't be checked, a confirm says
-  `This clip looks like a credential (<rule>). Send it to <backend> (<prompt>)?` — only `y` sends; Enter
-  and every other key cancel, as with the shell confirm.
+  `This clip looks like a credential (<rule>). Send it to <backend> (<prompt>)? (y/N)` over
+  `y send · any other key cancels` — only `y` sends; Enter and every other key cancel, as
+  with the shell confirm.
 - **Enter** (or a click) runs it with `llm_stream` on a **connection of its own**, so the list,
   preview and other requests never queue behind a run. Delta frames append as they arrive,
   errors append as `error: …`, and the one `done` frame sets the saved/copied state. The
