@@ -9,7 +9,7 @@
 //!
 //! ## Why a trait for the watcher and not for the writer
 //!
-//! `PLAN-macos.md` called for three traits (watcher, writer, window source). Two of those turn
+//! The obvious design is three traits: watcher, writer and window source. Two of those turn
 //! out not to earn one:
 //!
 //! - The **writer** (`crate::copyback`) has exactly one implementation per platform, chosen at

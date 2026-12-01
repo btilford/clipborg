@@ -114,8 +114,8 @@ pub struct MacSelection {
 
 impl MacSelection {
     fn snapshot(pasteboard: &Retained<NSPasteboard>, change: isize) -> Self {
-        // The type list is metadata, not content. This is the read that must *not* prompt — and
-        // the first thing to confirm on hardware (see PLAN-macos-capture.md).
+        // The type list is metadata, not content. This is the read that must *not* prompt, and it
+        // has not yet been confirmed on hardware that it doesn't (macOS 15.4+ privacy alert).
         let types: Vec<String> = pasteboard
             .types()
             .map(|ts| ts.iter().map(|t| t.to_string()).collect())
