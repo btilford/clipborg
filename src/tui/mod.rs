@@ -512,7 +512,11 @@ impl App {
         self.filter.group_by = self.group_by();
         self.cursor = 0;
         self.reload(conn)?;
-        self.status = format!("{} ({} entries)", self.tab().label, self.entries.len());
+        self.status = format!(
+            "{} ({})",
+            self.tab().label,
+            entries_count(self.entries.len())
+        );
         Ok(())
     }
 
@@ -1316,7 +1320,7 @@ fn run_app(
                     for p in images {
                         let _ = std::fs::remove_file(p);
                     }
-                    app.status = format!("deleted {n} entries");
+                    app.status = format!("deleted {}", entries_count(n));
                     app.mode = Mode::Normal;
                     app.reload(conn)?;
                 }
@@ -1351,7 +1355,7 @@ fn run_app(
                         for p in images {
                             let _ = std::fs::remove_file(p);
                         }
-                        app.status = format!("deleted {n} entries");
+                        app.status = format!("deleted {}", entries_count(n));
                         app.bulk = BulkDeleteState::default();
                         app.mode = Mode::Normal;
                         app.reload(conn)?;
@@ -3147,13 +3151,17 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     // A full row count would need a second COUNT query; instead, a list that came back exactly
     // at the `limit` is reported as "500+" — it was truncated, and by how much doesn't matter.
     let capped = app.filter.limit == Some(app.entries.len() as u64);
-    let total = format!("{}{}", app.entries.len(), if capped { "+" } else { "" });
+    let total = if capped {
+        format!("{}+ entries", app.entries.len())
+    } else {
+        entries_count(app.entries.len())
+    };
     let shape = match app.grouping() {
         Grouping::Flat => "flat",
         Grouping::AppWindow => "tree",
         Grouping::Host => "by site",
     };
-    let mut status = format!("{total} entries ({shape})");
+    let mut status = format!("{total} ({shape})");
     // No "(Esc clears)" here — the title is only ~half the screen wide and a long summary
     // would push it off the end. The footer advertises `Esc clear` whenever this is `Some`.
     if let Some(summary) = active_filter_summary(&app.filter, db::now(), &app.tab().categories) {
@@ -3477,7 +3485,10 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
         Mode::ConfirmLlmSend { question, .. } => question.clone(),
         Mode::ConfirmDeleteAll { count, typed, .. } => {
-            format!("type {count} or \"yes\" to delete {count} entries: {typed}")
+            format!(
+                "type {count} or \"yes\" to delete {}: {typed}",
+                entries_count(*count)
+            )
         }
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
@@ -3738,6 +3749,16 @@ fn truncate(s: &str, max: usize) -> String {
             "{}…",
             s.chars().take(max.saturating_sub(1)).collect::<String>()
         )
+    }
+}
+
+/// `1 entry`, `0 entries`, `2 entries`: a count of entries as the status line and list
+/// title say it.
+fn entries_count(n: usize) -> String {
+    if n == 1 {
+        "1 entry".to_string()
+    } else {
+        format!("{n} entries")
     }
 }
 
@@ -4518,6 +4539,15 @@ mod tests {
             window_title: "notes — draft".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn one_entry_is_singular() {
+        assert_eq!(entries_count(0), "0 entries");
+        assert_eq!(entries_count(1), "1 entry");
+        assert_eq!(entries_count(2), "2 entries");
+        let s = preview_screen(three_line_clip(), 80, 24);
+        assert!(s.contains("│ 1 entry (flat) "), "{s}");
     }
 
     /// Prints every screen the detail-pane review looks at; run with `--nocapture` for the

@@ -4364,7 +4364,7 @@ PanelWindow {
             Text {
                 width: bulkConfirmPopup.width - theme.pad * 2
                 wrapMode: Text.WordWrap
-                text: "delete " + root.bulkConfirmIds.length + " selected entries?"
+                text: "delete " + root.bulkConfirmIds.length + (root.bulkConfirmIds.length === 1 ? " selected entry?" : " selected entries?")
                 color: theme.fg
                 font.family: theme.fontUi
                 font.pixelSize: theme.fontSize

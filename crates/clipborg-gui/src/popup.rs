@@ -3484,7 +3484,10 @@ impl Popup {
                     div()
                         .text_color(urgent)
                         .font_weight(FontWeight::BOLD)
-                        .child(format!("Delete {} entries?", self.bulk_confirm.len())),
+                        .child(match self.bulk_confirm.len() {
+                            1 => "Delete 1 entry?".to_string(),
+                            n => format!("Delete {n} entries?"),
+                        }),
                 )
                 .child(
                     div()
