@@ -3798,7 +3798,7 @@ fn read_file_head(path: &std::path::Path, cap: usize) -> std::io::Result<(String
 fn truncated_notice(shown_bytes: usize, total_bytes: usize) -> Line<'static> {
     Line::styled(
         format!(
-            "… showing first {} of {}",
+            "… first {} of {}",
             humanize_bytes(shown_bytes),
             humanize_bytes(total_bytes)
         ),
@@ -4834,7 +4834,7 @@ mod tests {
         // The head ends on the last whole line under the cap.
         let shown = PREVIEW_MAX_BYTES / line.len() * line.len();
         let notice = format!(
-            "… showing first {} of {}",
+            "… first {} of {}",
             humanize_bytes(shown),
             humanize_bytes(body.len())
         );
@@ -4968,7 +4968,7 @@ mod tests {
             last,
             truncated_notice(shown.len(), content.len()).to_string()
         );
-        assert_eq!(last, "… showing first 195.3KB of 195.7KB");
+        assert_eq!(last, "… first 195.3KB of 195.7KB");
         assert_eq!(lines[lines.len() - 2].to_string(), line.trim_end());
 
         let notice = format!("{} {last}", line.trim_end());
