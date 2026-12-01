@@ -49,6 +49,19 @@ enum Mode {
         ids: Vec<i64>,
         label: String,
     },
+    /// "This clip looks like a credential — send it to <backend>?" before an llm run
+    /// whose backend isn't provably local (see `crate::llm::send_needs_confirm`).
+    /// Only `y` sends; every other key cancels, as with the GUIs' shell confirm. The
+    /// run's inputs wait here and go back through `start_llm_run` on `y`.
+    ConfirmLlmSend {
+        prompt: crate::llm::Prompt,
+        force_edit: bool,
+        requested: Option<crate::llm::LlmMode>,
+        harness: Option<String>,
+        api: Option<String>,
+        /// The status-line question, built once: rule and backend cue.
+        question: String,
+    },
     /// Stronger confirmation for "delete everything matching the current filter":
     /// requires typing the exact count or "yes", not just y/N.
     ConfirmDeleteAll {
@@ -1212,6 +1225,36 @@ fn run_app(
                 }
                 _ => app.mode = Mode::Normal,
             },
+            // Only `y` sends: Enter would be too easy to hit by reflex on a secret.
+            Mode::ConfirmLlmSend { .. } => {
+                let Mode::ConfirmLlmSend {
+                    prompt,
+                    force_edit,
+                    requested,
+                    harness,
+                    api,
+                    ..
+                } = std::mem::replace(&mut app.mode, Mode::Normal)
+                else {
+                    unreachable!()
+                };
+                if key.code == KeyCode::Char('y') {
+                    if let Some(argv) = start_llm_run(
+                        terminal,
+                        &mut app,
+                        prompt,
+                        force_edit,
+                        requested,
+                        harness.as_deref(),
+                        api.as_deref(),
+                        true,
+                    )? {
+                        return Ok(Some(argv));
+                    }
+                } else {
+                    app.status = "llm: not sent".into();
+                }
+            }
             Mode::ConfirmDeleteAll {
                 filter,
                 count,
@@ -1306,7 +1349,7 @@ fn run_app(
                             prompt.id
                         );
                     } else if let Some(argv) = start_llm_run(
-                        terminal, &mut app, prompt, force_edit, requested, None, None,
+                        terminal, &mut app, prompt, force_edit, requested, None, None, false,
                     )? {
                         return Ok(Some(argv));
                     }
@@ -1363,7 +1406,7 @@ fn run_app(
                         crate::llm::BackendRef::Api { .. } => (None, Some(key.as_str())),
                     };
                     if let Some(argv) = start_llm_run(
-                        terminal, &mut app, prompt, force_edit, requested, harness, api,
+                        terminal, &mut app, prompt, force_edit, requested, harness, api, false,
                     )? {
                         return Ok(Some(argv));
                     }
@@ -1819,6 +1862,7 @@ fn start_llm_run(
     requested_mode: Option<crate::llm::LlmMode>,
     harness_override: Option<&str>,
     api_override: Option<&str>,
+    confirmed: bool,
 ) -> Result<Option<Vec<String>>> {
     let Some(entry) = app.selected_entry().cloned() else {
         return Ok(None);
@@ -1833,6 +1877,27 @@ fn start_llm_run(
             return Ok(None);
         }
     };
+    // A credential-shaped clip doesn't leave the machine without a `y`. Checked against
+    // the built-in patterns whatever `skip_secrets` says, like the GUIs' shell confirm,
+    // and before any edit hop so the question comes before the work.
+    if !confirmed {
+        let cue = backend.cue();
+        let rule = entry
+            .content
+            .as_deref()
+            .and_then(crate::insert::secret_rule);
+        if let Some(question) = llm_send_question(&cue, rule) {
+            app.mode = Mode::ConfirmLlmSend {
+                prompt,
+                force_edit,
+                requested: requested_mode,
+                harness: harness_override.map(String::from),
+                api: api_override.map(String::from),
+                question,
+            };
+            return Ok(None);
+        }
+    }
     let mut composed = match crate::llm::compose_for(&prompt, &entry) {
         Ok(c) => c,
         Err(e) => {
@@ -1889,6 +1954,19 @@ fn start_llm_run(
     dispatch_llm_run(app, prompt, backend, composed, mode, entry.id)
 }
 
+/// The status-line question for sending a credential-shaped clip, or `None` when the send
+/// needs no confirm (a clean clip, or a local backend).
+fn llm_send_question(cue: &crate::llm::BackendCue, rule: Option<&str>) -> Option<String> {
+    if !crate::llm::send_needs_confirm(cue.locality, rule) {
+        return None;
+    }
+    Some(format!(
+        "This clip looks like a credential ({}). Send it to {}? (y/N)",
+        rule.unwrap_or_default(),
+        cue.text()
+    ))
+}
+
 /// Actually run a composed prompt. An api run always streams into `LlmRun`; a
 /// harness run does the same in `Capture` mode, while `Tmux` starts a detached
 /// session and `Foreground` hands the argv back for `run_app` to exec-replace
@@ -1904,6 +1982,7 @@ fn dispatch_llm_run(
 ) -> Result<Option<Vec<String>>> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let timeout = Duration::from_secs(app.llm.timeout_secs);
+    let title = format!("{} — {}", prompt.label, backend.cue().text());
     let rx = match backend {
         crate::llm::Backend::Api(target) => {
             crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel.clone())
@@ -1928,7 +2007,7 @@ fn dispatch_llm_run(
         },
     };
     app.mode = Mode::LlmRun {
-        title: prompt.label.clone(),
+        title,
         buf: String::new(),
         stream: Some(LlmStream { rx, cancel }),
         scroll: 0,
@@ -2074,7 +2153,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         prompts, selected, ..
     } = &app.mode
     {
-        draw_llm_picker(f, area, prompts, *selected, &app.theme);
+        draw_llm_picker(f, area, prompts, *selected, &app.llm, &app.theme);
     }
     if let Mode::LlmBackendPicker {
         choices,
@@ -2083,7 +2162,15 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         ..
     } = &app.mode
     {
-        draw_llm_backend_picker(f, area, choices, *selected, default_key, &app.theme);
+        draw_llm_backend_picker(
+            f,
+            area,
+            choices,
+            *selected,
+            default_key,
+            &app.llm,
+            &app.theme,
+        );
     }
     if let Mode::LlmDispatch {
         prompt,
@@ -2229,10 +2316,12 @@ fn draw_llm_picker(
     area: Rect,
     prompts: &[(crate::llm::Prompt, Option<crate::llm::Unavailable>)],
     selected: usize,
+    llm: &crate::llm::LlmConfig,
     theme: &Theme,
 ) {
-    // Wider than the old 50: a greyed row appends "— <reason>", which needs the room.
-    let width = 68.min(area.width.saturating_sub(4));
+    // Wide enough for "label — <reason>" on a greyed row and "label — provider/model ·
+    // remote" on a runnable one.
+    let width = 76.min(area.width.saturating_sub(4));
     let height = (prompts.len() as u16 + 2).min(area.height.saturating_sub(4));
     let popup = Rect {
         x: (area.width.saturating_sub(width)) / 2,
@@ -2247,14 +2336,19 @@ fn draw_llm_picker(
         .map(|(i, (p, unavailable))| {
             let selected_row = i == selected;
             match unavailable {
-                // Runnable: normal styling, highlight when selected.
+                // Runnable: normal styling, highlight when selected, and where it would run
+                // — the clip goes there on Enter, so it is never a surprise.
                 None => {
                     let style = if selected_row {
                         Style::default().bg(theme.accent).fg(theme.bg)
                     } else {
                         Style::default().fg(theme.fg)
                     };
-                    ListItem::new(Line::from(Span::styled(p.label.clone(), style)))
+                    let mut spans = vec![Span::styled(p.label.clone(), style)];
+                    if let Some(cue) = llm.prompt_cue(p) {
+                        spans.extend(llm_cue_spans(&cue, selected_row, theme));
+                    }
+                    ListItem::new(Line::from(spans))
                 }
                 // Greyed: dim label in `subtext`, plus the reason in `urgent` so the fix is
                 // right there. Still selectable (so `h` can override to a working backend), but
@@ -2293,9 +2387,10 @@ fn draw_llm_backend_picker(
     choices: &[crate::llm::BackendRef],
     selected: usize,
     default_key: &str,
+    llm: &crate::llm::LlmConfig,
     theme: &Theme,
 ) {
-    let width = 60.min(area.width.saturating_sub(4));
+    let width = 72.min(area.width.saturating_sub(4));
     let height = (choices.len() as u16 + 2).min(area.height.saturating_sub(4));
     let popup = Rect {
         x: (area.width.saturating_sub(width)) / 2,
@@ -2324,7 +2419,14 @@ fn draw_llm_backend_picker(
             } else {
                 ""
             };
-            ListItem::new(Line::from(Span::styled(format!("{row}{marker}"), style)))
+            let mut spans = vec![Span::styled(format!("{row}{marker}"), style)];
+            // A harness row already says "Harness"; an api row says where it lives.
+            let cue = llm.backend_ref_cue(c);
+            if cue.locality != crate::llm::Locality::Harness {
+                spans.push(Span::styled("  · ", llm_cue_style(i == selected, theme)));
+                spans.push(locality_span(cue.locality, i == selected, theme));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let list = List::new(items).block(
@@ -2334,6 +2436,39 @@ fn draw_llm_backend_picker(
             .title(" llm backend — this run only "),
     );
     render_popup_list(f, list, popup, selected);
+}
+
+/// Style for the dim part of a backend cue: `subtext`, or the selection colours.
+fn llm_cue_style(selected: bool, theme: &Theme) -> Style {
+    if selected {
+        Style::default().bg(theme.accent).fg(theme.bg)
+    } else {
+        Style::default().fg(theme.subtext)
+    }
+}
+
+/// The locality word. `remote` is in `urgent` so it stands out from the dim target.
+fn locality_span(locality: crate::llm::Locality, selected: bool, theme: &Theme) -> Span<'static> {
+    let style = match (selected, locality) {
+        (false, crate::llm::Locality::Remote) => Style::default().fg(theme.urgent),
+        _ => llm_cue_style(selected, theme),
+    };
+    Span::styled(locality.as_str(), style)
+}
+
+/// ` — provider/model · remote` (or `  — harness <name>`) after a prompt label.
+fn llm_cue_spans(
+    cue: &crate::llm::BackendCue,
+    selected: bool,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let dim = llm_cue_style(selected, theme);
+    let mut spans = vec![Span::styled(format!(" — {}", cue.target), dim)];
+    if cue.locality != crate::llm::Locality::Harness {
+        spans.push(Span::styled(" · ", dim));
+        spans.push(locality_span(cue.locality, selected, theme));
+    }
+    spans
 }
 
 fn llm_mode_label(mode: crate::llm::LlmMode) -> &'static str {
@@ -2510,6 +2645,16 @@ LLM  (i)
     T               run in the foreground
     h               run this once on a different backend:
                     any harness, or any provider/model
+  Each row says where Enter sends the clip:
+    label — provider/model · remote   an api endpoint off
+                    this machine
+    label — provider/model · local    an api endpoint on
+                    localhost / 127.0.0.0/8 / ::1
+    label — harness <name>            a subprocess here; it
+                    may call a remote API itself
+  The run's title says the same. A clip that looks like a
+  credential asks first before going anywhere not local:
+  only y sends, any other key cancels.
 
   Modes:
     capture         clipborg runs the harness, captures
@@ -2973,7 +3118,7 @@ fn llm_picker_status(notice: Option<&str>) -> String {
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let urgent = matches!(
         app.mode,
-        Mode::ConfirmDelete { .. } | Mode::ConfirmDeleteAll { .. }
+        Mode::ConfirmDelete { .. } | Mode::ConfirmDeleteAll { .. } | Mode::ConfirmLlmSend { .. }
     );
     let line = match &app.mode {
         Mode::PendingZ => "z…  a=toggle fold  R=open all  M=close all".into(),
@@ -2983,6 +3128,7 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         }
         Mode::PinDuration { buf, .. } => format!("pin until (e.g. 24h, 30m): {buf}"),
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
+        Mode::ConfirmLlmSend { question, .. } => question.clone(),
         Mode::ConfirmDeleteAll { count, typed, .. } => {
             format!("type {count} or \"yes\" to delete {count} entries: {typed}")
         }
@@ -3048,6 +3194,7 @@ fn footer_hint(app: &App) -> String {
         Mode::Filter(_) => "Enter apply · ^u clear · Esc cancel".into(),
         Mode::PinDuration { .. } => "Enter pin · Esc cancel".into(),
         Mode::ConfirmDelete { .. } => "y delete · any other key cancels".into(),
+        Mode::ConfirmLlmSend { .. } => "y send · any other key cancels".into(),
         Mode::ConfirmDeleteAll { .. } => "Enter confirm · Esc cancel".into(),
         Mode::BulkDelete => match app.bulk.editing {
             BulkInput::Filter => "Enter apply · Esc cancel".into(),
@@ -3499,5 +3646,160 @@ mod tests {
         let deep = render(35);
         assert!(deep.contains("body35"), "selection off-screen:\n{deep}");
         assert!(!deep.contains("body00"), "{deep}");
+    }
+
+    fn plain_theme() -> Theme {
+        let c = ratatui::style::Color::Reset;
+        Theme {
+            bg: c,
+            surface: c,
+            fg: c,
+            subtext: c,
+            accent: c,
+            urgent: c,
+            border: c,
+        }
+    }
+
+    fn screen(w: u16, h: u16, draw: impl FnOnce(&mut ratatui::Frame)) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(draw).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One remote provider, one loopback provider, one harness, a prompt on each.
+    fn cue_config() -> crate::llm::LlmConfig {
+        toml::from_str(
+            r#"
+            default_harness = "claude"
+            [[harnesses]]
+            id = "claude"
+            argv = ["claude", "-p"]
+            [[providers]]
+            id = "anthropic"
+            kind = "anthropic"
+            api_key = "k"
+            models = ["claude-haiku-4-5"]
+            [[providers]]
+            id = "ollama"
+            kind = "openai"
+            base_url = "http://127.0.0.1:11434/v1"
+            api_key = "k"
+            models = ["qwen3"]
+            [[prompts]]
+            id = "summarize"
+            label = "Summarize"
+            file = "s.md"
+            api = "anthropic"
+            [[prompts]]
+            id = "explain"
+            label = "Explain"
+            file = "e.md"
+            api = "ollama"
+            [[prompts]]
+            id = "rewrite"
+            label = "Rewrite"
+            file = "r.md"
+            "#,
+        )
+        .unwrap()
+    }
+
+    /// TUI-11: every picker row and the run title say where the clip goes.
+    #[test]
+    fn llm_picker_and_run_title_show_backend_and_locality() {
+        let cfg = cue_config();
+        let theme = plain_theme();
+        let prompts: Vec<_> = cfg.prompts.iter().map(|p| (p.clone(), None)).collect();
+        let picker = screen(80, 10, |f| {
+            draw_llm_picker(f, f.area(), &prompts, 0, &cfg, &theme)
+        });
+        println!("{picker}");
+        assert!(
+            picker.contains("Summarize — anthropic/claude-haiku-4-5 · remote"),
+            "{picker}"
+        );
+        assert!(
+            picker.contains("Explain — ollama/qwen3 · local"),
+            "{picker}"
+        );
+        assert!(picker.contains("Rewrite — harness claude"), "{picker}");
+
+        let choices = cfg.backends();
+        let backends = screen(80, 10, |f| {
+            draw_llm_backend_picker(
+                f,
+                f.area(),
+                &choices,
+                1,
+                "anthropic/claude-haiku-4-5",
+                &cfg,
+                &theme,
+            )
+        });
+        println!("{backends}");
+        assert!(
+            backends.contains("anthropic ▸ claude-haiku-4-5  (default)  · remote"),
+            "{backends}"
+        );
+        assert!(backends.contains("ollama ▸ qwen3  · local"), "{backends}");
+
+        let backend = cfg.effective_backend(&cfg.prompts[0], None, None).unwrap();
+        let title = format!("{} — {}", cfg.prompts[0].label, backend.cue().text());
+        let mut scroll = 0;
+        let run = screen(100, 10, |f| {
+            draw_llm_run(
+                f,
+                f.area(),
+                &title,
+                "…",
+                &mut scroll,
+                None,
+                None,
+                false,
+                &theme,
+            )
+        });
+        println!("{run}");
+        assert!(
+            run.contains("Summarize — anthropic/claude-haiku-4-5 · remote"),
+            "{run}"
+        );
+    }
+
+    #[test]
+    fn llm_send_asks_only_for_a_secret_leaving_the_machine() {
+        let cfg = cue_config();
+        let cue = |i: usize| cfg.prompt_cue(&cfg.prompts[i]).unwrap();
+        let q = llm_send_question(&cue(0), Some("gitlab-pat")).unwrap();
+        println!("{q}");
+        assert_eq!(
+            q,
+            "This clip looks like a credential (gitlab-pat). Send it to \
+             anthropic/claude-haiku-4-5 · remote? (y/N)"
+        );
+        assert!(
+            llm_send_question(&cue(2), Some("gitlab-pat")).is_some(),
+            "harness asks"
+        );
+        assert!(
+            llm_send_question(&cue(1), Some("gitlab-pat")).is_none(),
+            "local doesn't"
+        );
+        assert!(
+            llm_send_question(&cue(0), None).is_none(),
+            "clean clip doesn't"
+        );
     }
 }

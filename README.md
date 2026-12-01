@@ -390,6 +390,19 @@ how to run it), `t` forces a background tmux session, `T` a foreground run, and 
 picks a different harness for this run only. `?` anywhere in the TUI opens the help
 screen, which documents all of this.
 
+**Where the clip goes.** Every picker row, and the run's title, names the backend and
+whether it leaves the machine: `Summarize — anthropic/claude-haiku-4-5 · remote`,
+`Explain — ollama/qwen3 · local`, or `Rewrite — harness claude`. An api provider is
+`local` when its `base_url` host is loopback (`localhost`, `127.0.0.0/8`, `::1`) and
+`remote` otherwise. A harness is a local process, but what it does with the clip is up to
+it (a CLI agent usually calls a remote API), so it is labelled `harness`, not `local`.
+
+**Credential confirm.** Sending a clip that matches a built-in credential pattern (checked
+whatever `skip_secrets` says) to a `remote` or `harness` backend asks first:
+`This clip looks like a credential (<rule>). Send it to <backend>? (y/N)`. Only `y` sends;
+any other key cancels. A `local` backend doesn't ask. The GUI popup and the QuickShell
+dialog show the same cue and ask the same question.
+
 Database: `~/.local/share/clipborg/db.sqlite3`. Images:
 `~/.local/share/clipborg/images/`.
 
