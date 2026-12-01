@@ -109,7 +109,10 @@ mod tests {
     #[test]
     fn stores_text_and_refuses_credentials() {
         let conn = mem();
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        // insert_text prunes, and pruning sweeps `<image_dir>/remote`: never the real one
+        let scratch = std::env::temp_dir().join(format!("clipborg-store-{}", std::process::id()));
+        cfg.storage.image_dir = Some(scratch.join("images"));
         let Inserted::Stored(id) = insert_text(&conn, &cfg, "hello".into(), meta()).unwrap() else {
             panic!("not stored")
         };
@@ -123,6 +126,7 @@ mod tests {
             insert_text(&conn, &cfg, "  \n".into(), meta()).unwrap(),
             Inserted::Skipped("empty")
         );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// An edit is a write of new content and passes the same gate as a capture. It is

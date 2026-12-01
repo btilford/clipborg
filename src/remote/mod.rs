@@ -671,6 +671,15 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(image_dir: &Path) -> Self {
+        // A test that reaches the cache with `Config::default()` resolves the user's real
+        // image dir, and `sweep_orphans` then deletes every download its scratch db doesn't
+        // know. Tests must hand the cache a scratch dir.
+        #[cfg(test)]
+        assert!(
+            image_dir.starts_with(std::env::temp_dir()),
+            "test reached the remote cache outside the temp dir: {}",
+            image_dir.display()
+        );
         Self {
             root: image_dir.join("remote"),
         }
