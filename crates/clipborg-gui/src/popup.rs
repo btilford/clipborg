@@ -682,9 +682,13 @@ impl Popup {
                     Err(e) => {
                         let unreachable = client::is_unreachable(&e);
                         this.daemon_down |= failure_marks_down(unreachable, seq, this.query_seq);
-                        this.status =
-                            failure_status(this.daemon_down, unreachable, format!("{e:#}"))
-                                .map(Into::into);
+                        this.status = failure_status(
+                            this.daemon_down,
+                            unreachable,
+                            seq.is_some(),
+                            format!("{e:#}"),
+                        )
+                        .map(Into::into);
                         failed(this, &e);
                     }
                 }
@@ -2866,10 +2870,17 @@ fn failure_marks_down(unreachable: bool, seq: Option<u64>, query_seq: u64) -> bo
     unreachable && seq.is_none_or(|s| s == query_seq)
 }
 
-/// The status line after a failed request: the error, except a connect error while the list
-/// already says "clipborg daemon not running" — the same news twice, the raw one louder.
-fn failure_status(daemon_down: bool, unreachable: bool, error: String) -> Option<String> {
-    (!(daemon_down && unreachable)).then_some(error)
+/// The status line after a failed request: the error, except a list/registers query's
+/// (`list_query`) connect error while the list already says "clipborg daemon not running" —
+/// the same news twice, the raw one louder. Any other request (an action, a prompt fetch, a
+/// save) keeps its error: the user asked for it, and an overlay may hide the list.
+fn failure_status(
+    daemon_down: bool,
+    unreachable: bool,
+    list_query: bool,
+    error: String,
+) -> Option<String> {
+    (!(daemon_down && unreachable && list_query)).then_some(error)
 }
 
 /// A down daemon always gets its state. Otherwise: nothing to say before the first answer
@@ -3882,18 +3893,28 @@ mod tests {
         assert_eq!(list_gate(true, true, false, false), ListGate::EmptyState);
     }
 
-    /// While the list says "clipborg daemon not running", the raw connect error is not
-    /// repeated in the status line; any other failure still is.
+    /// While the list says "clipborg daemon not running", a list query's raw connect error is
+    /// not repeated in the status line; any other failure still is.
     #[test]
     fn a_down_daemon_is_said_once() {
-        assert_eq!(failure_status(true, true, "connect".into()), None);
+        assert_eq!(failure_status(true, true, true, "connect".into()), None);
         assert_eq!(
-            failure_status(false, true, "connect".into()).as_deref(),
+            failure_status(false, true, true, "connect".into()).as_deref(),
             Some("connect")
         );
         assert_eq!(
-            failure_status(true, false, "bad request".into()).as_deref(),
+            failure_status(true, false, true, "bad request".into()).as_deref(),
             Some("bad request")
+        );
+    }
+
+    /// An action the user asked for (pin, a prompt fetch, save-as-clip) never fails silently:
+    /// its connect error shows even while the daemon is already marked down.
+    #[test]
+    fn a_failed_action_still_says_so_while_the_daemon_is_down() {
+        assert_eq!(
+            failure_status(true, true, false, "connect".into()).as_deref(),
+            Some("connect")
         );
     }
 
