@@ -68,11 +68,28 @@ fn migrate(conn: &Connection) -> Result<()> {
     if current >= SCHEMA_VERSION {
         return Ok(());
     }
+    immediate(conn, "the schema migration", migrate_locked)
+}
+
+/// Run `f` inside `BEGIN IMMEDIATE` … `COMMIT`, rolling back if `f` fails.
+///
+/// A failed `COMMIT` is rolled back too. SQLite can leave the transaction open when the
+/// commit itself fails (`SQLITE_BUSY`, a deferred constraint, `SQLITE_FULL`); on the daemon's
+/// long-lived connection that would make every later `BEGIN` fail and capture stop silently.
+fn immediate<T>(
+    conn: &Connection,
+    what: &str,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     conn.execute_batch("BEGIN IMMEDIATE")
-        .context("starting the schema migration")?;
-    let result = migrate_locked(conn);
-    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
-        .context("finishing the schema migration")?;
+        .with_context(|| format!("starting {what}"))?;
+    let result = f(conn);
+    let finish = conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" });
+    if finish.is_err() && !conn.is_autocommit() {
+        // Best effort: the error worth reporting is the one that got us here.
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    finish.with_context(|| format!("finishing {what}"))?;
     result
 }
 
@@ -231,12 +248,9 @@ pub fn insert_or_merge(
     // row (with file/register/line-range metadata) then loses out to whichever generic
     // clipboard row happens to sort first. BEGIN IMMEDIATE takes the write lock up front so
     // the second caller blocks until the first commits, then sees the just-inserted row.
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .context("starting insert_or_merge transaction")?;
-    let result = insert_or_merge_locked(conn, e, dedup_window_secs);
-    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
-        .context("finishing insert_or_merge transaction")?;
-    result
+    immediate(conn, "insert_or_merge transaction", |conn| {
+        insert_or_merge_locked(conn, e, dedup_window_secs)
+    })
 }
 
 fn insert_or_merge_locked(
@@ -1677,6 +1691,32 @@ mod tests {
         assert_eq!(e.title(), Some("padded"));
         assert_eq!(e.meta("description").unwrap().len(), rules::MAX_VALUE_LEN);
         assert_eq!(e.meta.len(), 2, "{:?}", e.meta);
+    }
+
+    /// A deferred foreign-key violation passes every statement and fails only at `COMMIT`,
+    /// which then leaves the transaction open. The connection must come back usable.
+    #[test]
+    fn a_failed_commit_is_rolled_back() {
+        let conn = mem();
+        let err = immediate(&conn, "a doomed write", |c| {
+            c.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+            c.execute(
+                "INSERT INTO entry_tags (entry_id, tag) VALUES (999, 'orphan')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("finishing a doomed write"),
+            "{err:#}"
+        );
+        assert!(conn.is_autocommit(), "transaction left open");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entry_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        insert_or_merge(&conn, &text_entry("after"), 5).unwrap();
     }
 
     /// Scratch directory under the system temp dir, removed on drop.
