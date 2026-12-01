@@ -1291,7 +1291,8 @@ fn tmux_new_session_args(
 /// The composed prompt on its way to a tmux pane: a fresh `0600` file,
 /// exclusively created. Deleted on drop unless [`PromptFile::hand_off`] is
 /// called, at which point the pane script owns it and deletes it as soon as it
-/// has read it.
+/// has read it — milliseconds after the session starts. Only a pane killed in
+/// that window leaves it behind, still `0600`.
 struct PromptFile {
     path: PathBuf,
     armed: bool,
@@ -1939,9 +1940,30 @@ mod tests {
             .status()
             .unwrap();
         assert!(has.success(), "session should survive a failing harness");
+        // Let the pane script run (it reads and deletes the prompt file) before
+        // killing the session; killing it first would leave the file behind.
+        let started = Instant::now();
+        let mut pane = String::new();
+        while started.elapsed() < Duration::from_secs(5) {
+            let out = Command::new("tmux")
+                .args(["capture-pane", "-p", "-t", &name])
+                .output()
+                .unwrap();
+            pane = String::from_utf8_lossy(&out.stdout).into_owned();
+            if pane.contains("definitely-missing-cmd-xyz") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let has = Command::new("tmux")
+            .args(["has-session", "-t", &name])
+            .status()
+            .unwrap();
         let _ = Command::new("tmux")
             .args(["kill-session", "-t", &name])
             .status();
+        assert!(pane.contains("definitely-missing-cmd-xyz"), "{pane}");
+        assert!(has.success(), "session should outlive the failed harness");
     }
 
     fn prompt_with(harness: Option<&str>) -> Prompt {

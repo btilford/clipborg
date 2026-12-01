@@ -155,10 +155,12 @@ MODES (--mode, or `mode` pinned on the prompt, else `[llm] mode`)
               neither flag applies. The TUI shows captured output in a result
               dialog where you decide whether to keep it.
 
-  tmux        Start a detached tmux session (`tmux new-session -d`), send the
-              harness command to it, and print the session name. Interactive
-              and outlives clipborg: `tmux attach -t <session>`. No capture,
-              so copy_result/insert_result are ignored.
+  tmux        Start a detached tmux session (`tmux new-session -d`) running the
+              harness, and print the session name. The prompt goes through a
+              private temp file, never parsed by a shell; when the harness exits
+              the pane drops to $SHELL. Interactive and outlives clipborg:
+              `tmux attach -t <session>`. No capture, so
+              copy_result/insert_result are ignored.
 
   foreground  Exec-replace this process with the harness: it takes over the
               terminal. No capture. Requires a terminal, so it is rejected over
