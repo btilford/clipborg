@@ -209,12 +209,22 @@ pub fn insert_or_merge(
 }
 
 /// [`db::edit_content`], and the new content is classified again.
+///
+/// New content passes the capture gate ([`crate::insert::refusal`]) first. One it would
+/// have dropped is refused with an error and the entry keeps its old content: dropping the
+/// entry would lose what the user had, and storing the edit would keep the secret.
 pub fn edit_content(
     conn: &Connection,
     config: &Config,
     id: i64,
     content: &str,
 ) -> anyhow::Result<()> {
+    if let Some(why) = crate::insert::refusal(&config.compiled_filters()?, content) {
+        anyhow::bail!(
+            "edit not saved: clipborg would not store the new content ({why}); \
+             entry {id} is unchanged"
+        );
+    }
     db::edit_content(conn, id, content)?;
     metadata::on_inserted(conn, config, id);
     Ok(())

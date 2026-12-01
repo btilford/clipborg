@@ -1863,10 +1863,15 @@ fn edit_entry_content(
     match edit_result {
         Ok(new_content) => {
             // (also classifies the new content, and with `metadata = "on"` has the daemon read
-            // its page)
-            crate::remote::edit_content(conn, config, id, &new_content)?;
-            app.status = format!("edited #{id}");
-            app.reload(conn)?;
+            // its page). A refusal — the new content is a credential or filtered — is a
+            // status line, not the end of the TUI.
+            match crate::remote::edit_content(conn, config, id, &new_content) {
+                Ok(()) => {
+                    app.status = format!("edited #{id}");
+                    app.reload(conn)?;
+                }
+                Err(e) => app.status = format!("{e:#}"),
+            }
         }
         Err(e) => app.status = format!("edit failed: {e:#}"),
     }

@@ -1456,22 +1456,17 @@ pub fn route_result(
         bail!("llm output exceeds max_text_bytes");
     }
     let entry_id = if insert {
-        let entry = crate::db::NewEntry {
-            hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
-            kind: "text".into(),
-            category: crate::categorize::categorize_text(text, None).into(),
-            preview: crate::categorize::preview_of(text, 120),
-            content: Some(text.to_string()),
+        // Through the same gate as every other stored clip: a model that echoes a `.env`
+        // must not put the token into history. (A URL the model returned is a URL clip
+        // like any other.)
+        let meta = crate::insert::Meta {
             source: "llm".into(),
             ..Default::default()
         };
-        // (a URL the model returned is a URL clip like any other)
-        let outcome = crate::remote::insert_or_merge(conn, config, &entry)?;
-        Some(match outcome {
-            crate::db::InsertOutcome::Inserted(id)
-            | crate::db::InsertOutcome::Merged(id)
-            | crate::db::InsertOutcome::Bumped(id) => id,
-        })
+        match crate::insert::insert_text(conn, config, text.to_string(), meta)? {
+            crate::insert::Inserted::Stored(id) => Some(id),
+            crate::insert::Inserted::Skipped(_) => None,
+        }
     } else {
         None
     };
@@ -2717,5 +2712,27 @@ mod tests {
         assert!(!send_needs_confirm(Locality::Local, rule));
         assert!(!send_needs_confirm(Locality::Remote, None));
         assert!(!send_needs_confirm(Locality::Harness, None));
+    }
+
+    /// Harness output stored as a clip passes the capture gate: a model that echoes a
+    /// `.env` must not put the token into history.
+    #[test]
+    fn llm_output_is_filtered_before_it_is_stored() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::create_all(&conn);
+        let mut config = crate::config::Config::default();
+        // storing prunes, and pruning sweeps `<image_dir>/remote`: never the real one
+        let scratch = std::env::temp_dir().join(format!("clipborg-llm-{}", std::process::id()));
+        config.storage.image_dir = Some(scratch.join("images"));
+        let token = format!("GITLAB_TOKEN=glpat-{}", "x".repeat(20));
+        let out = route_result(&conn, &config, &token, true, false).unwrap();
+        assert_eq!(out.entry_id, None);
+        let rows = crate::db::list(&conn, &crate::db::ListFilter::default()).unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+
+        let out = route_result(&conn, &config, "a harmless answer", true, false).unwrap();
+        let id = out.entry_id.expect("stored");
+        assert_eq!(crate::db::get(&conn, id).unwrap().source, "llm");
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

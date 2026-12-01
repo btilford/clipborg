@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::platform;
 
@@ -42,29 +42,21 @@ fn discover_sockets() -> Vec<PathBuf> {
     sockets
 }
 
-/// Queries the first live Neovim instance's registers. Returns an empty list (not an error)
-/// if no Neovim instance is running — the register browser should just show "no registers"
-/// rather than fail the whole TUI.
-pub fn query_live_registers() -> Result<Vec<(String, String)>> {
-    let sockets = discover_sockets();
-    let Some(socket) = sockets.first() else {
-        return Ok(Vec::new());
-    };
+/// Wall-clock budget for the whole query, across every socket tried. `nvim --remote-expr`
+/// blocks the TUI event loop while it runs, so cap it well under the point a user would
+/// notice a hang.
+const BUDGET: Duration = Duration::from_millis(800);
 
-    let output = Command::new("nvim")
-        .arg("--server")
+/// One instance's registers, in display order.
+fn query_socket(socket: &Path, timeout: Duration) -> Result<Vec<(String, String)>> {
+    let mut cmd = Command::new("nvim");
+    cmd.arg("--server")
         .arg(socket)
         .arg("--remote-expr")
-        .arg(QUERY_LUA)
-        .output()
-        .context("running `nvim --server ... --remote-expr` (is nvim on PATH?)")?;
-    if !output.status.success() {
-        bail!(
-            "nvim --remote-expr failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let json = String::from_utf8_lossy(&output.stdout);
+        .arg(QUERY_LUA);
+    let stdout = run_bounded(cmd, timeout)
+        .with_context(|| format!("nvim --remote-expr on {}", socket.display()))?;
+    let json = String::from_utf8_lossy(&stdout);
     let map: BTreeMap<String, String> =
         serde_json::from_str(json.trim()).context("parsing register JSON from nvim")?;
 
@@ -74,15 +66,131 @@ pub fn query_live_registers() -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// Best-effort query with a hard wall-clock budget — `nvim --remote-expr` blocks the TUI
-/// event loop while it runs, so cap it well under the point a user would notice a hang.
+/// Ask each socket in turn; the first that answers wins. A stale socket — nvim crashed and
+/// left the file behind — just fails, and the next one is tried. Nothing answering is an
+/// empty list, not an error: the register browser shows "no registers" rather than failing.
+fn first_answer(
+    sockets: &[PathBuf],
+    mut query: impl FnMut(&Path) -> Result<Vec<(String, String)>>,
+) -> Vec<(String, String)> {
+    for socket in sockets {
+        match query(socket) {
+            Ok(regs) => return regs,
+            Err(e) => tracing::debug!(error = %format!("{e:#}"), "nvim socket did not answer"),
+        }
+    }
+    Vec::new()
+}
+
+/// Best-effort query of the live Neovim instances' registers, bounded by [`BUDGET`] in all.
 pub fn query_live_registers_with_timeout() -> Vec<(String, String)> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(query_live_registers());
-    });
-    match rx.recv_timeout(Duration::from_millis(800)) {
-        Ok(Ok(regs)) => regs,
-        _ => Vec::new(),
+    let deadline = Instant::now() + BUDGET;
+    first_answer(&discover_sockets(), |socket| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("out of time");
+        }
+        query_socket(socket, left)
+    })
+}
+
+/// Run `cmd` and return its stdout, killing it if it is still running after `timeout`.
+///
+/// Output is read on helper threads while the child runs, so a large register set cannot
+/// fill the pipe and stall the child into a false timeout.
+fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {:?} (is it on PATH?)", cmd.get_program()))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("waiting for child")? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait(); // reap it; the drain threads end when the pipes close
+            bail!("timed out after {} ms", timeout.as_millis());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    if !status.success() {
+        bail!("{status}: {}", String::from_utf8_lossy(&stderr).trim());
+    }
+    Ok(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Instant;
+
+    fn regs(v: &str) -> Vec<(String, String)> {
+        vec![("a".into(), v.into())]
+    }
+
+    /// A stale socket (nvim crashed, file left behind) sorts first as often as not; it must
+    /// not hide the live instance behind it.
+    #[test]
+    fn a_dead_socket_falls_through_to_the_next() {
+        let sockets: Vec<PathBuf> = ["nvim.1.0", "nvim.2.0", "nvim.3.0"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let mut asked = Vec::new();
+        let got = first_answer(&sockets, |s: &Path| {
+            asked.push(s.to_path_buf());
+            if s == Path::new("nvim.1.0") {
+                bail!("connection refused")
+            }
+            Ok(regs(&s.display().to_string()))
+        });
+        assert_eq!(got, regs("nvim.2.0"));
+        assert_eq!(asked, sockets[..2]);
+        assert!(first_answer(&[], |_: &Path| Ok(regs("x"))).is_empty());
+        assert!(first_answer(&sockets, |_: &Path| bail!("all dead")).is_empty());
+    }
+
+    /// A hung `nvim --remote-expr` is killed at the deadline, not left running.
+    #[test]
+    fn a_hung_child_is_killed_at_the_deadline() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let start = Instant::now();
+        let err = run_bounded(cmd, Duration::from_millis(200)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_quick_child_returns_its_stdout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf hello"]);
+        assert_eq!(run_bounded(cmd, Duration::from_secs(5)).unwrap(), b"hello");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo oops >&2; exit 3"]);
+        let err = run_bounded(cmd, Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("oops"), "{err}");
     }
 }

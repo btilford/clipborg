@@ -34,7 +34,9 @@ pub fn now() -> i64 {
 /// `clipborg list`, not only by a fresh install.
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
-        crate::secure_fs::create_dir_private(parent)?;
+        // The directory is tightened only if it is clipborg's; the database file always is.
+        let root = crate::config::data_dir().ok();
+        crate::secure_fs::ensure_data_dir(parent, root.as_deref())?;
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     crate::secure_fs::tighten_file(path)?;
@@ -63,19 +65,51 @@ fn wal_sidecars(path: &Path) -> [std::path::PathBuf; 2] {
 /// finished migration rather than run it again. A crash part-way rolls the whole step back.
 fn migrate(conn: &Connection) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if current >= SCHEMA_VERSION {
+    refuse_newer(current)?;
+    if current == SCHEMA_VERSION {
         return Ok(());
     }
+    immediate(conn, "the schema migration", migrate_locked)
+}
+
+/// A database a newer clipborg migrated has a schema this one doesn't know; reading or
+/// writing it could lose data, so don't open it at all.
+fn refuse_newer(version: i64) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        bail!(
+            "the clipboard database is schema version {version}, newer than this clipborg \
+             understands ({SCHEMA_VERSION}); upgrade clipborg"
+        );
+    }
+    Ok(())
+}
+
+/// Run `f` inside `BEGIN IMMEDIATE` … `COMMIT`, rolling back if `f` fails.
+///
+/// A failed `COMMIT` is rolled back too. SQLite can leave the transaction open when the
+/// commit itself fails (`SQLITE_BUSY`, a deferred constraint, `SQLITE_FULL`); on the daemon's
+/// long-lived connection that would make every later `BEGIN` fail and capture stop silently.
+fn immediate<T>(
+    conn: &Connection,
+    what: &str,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     conn.execute_batch("BEGIN IMMEDIATE")
-        .context("starting the schema migration")?;
-    let result = migrate_locked(conn);
-    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
-        .context("finishing the schema migration")?;
+        .with_context(|| format!("starting {what}"))?;
+    let result = f(conn);
+    let finish = conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" });
+    if finish.is_err() && !conn.is_autocommit() {
+        // Best effort: the error worth reporting is the one that got us here.
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    finish.with_context(|| format!("finishing {what}"))?;
     result
 }
 
 fn migrate_locked(conn: &Connection) -> Result<()> {
+    // Re-read under the write lock: another process may have migrated meanwhile.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    refuse_newer(version)?;
     if version < 1 {
         conn.execute_batch(SCHEMA)?;
     }
@@ -229,12 +263,9 @@ pub fn insert_or_merge(
     // row (with file/register/line-range metadata) then loses out to whichever generic
     // clipboard row happens to sort first. BEGIN IMMEDIATE takes the write lock up front so
     // the second caller blocks until the first commits, then sees the just-inserted row.
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .context("starting insert_or_merge transaction")?;
-    let result = insert_or_merge_locked(conn, e, dedup_window_secs);
-    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
-        .context("finishing insert_or_merge transaction")?;
-    result
+    immediate(conn, "insert_or_merge transaction", |conn| {
+        insert_or_merge_locked(conn, e, dedup_window_secs)
+    })
 }
 
 fn insert_or_merge_locked(
@@ -922,32 +953,22 @@ pub struct DeleteFilter {
     pub include_pinned: bool,
 }
 
-impl DeleteFilter {
-    pub fn is_unconstrained(&self) -> bool {
-        self.ids.is_empty()
-            && self.pattern.is_none()
-            && self.list.query.is_none()
-            && self.list.app.is_none()
-            && self.list.category.is_none()
-            && self.list.kind.is_none()
-            && self.list.pin_mode.is_none()
-            && self.list.expiring_before.is_none()
-            && self.list.older_than_secs.is_none()
-            && self.list.tag.is_none()
-            && self.list.subcategory.is_none()
-    }
-}
-
 /// Select candidate rows for deletion. Regex `pattern` is applied in Rust
 /// (no REGEXP function in bundled sqlite). Protected rows (favorites, session
 /// pins, not-yet-expired manual pins) are excluded unless `include_pinned`.
+///
+/// Whether the filter constrains anything is decided from the SQL it actually builds, not
+/// from which fields are `Some`: `--category ''`, `--category ','` or a blank query are
+/// present but build no clause, so they would select every row. An empty `pattern` is the
+/// same (an empty regex matches everything).
 pub fn delete_candidates(conn: &Connection, f: &DeleteFilter) -> Result<Vec<Entry>> {
-    if f.is_unconstrained() && !f.all {
-        bail!("refusing unconstrained delete; pass --all to delete everything");
-    }
     let mut clauses = Vec::new();
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     build_where(&f.list, &mut clauses, &mut args);
+    let pattern = f.pattern.as_deref().filter(|p| !p.is_empty());
+    if clauses.is_empty() && f.ids.is_empty() && pattern.is_none() && !f.all {
+        bail!("refusing unconstrained delete; pass --all to delete everything");
+    }
     if !f.ids.is_empty() {
         let marks = f.ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         clauses.push(format!("id IN ({marks})"));
@@ -972,7 +993,7 @@ pub fn delete_candidates(conn: &Connection, f: &DeleteFilter) -> Result<Vec<Entr
             row_to_entry,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if let Some(pat) = &f.pattern {
+    if let Some(pat) = pattern {
         let re = regex::Regex::new(pat).with_context(|| format!("invalid --pattern: {pat}"))?;
         rows.retain(|e| {
             e.content
@@ -1210,6 +1231,44 @@ mod tests {
     fn unconstrained_delete_refused() {
         let conn = mem();
         assert!(delete_candidates(&conn, &DeleteFilter::default()).is_err());
+    }
+
+    /// A filter that is present but builds no clause selects every row, so it must count as
+    /// no filter at all: `--category ''`, `--category ','`, `--pattern ''`, `query: "  "`.
+    #[test]
+    fn empty_filters_are_not_constraints() {
+        let conn = mem();
+        insert_or_merge(&conn, &text_entry("alpha"), 5).unwrap();
+        insert_or_merge(&conn, &text_entry("beta"), 5).unwrap();
+        let with_list = |list: ListFilter| DeleteFilter {
+            list,
+            ..Default::default()
+        };
+        let cases = [
+            with_list(ListFilter {
+                category: Some(String::new()),
+                ..Default::default()
+            }),
+            with_list(ListFilter {
+                category: Some(" , ,".into()),
+                ..Default::default()
+            }),
+            with_list(ListFilter {
+                query: Some("   ".into()),
+                ..Default::default()
+            }),
+            DeleteFilter {
+                pattern: Some(String::new()),
+                ..Default::default()
+            },
+        ];
+        for f in cases {
+            let err = delete_candidates(&conn, &f).expect_err(&format!("{f:?}"));
+            assert!(err.to_string().contains("unconstrained"), "{err}");
+            // ...and the same filter with `all` is the explicit delete-everything
+            let all = DeleteFilter { all: true, ..f };
+            assert_eq!(delete_candidates(&conn, &all).unwrap().len(), 2);
+        }
     }
 
     #[test]
@@ -1647,6 +1706,160 @@ mod tests {
         assert_eq!(e.title(), Some("padded"));
         assert_eq!(e.meta("description").unwrap().len(), rules::MAX_VALUE_LEN);
         assert_eq!(e.meta.len(), 2, "{:?}", e.meta);
+    }
+
+    /// A deferred foreign-key violation passes every statement and fails only at `COMMIT`,
+    /// which then leaves the transaction open. The connection must come back usable.
+    #[test]
+    fn a_failed_commit_is_rolled_back() {
+        let conn = mem();
+        let err = immediate(&conn, "a doomed write", |c| {
+            c.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+            c.execute(
+                "INSERT INTO entry_tags (entry_id, tag) VALUES (999, 'orphan')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("finishing a doomed write"),
+            "{err:#}"
+        );
+        assert!(conn.is_autocommit(), "transaction left open");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entry_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        insert_or_merge(&conn, &text_entry("after"), 5).unwrap();
+    }
+
+    /// Scratch directory under the system temp dir, removed on drop.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("clipborg-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// `db_path = "~/clip.db"` puts the database in `$HOME`: opening it must not chmod the
+    /// home directory. The database file itself is clipborg's and is still made private.
+    #[test]
+    fn open_leaves_a_user_chosen_parent_dir_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDir::new("db-parent");
+        let home = scratch.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = home.join("clip.db");
+        drop(open(&path).unwrap());
+        assert_eq!(mode_of(&home), 0o755);
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// The v1 layout: a `pinned` flag instead of `pin_mode`/`expires_at`.
+    fn make_v1(conn: &Connection) {
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_entries_pin_mode;
+             ALTER TABLE entries DROP COLUMN pin_mode;
+             ALTER TABLE entries DROP COLUMN expires_at;
+             ALTER TABLE entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX idx_entries_pinned ON entries(pinned);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        for (i, (text, pinned)) in [("kept", 1), ("plain", 0)].into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO entries (hash, kind, category, content, preview, pinned,
+                    created_at, modified_at, last_used_at)
+                 VALUES (?1, 'text', 'text', ?2, ?2, ?3, ?4, ?4, ?4)",
+                params![format!("h{i}"), text, pinned, 100 + i as i64],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn migrates_a_version_1_database() {
+        let scratch = ScratchDir::new("mig-v1");
+        let path = scratch.0.join("db.sqlite3");
+        make_v1(&Connection::open(&path).unwrap());
+        let conn = open(&path).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let mut modes: Vec<(String, String)> = list(&conn, &ListFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.preview, e.pin_mode))
+            .collect();
+        modes.sort();
+        assert_eq!(
+            modes,
+            vec![
+                ("kept".into(), "forever".into()),
+                ("plain".into(), "none".into())
+            ]
+        );
+        // the v3 tables are there too
+        let id = list(&conn, &ListFilter::default()).unwrap()[0].id;
+        edit_meta(&conn, id, &set(&[("title", "after")])).unwrap();
+    }
+
+    /// A database from a newer clipborg must not be opened (and possibly written) by an
+    /// older one that doesn't know its schema.
+    #[test]
+    fn a_newer_database_is_refused() {
+        let scratch = ScratchDir::new("mig-newer");
+        let path = scratch.0.join("db.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            create_all(&conn);
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = format!("{:#}", open(&path).unwrap_err());
+        assert!(err.contains("newer"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+    }
+
+    /// The database and both WAL sidecars hold clipboard rows; all three are `0600`,
+    /// including a database an older clipborg left `0644`.
+    #[test]
+    fn open_makes_the_database_and_sidecars_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDir::new("db-modes");
+        let path = scratch.0.join("db.sqlite3");
+        drop(Connection::open(&path).unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let conn = open(&path).unwrap();
+        insert_or_merge(&conn, &text_entry("secret-ish"), 5).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        for sidecar in wal_sidecars(&path) {
+            assert!(sidecar.exists(), "{}", sidecar.display());
+            assert_eq!(mode_of(&sidecar), 0o600, "{}", sidecar.display());
+        }
     }
 
     #[test]

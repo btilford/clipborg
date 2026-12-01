@@ -292,9 +292,8 @@ pub fn run(path: Option<PathBuf>, force: bool, print: bool) -> Result<Detected> 
 
     let path = match path {
         Some(p) => p,
-        None => dirs::config_dir()
-            .context("no XDG config dir")?
-            .join("clipborg/config.toml"),
+        // The file the loader reads, or init writes one nothing ever looks at.
+        None => crate::config::base_path()?,
     };
     if path.exists() && !force {
         bail!(

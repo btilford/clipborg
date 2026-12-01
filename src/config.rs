@@ -928,7 +928,9 @@ impl LazySecret {
     }
 }
 
-fn data_dir() -> Result<PathBuf> {
+/// clipborg's own data directory, where the default database and image directory live. Only
+/// what is under it is clipborg's to re-mode (see [`crate::secure_fs::ensure_data_dir`]).
+pub(crate) fn data_dir() -> Result<PathBuf> {
     Ok(crate::platform::data_dir()
         .context("no data dir")?
         .join("clipborg"))
@@ -937,7 +939,7 @@ fn data_dir() -> Result<PathBuf> {
 /// `$CLIPBORG_CONFIG`, else the platform default (which honors `XDG_CONFIG_HOME` even on macOS —
 /// see `platform::config_dir`). The local layer is always `config.local.toml` beside whatever
 /// this resolves to.
-fn base_path() -> Result<PathBuf> {
+pub(crate) fn base_path() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("CLIPBORG_CONFIG") {
         return Ok(PathBuf::from(p));
     }

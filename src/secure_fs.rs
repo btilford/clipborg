@@ -30,9 +30,42 @@ pub const FILE_MODE: u32 = 0o600;
 ///
 /// Only the leaf is tightened. Intermediate parents are `~/.local/share` and friends —
 /// shared XDG directories that clipborg does not own and must not re-mode.
+///
+/// For directories that are clipborg's whatever the config says (its own subdirectories).
+/// A directory the user configured goes through [`ensure_data_dir`] instead.
 pub fn create_dir_private(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
     tighten_dir(path)
+}
+
+/// Make sure a configured data directory (the database's parent, the image directory)
+/// exists, tightening it only where clipborg owns it. Returns whether it does — the caller
+/// may sweep the files inside ([`tighten_files_in`]) only then.
+///
+/// clipborg owns a directory it creates here, and anything under `default_root` (its own
+/// data directory, where the defaults live). Anything else already existed and was chosen
+/// by the user — `db_path = "~/clip.db"` names `$HOME`, `image_dir = "~/Pictures"` a photo
+/// library, `/tmp/clip.db` a directory we may not even be able to chmod. Those are left as
+/// they are, with a warning if other users can read them.
+pub fn ensure_data_dir(path: &Path, default_root: Option<&Path>) -> Result<bool> {
+    let is_default = default_root.is_some_and(|root| path.starts_with(root));
+    if is_default || !path.exists() {
+        create_dir_private(path)?;
+        return Ok(true);
+    }
+    let mode = fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        tracing::warn!(
+            dir = %path.display(),
+            mode = format!("{:o}", mode & 0o777),
+            "clipboard data directory is readable by other users; clipborg leaves the modes \
+             of a directory it did not create alone — chmod it 700 or point clipborg elsewhere"
+        );
+    }
+    Ok(false)
 }
 
 /// Set `path` to `0700` if it exists. Missing path is not an error — callers use this to
@@ -156,6 +189,43 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         create_dir_private(&dir).unwrap();
         assert_eq!(mode_of(&dir), DIR_MODE);
+    }
+
+    #[test]
+    fn a_missing_configured_dir_is_created_private() {
+        let root = scratch().join("default");
+        let dir = scratch().join("mine/clips");
+        assert!(ensure_data_dir(&dir, Some(&root)).unwrap());
+        assert_eq!(mode_of(&dir), DIR_MODE);
+    }
+
+    #[test]
+    fn an_existing_default_dir_is_tightened() {
+        let root = scratch().join("default");
+        let dir = root.join("images");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_data_dir(&dir, Some(&root)).unwrap());
+        assert_eq!(mode_of(&dir), DIR_MODE);
+    }
+
+    /// `image_dir = "~/Pictures"` or `db_path = "~/clip.db"`: the directory is the user's,
+    /// not clipborg's. Re-moding it (or every photo in it) is not ours to do.
+    #[test]
+    fn an_existing_configured_dir_is_left_alone() {
+        let root = scratch().join("default");
+        let dir = scratch().join("Pictures");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let photo = dir.join("photo.jpg");
+        fs::write(&photo, b"x").unwrap();
+        fs::set_permissions(&photo, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!ensure_data_dir(&dir, Some(&root)).unwrap());
+        assert_eq!(mode_of(&dir), 0o755);
+        assert_eq!(mode_of(&photo), 0o644);
+        // with no default root known at all, the same holds
+        assert!(!ensure_data_dir(&dir, None).unwrap());
+        assert_eq!(mode_of(&dir), 0o755);
     }
 
     #[test]
