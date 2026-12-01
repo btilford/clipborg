@@ -3103,10 +3103,10 @@ fn list_empty_state(
     now: i64,
     tab: &crate::config::ResolvedTab,
 ) -> clipborg_ipc::empty::EmptyState {
-    use clipborg_ipc::empty::{EmptyState, describe_filter};
+    use clipborg_ipc::empty::{EmptyState, ListSource, describe_filter};
     let typed = active_filter_summary(filter, now, &tab.categories);
     let tab = (!tab.categories.is_empty()).then_some(tab.label.as_str());
-    EmptyState::pick(false, false, describe_filter(typed.as_deref(), tab))
+    EmptyState::pick(ListSource::History, describe_filter(typed.as_deref(), tab))
 }
 
 /// The empty state, centred in the list pane's border: the title, and the hint dimmed below.

@@ -42,15 +42,26 @@ pub enum EmptyState {
     NoRegisters,
 }
 
+/// Where an empty list's rows would have come from, as far as its empty state cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListSource {
+    /// Clipboard history, from a reachable daemon (or the TUI's own db read).
+    History,
+    /// The registers tab: live nvim registers, not history.
+    Registers,
+    /// The list query could not reach the daemon, whatever tab it was for.
+    DaemonDown,
+}
+
 impl EmptyState {
     /// Which empty state an empty list is in. A dead daemon wins over everything: no filter
     /// change will bring rows back until it is started.
-    pub fn pick(daemon_down: bool, registers_tab: bool, filter: Option<String>) -> Self {
-        match (daemon_down, filter) {
-            (true, _) => Self::DaemonDown,
-            (false, Some(f)) => Self::NoMatch(f),
-            (false, None) if registers_tab => Self::NoRegisters,
-            (false, None) => Self::NothingCopied,
+    pub fn pick(source: ListSource, filter: Option<String>) -> Self {
+        match (source, filter) {
+            (ListSource::DaemonDown, _) => Self::DaemonDown,
+            (_, Some(f)) => Self::NoMatch(f),
+            (ListSource::Registers, None) => Self::NoRegisters,
+            (ListSource::History, None) => Self::NothingCopied,
         }
     }
 
@@ -151,7 +162,7 @@ mod tests {
 
     #[test]
     fn no_filter_and_a_live_daemon_is_nothing_copied() {
-        let s = EmptyState::pick(false, false, None);
+        let s = EmptyState::pick(ListSource::History, None);
         assert_eq!(s, EmptyState::NothingCopied);
         assert_eq!(s.title(), "Nothing copied yet");
     }
@@ -160,17 +171,17 @@ mod tests {
     fn a_search_or_a_tab_is_no_match() {
         let f = describe_filter(Some(" foo "), None);
         assert_eq!(
-            EmptyState::pick(false, false, f).title(),
+            EmptyState::pick(ListSource::History, f).title(),
             "No clips match \"foo\""
         );
         let f = describe_filter(None, Some("Images"));
         assert_eq!(
-            EmptyState::pick(false, false, f).title(),
+            EmptyState::pick(ListSource::History, f).title(),
             "No clips match the images tab"
         );
         let f = describe_filter(Some("foo"), Some("Images"));
         assert_eq!(f.as_deref(), Some("\"foo\" in images"));
-        assert!(EmptyState::pick(false, false, f).hint().is_none());
+        assert!(EmptyState::pick(ListSource::History, f).hint().is_none());
     }
 
     #[test]
@@ -181,7 +192,7 @@ mod tests {
     #[test]
     fn a_down_daemon_wins_and_says_how_to_start_it() {
         let f = describe_filter(Some("foo"), Some("Images"));
-        let s = EmptyState::pick(true, true, f);
+        let s = EmptyState::pick(ListSource::DaemonDown, f);
         assert_eq!(s, EmptyState::DaemonDown);
         assert_eq!(s.title(), "clipborg daemon not running");
         assert!(s.hint().unwrap().contains("clipborg daemon"));
@@ -189,10 +200,13 @@ mod tests {
 
     #[test]
     fn the_registers_tab_without_a_search_asks_about_nvim() {
-        assert_eq!(EmptyState::pick(false, true, None), EmptyState::NoRegisters);
+        assert_eq!(
+            EmptyState::pick(ListSource::Registers, None),
+            EmptyState::NoRegisters
+        );
         let f = describe_filter(Some("a"), None);
         assert!(matches!(
-            EmptyState::pick(false, true, f),
+            EmptyState::pick(ListSource::Registers, f),
             EmptyState::NoMatch(_)
         ));
     }
@@ -256,7 +270,7 @@ mod tests {
         );
         // through the state: a no-match list gets it, the others keep their own hint
         let f = describe_filter(Some("foo"), Some("images"));
-        let s = EmptyState::pick(false, false, f);
+        let s = EmptyState::pick(ListSource::History, f);
         assert_eq!(
             s.hint_with(true, true, Some("Esc"), Some("1")).as_deref(),
             Some("Esc clears the search · 1 shows all")

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use clipborg_ipc::empty::{EmptyState, describe_filter};
+use clipborg_ipc::empty::{EmptyState, ListSource, describe_filter};
 use clipborg_ipc::{ConfigResp, Entry, ListReq, Register, Request};
 
 /// A content-type tab. Same set, order and category lists as the QML dialog's `allTabs`.
@@ -347,9 +347,15 @@ impl Model {
         }
         let tab = self.tab();
         let tab_label = (!tab.categories.is_empty()).then_some(tab.label);
+        let source = if daemon_down {
+            ListSource::DaemonDown
+        } else if tab.registers {
+            ListSource::Registers
+        } else {
+            ListSource::History
+        };
         Some(EmptyState::pick(
-            daemon_down,
-            tab.registers,
+            source,
             describe_filter(Some(search), tab_label),
         ))
     }
