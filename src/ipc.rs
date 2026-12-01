@@ -177,13 +177,77 @@ pub fn serve(listener: UnixListener, db_path: &Path, config: &Config, subs: Subs
     }
 }
 
+/// The floor of [`max_request_bytes`]. Without a cap one endless line would grow the read
+/// buffer until the daemon runs out of memory.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// The longest request line the daemon reads. Requests are small JSON objects except
+/// `insert`, which carries one clip of up to `max_text_bytes`. JSON escaping can grow that
+/// up to six times (`\u001f` for one control byte), so the cap follows the setting rather
+/// than refusing a clip the daemon would store.
+fn max_request_bytes(config: &Config) -> usize {
+    config
+        .storage
+        .max_text_bytes
+        .saturating_mul(6)
+        .saturating_add(64 * 1024)
+        .max(MAX_REQUEST_BYTES)
+}
+
+enum Request {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Read one newline-terminated request of at most `max` bytes, without the line ending.
+/// `buf` is reused across calls.
+fn read_request(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Request> {
+    use std::io::Read;
+    buf.clear();
+    let n = reader.take(max as u64 + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(Request::Eof);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if buf.len() > max {
+        return Ok(Request::TooLong);
+    }
+    String::from_utf8(std::mem::take(buf))
+        .map(Request::Line)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// One thread per connection, for the life of the connection. Clients are the user's own
+/// front-ends (the peer uid is checked), a handful at a time, so there is no pool.
 fn handle_conn(mut stream: UnixStream, db_path: &Path, config: &Config, subs: &Subscribers) {
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
-    let reader = BufReader::new(reader_stream);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    let mut reader = BufReader::new(reader_stream);
+    let mut buf = Vec::new();
+    let max = max_request_bytes(config);
+    loop {
+        let line = match read_request(&mut reader, &mut buf, max) {
+            Ok(Request::Line(line)) => line,
+            Ok(Request::Eof) | Err(_) => break,
+            Ok(Request::TooLong) => {
+                // The rest of the line is still unread, so there is no next request to
+                // find: answer, then close.
+                let msg = format!("request too long (over {max} bytes)");
+                let _ = write_line(&mut stream, &json!({"error": msg}));
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -951,6 +1015,75 @@ mod tests {
         let (server_side, _) = listener.accept().unwrap();
         assert_eq!(peer_uid(&server_side).unwrap(), unsafe { libc::geteuid() });
         assert!(peer_is_us(&server_side));
+    }
+
+    #[test]
+    fn request_lines_are_bounded() {
+        let max = 64;
+        let mut r = std::io::Cursor::new(b"{\"op\":\"get\"}\r\n\nlast".to_vec());
+        let mut buf = Vec::new();
+        let mut next = |r: &mut std::io::Cursor<Vec<u8>>| read_request(r, &mut buf, max).unwrap();
+        assert!(matches!(next(&mut r), Request::Line(l) if l == "{\"op\":\"get\"}"));
+        assert!(matches!(next(&mut r), Request::Line(l) if l.is_empty()));
+        assert!(matches!(next(&mut r), Request::Line(l) if l == "last"));
+        assert!(matches!(next(&mut r), Request::Eof));
+
+        let mut exact = vec![b'x'; max];
+        exact.push(b'\n');
+        let mut r = std::io::Cursor::new(exact);
+        assert!(matches!(next(&mut r), Request::Line(l) if l.len() == max));
+
+        let mut r = std::io::Cursor::new(vec![b'x'; max + 1]);
+        assert!(matches!(next(&mut r), Request::TooLong));
+    }
+
+    /// The cap never refuses an `insert` of a clip the daemon would store.
+    #[test]
+    fn the_request_cap_fits_the_largest_storable_clip() {
+        let mut config = Config::default();
+        assert!(max_request_bytes(&config) >= MAX_REQUEST_BYTES);
+        config.storage.max_text_bytes = 10;
+        assert_eq!(max_request_bytes(&config), MAX_REQUEST_BYTES);
+
+        config.storage.max_text_bytes = 1000;
+        let clip = "\u{1f}".repeat(1000);
+        let req = serde_json::to_string(&json!({"op": "insert", "text": clip})).unwrap();
+        config.storage.max_text_bytes = MAX_REQUEST_BYTES;
+        let big = "\u{1f}".repeat(MAX_REQUEST_BYTES);
+        let big_req = serde_json::to_string(&json!({"op": "insert", "text": big})).unwrap();
+        assert!(req.len() <= max_request_bytes(&config));
+        assert!(
+            big_req.len() <= max_request_bytes(&config),
+            "{}",
+            big_req.len()
+        );
+    }
+
+    /// An endless line gets an error reply and the connection is closed, instead of the
+    /// daemon buffering it until it runs out of memory.
+    #[test]
+    fn an_over_long_request_is_answered_with_an_error_and_closed() {
+        let scratch = ScratchDb::new("long-line");
+        let db = scratch.path();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let config = Config::default();
+        let max = max_request_bytes(&config);
+        let subs = Subscribers::new();
+        let t = std::thread::spawn(move || handle_conn(server, &db, &config, &subs));
+
+        let writer = {
+            let mut client = client.try_clone().unwrap();
+            // the server stops reading at the cap, so this write may fail midway: fine
+            std::thread::spawn(move || {
+                let _ = client.write_all(&vec![b'x'; max * 2]);
+            })
+        };
+        let mut reply = String::new();
+        BufReader::new(&mut client).read_line(&mut reply).unwrap();
+        assert!(reply.contains("too long"), "{reply}");
+        t.join().unwrap();
+        drop(client);
+        writer.join().unwrap();
     }
 
     /// A socket file nobody listens on is what a crashed daemon leaves behind: reclaim it.
