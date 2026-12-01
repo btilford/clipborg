@@ -34,7 +34,9 @@ pub fn now() -> i64 {
 /// `clipborg list`, not only by a fresh install.
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
-        crate::secure_fs::create_dir_private(parent)?;
+        // The directory is tightened only if it is clipborg's; the database file always is.
+        let root = crate::config::data_dir().ok();
+        crate::secure_fs::ensure_data_dir(parent, root.as_deref())?;
     }
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     crate::secure_fs::tighten_file(path)?;
@@ -1675,6 +1677,44 @@ mod tests {
         assert_eq!(e.title(), Some("padded"));
         assert_eq!(e.meta("description").unwrap().len(), rules::MAX_VALUE_LEN);
         assert_eq!(e.meta.len(), 2, "{:?}", e.meta);
+    }
+
+    /// Scratch directory under the system temp dir, removed on drop.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("clipborg-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// `db_path = "~/clip.db"` puts the database in `$HOME`: opening it must not chmod the
+    /// home directory. The database file itself is clipborg's and is still made private.
+    #[test]
+    fn open_leaves_a_user_chosen_parent_dir_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDir::new("db-parent");
+        let home = scratch.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = home.join("clip.db");
+        drop(open(&path).unwrap());
+        assert_eq!(mode_of(&home), 0o755);
+        assert_eq!(mode_of(&path), 0o600);
     }
 
     #[test]

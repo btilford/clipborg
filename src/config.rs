@@ -928,7 +928,9 @@ impl LazySecret {
     }
 }
 
-fn data_dir() -> Result<PathBuf> {
+/// clipborg's own data directory, where the default database and image directory live. Only
+/// what is under it is clipborg's to re-mode (see [`crate::secure_fs::ensure_data_dir`]).
+pub(crate) fn data_dir() -> Result<PathBuf> {
     Ok(crate::platform::data_dir()
         .context("no data dir")?
         .join("clipborg"))

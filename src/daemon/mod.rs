@@ -16,9 +16,12 @@ pub fn run(config: &Config) -> Result<()> {
     let filters = config.compiled_filters()?;
     let db_path = config.db_path()?;
     let image_dir = config.image_dir()?;
-    crate::secure_fs::create_dir_private(&image_dir)?;
-    // Upgrade path: images written before clipborg set its own modes are still 0644.
-    crate::secure_fs::tighten_files_in(&image_dir)?;
+    let data_root = crate::config::data_dir().ok();
+    // Upgrade path: images written before clipborg set its own modes are still 0644. Only in
+    // a directory that is clipborg's — `image_dir = "~/Pictures"` is a photo library.
+    if crate::secure_fs::ensure_data_dir(&image_dir, data_root.as_deref())? {
+        crate::secure_fs::tighten_files_in(&image_dir)?;
+    }
     let conn_db = db::open(&db_path)?;
     // Session-scoped pins protect an entry only until the daemon restarts. This
     // must live here, not in db::open(), which every CLI subcommand also calls —
