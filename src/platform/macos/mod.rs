@@ -220,6 +220,19 @@ impl Selection for MacSelection {
             .dataForType(&ty)
             .map(|d| d.to_vec())
             .unwrap_or_default();
+
+        // And again after. The check above only proves the pasteboard hadn't moved *before* the
+        // read; a write landing between it and `dataForType` would hand back the new owner's
+        // bytes under this clip's hints. If that write was a password (ConcealedType), the hints
+        // we hold say "not sensitive" and it would be stored. Only a count unchanged on both
+        // sides of the read proves the bytes belong to the clip we were told about.
+        let after = self.pasteboard.changeCount();
+        if after != self.change {
+            bail!(
+                "pasteboard changed while reading (was {}, now {after})",
+                self.change
+            );
+        }
         Ok(data)
     }
 }
