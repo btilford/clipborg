@@ -1070,29 +1070,129 @@ fn sanitize_session_part(s: &str) -> String {
         .collect()
 }
 
+/// The script `sh -c` runs as the tmux pane's process, with the prompt file as
+/// `$1`. It reads the prompt into `$p`, deletes the file, runs the harness with
+/// `$p` in place of `{prompt}` (or appended, like [`interactive_argv`]), and
+/// then `exec`s the user's shell so the pane outlives the harness.
+///
+/// Built only from config: the harness argv, single-quoted for `sh` — which is
+/// what parses it, never the user's interactive shell — and `"$p"`. Clipboard
+/// content is not in it. The trailing `x` survives `$(…)` stripping trailing
+/// newlines, so the prompt arrives byte-for-byte.
+fn tmux_pane_script(argv: &[String]) -> String {
+    use crate::editing::shell_quote;
+    let substitute = argv.iter().any(|a| a.contains("{prompt}"));
+    let mut words: Vec<String> = argv
+        .iter()
+        .map(|a| {
+            if substitute {
+                a.split("{prompt}")
+                    .map(shell_quote)
+                    .collect::<Vec<_>>()
+                    .join("\"$p\"")
+            } else {
+                shell_quote(a)
+            }
+        })
+        .collect();
+    if !substitute {
+        words.push("\"$p\"".into());
+    }
+    format!(
+        "p=$(cat -- \"$1\"; printf x); rm -f -- \"$1\"; p=${{p%x}}; {}; exec \"${{SHELL:-/bin/sh}}\"",
+        words.join(" ")
+    )
+}
+
+/// The `tmux` arguments that start a session running the harness. More than
+/// one argument after `--` makes tmux exec them directly, with no shell in
+/// between — a single argument would go through `default-shell -c`, which is
+/// the user's shell (fish, here) with its own quoting rules.
+fn tmux_new_session_args(
+    name: &str,
+    argv: &[String],
+    prompt_file: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "new-session".into(),
+        "-d".into(),
+        "-s".into(),
+        name.into(),
+        "--".into(),
+        "sh".into(),
+        "-c".into(),
+        tmux_pane_script(argv),
+        "sh".into(),
+        prompt_file.to_string_lossy().into_owned(),
+    ]
+}
+
+/// The composed prompt on its way to a tmux pane: a fresh `0600` file,
+/// exclusively created. Deleted on drop unless [`PromptFile::hand_off`] is
+/// called, at which point the pane script owns it and deletes it as soon as it
+/// has read it.
+struct PromptFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PromptFile {
+    fn create(prompt: &str) -> Result<Self> {
+        let dir = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or_default();
+        for attempt in 0..64 {
+            let path = dir.join(format!(
+                "clipborg-prompt-{}-{nanos}-{attempt}.txt",
+                std::process::id()
+            ));
+            if let Ok(mut f) = crate::secure_fs::create_new_private(&path) {
+                let file = PromptFile { path, armed: true };
+                f.write_all(prompt.as_bytes())
+                    .with_context(|| format!("writing {}", file.path.display()))?;
+                return Ok(file);
+            }
+        }
+        bail!("could not create a prompt file in {}", dir.display())
+    }
+
+    fn hand_off(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Start the harness interactively in a new detached tmux session and return
 /// the session name. No output capture / routing — the conversation lives in
-/// the session. Each argv element is single-quoted before tmux joins them
-/// into a shell command, so clipboard content can't break out of the argv.
-/// (The prompt does appear in the session's command line, unlike the
-/// stdin-delivery capture path.)
+/// the session.
 ///
-/// Launch is two-step: `new-session` with the default shell (survives the
-/// harness failing to start), then `send-keys` to actually run the harness.
-/// A one-shot `new-session -d -s name <cmd>` returns 0 and destroys the
-/// session immediately if `<cmd>` fails to spawn (e.g. not on PATH) or exits
-/// fast — `tmux ls` then shows nothing and the failure is invisible.
+/// The prompt never passes through tmux or a shell's parser: it goes into a
+/// `0600` temp file, and tmux execs `sh -c <script> sh <file>` directly (see
+/// [`tmux_pane_script`]). The script reads and deletes the file, then runs the
+/// harness with the prompt as one argv element. It used to be typed into the
+/// pane's interactive shell with `send-keys`, POSIX-quoted — which fish parses
+/// differently, and where control bytes in the clip (`\x03`, `\r`) are keys.
+/// (The prompt is still in the harness's own argv, unlike the stdin-delivery
+/// capture path.)
+///
+/// After the harness exits the script `exec`s `$SHELL`, so the session
+/// survives a harness that fails to start or exits fast; otherwise tmux
+/// destroys it at once and `tmux ls` shows nothing.
 pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<String> {
     let argv = harness.argv_tmux.as_deref().unwrap_or(&harness.argv);
-    let rendered = interactive_argv(argv, prompt);
-    if rendered.is_empty() {
+    if argv.is_empty() {
         bail!("llm harness has an empty argv");
     }
-    let cmdline = rendered
-        .iter()
-        .map(|a| crate::editing::shell_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let prompt_file = PromptFile::create(prompt)?;
 
     let base_name = format!(
         "llm-{}-{}-{}",
@@ -1104,7 +1204,7 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
     let mut attempt = 1;
     loop {
         let new_session = Command::new("tmux")
-            .args(["new-session", "-d", "-s", &name])
+            .args(tmux_new_session_args(&name, argv, &prompt_file.path))
             .env_remove("TMUX")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1127,22 +1227,6 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
         );
     }
 
-    let send_keys = Command::new("tmux")
-        .args(["send-keys", "-t", &name, &cmdline, "Enter"])
-        .env_remove("TMUX")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("spawning tmux send-keys")?;
-    if !send_keys.status.success() {
-        bail!(
-            "tmux send-keys exited with {}: {}",
-            send_keys.status,
-            excerpt(&String::from_utf8_lossy(&send_keys.stderr))
-        );
-    }
-
     let has_session = Command::new("tmux")
         .args(["has-session", "-t", &name])
         .env_remove("TMUX")
@@ -1155,6 +1239,9 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
         bail!("tmux session {name} disappeared right after creation");
     }
 
+    // The pane's script deletes the file once it has read it; deleting it here
+    // could race that read.
+    prompt_file.hand_off();
     Ok(name)
 }
 
@@ -1504,6 +1591,77 @@ mod tests {
     fn sanitize_session_part_strips_forbidden_chars() {
         assert_eq!(sanitize_session_part("my.harness:id"), "my-harness-id");
         assert_eq!(sanitize_session_part("claude"), "claude");
+    }
+
+    /// Clip content that broke out of the old `send-keys` path: fish-style
+    /// quote escape, command substitution, a newline, and Ctrl-C + CR.
+    const HOSTILE: &str =
+        "\\'; echo INJECTED; #\n$(echo INJECTED)`echo INJECTED`\x03echo INJECTED\r\n\n";
+
+    #[test]
+    fn tmux_launch_args_never_carry_the_clip() {
+        for argv in [
+            vec!["claude".to_string()],
+            vec!["harness".into(), "--prompt={prompt}".into(), "-x".into()],
+        ] {
+            let args = tmux_new_session_args("llm-x-1-2", &argv, std::path::Path::new("/t/p.txt"));
+            for a in &args {
+                assert!(!a.contains("INJECTED"), "clip content in tmux arg {a:?}");
+                assert!(
+                    !a.contains('\x03') && !a.contains('\r'),
+                    "control byte in {a:?}"
+                );
+            }
+            // Multiple args after `--`: tmux execs them, no default-shell in between.
+            let dashdash = args.iter().position(|a| a == "--").unwrap();
+            assert_eq!(&args[dashdash + 1..dashdash + 3], ["sh", "-c"]);
+            assert_eq!(args.last().unwrap(), "/t/p.txt");
+        }
+    }
+
+    /// Run the pane script the way tmux would, with `$SHELL` stubbed to exit,
+    /// and check the harness received the clip as one literal argument.
+    fn run_pane_script(argv: &[String], prompt: &str) -> (String, bool) {
+        let file = PromptFile::create(prompt).unwrap();
+        let out = Command::new("sh")
+            .args(["-c", &tmux_pane_script(argv), "sh"])
+            .arg(&file.path)
+            .env("SHELL", "true")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (String::from_utf8(out.stdout).unwrap(), file.path.exists())
+    }
+
+    #[test]
+    fn tmux_pane_script_passes_the_clip_literally_and_deletes_the_file() {
+        let appended = vec!["printf".to_string(), "%s".into()];
+        let (out, exists) = run_pane_script(&appended, HOSTILE);
+        assert_eq!(out, HOSTILE);
+        assert!(!exists, "pane script should delete the prompt file");
+
+        let substituted = vec![
+            "printf".to_string(),
+            "%s".into(),
+            "<{prompt}|{prompt}>".into(),
+        ];
+        let (out, _) = run_pane_script(&substituted, HOSTILE);
+        assert_eq!(out, format!("<{HOSTILE}|{HOSTILE}>"));
+    }
+
+    #[test]
+    fn a_prompt_file_is_private_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = PromptFile::create("secret").unwrap();
+        let path = file.path.clone();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]
