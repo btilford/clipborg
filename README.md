@@ -337,7 +337,10 @@ insert_result   = false   # capture mode: also store the output as a new entry
                           # (source = "llm"). Off by default — the TUI shows
                           # captured output in a result dialog where `i` stores it
                           # on demand, so nothing lands in the db unless you say so.
-timeout_secs    = 120
+timeout_secs    = 120     # harness: killed after this long. api: fails once
+                          # the provider is silent this long (not in total)
+api_total_timeout_secs = 900  # api: cap on the whole run, however steadily
+                              # it streams (a slow local model needs room)
 
 # Harnesses are argv templates — adding one is config-only. Without a
 # {prompt} placeholder the composed prompt is piped to stdin (keeps

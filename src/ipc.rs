@@ -192,12 +192,19 @@ fn stream_llm(
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let timeout = std::time::Duration::from_secs(config.llm.timeout_secs);
     let rx = match backend {
-        crate::llm::Backend::Api(target) => {
-            crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel)
-        }
-        crate::llm::Backend::Harness(harness) => {
-            crate::llm::run_harness_streaming(harness, composed, timeout, cancel)
-        }
+        crate::llm::Backend::Api(target) => crate::llm::api::run_prompt_streaming(
+            target,
+            composed,
+            config.llm.api_timeouts(),
+            cancel,
+        ),
+        crate::llm::Backend::Harness(harness) => crate::llm::run_harness_streaming(
+            harness,
+            composed,
+            timeout,
+            config.llm.max_output_bytes,
+            cancel,
+        ),
     };
 
     let mut buf = String::new();

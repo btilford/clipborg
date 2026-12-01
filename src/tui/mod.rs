@@ -2034,9 +2034,12 @@ fn dispatch_llm_run(
     let timeout = Duration::from_secs(app.llm.timeout_secs);
     let title = format!("{} — {}", prompt.label, backend.cue().text());
     let rx = match backend {
-        crate::llm::Backend::Api(target) => {
-            crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel.clone())
-        }
+        crate::llm::Backend::Api(target) => crate::llm::api::run_prompt_streaming(
+            target,
+            composed,
+            app.llm.api_timeouts(),
+            cancel.clone(),
+        ),
         crate::llm::Backend::Harness(harness) => match mode {
             crate::llm::LlmMode::Tmux => {
                 match crate::llm::run_in_tmux(&harness, &composed, entry_id) {
@@ -2051,9 +2054,13 @@ fn dispatch_llm_run(
             crate::llm::LlmMode::Foreground => {
                 return Ok(Some(crate::llm::foreground_argv(&harness, &composed)));
             }
-            crate::llm::LlmMode::Capture => {
-                crate::llm::run_harness_streaming(harness, composed, timeout, cancel.clone())
-            }
+            crate::llm::LlmMode::Capture => crate::llm::run_harness_streaming(
+                harness,
+                composed,
+                timeout,
+                app.llm.max_output_bytes,
+                cancel.clone(),
+            ),
         },
     };
     app.mode = Mode::LlmRun {

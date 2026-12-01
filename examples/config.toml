@@ -273,7 +273,10 @@ copy_result = true           # copy the harness output to the clipboard
 insert_result = false        # also store it as a new entry. Off by default: capture-mode
                              # output is shown in a result dialog to review first (`i`
                              # stores it), so this is the opt-in to skip that.
-timeout_secs = 120           # kill the harness after this long
+timeout_secs = 120           # harness: kill it after this long. api: fail once the provider
+                             # has been silent this long (connecting, or mid-stream)
+api_total_timeout_secs = 900 # api: cap on the whole run, however steadily it streams —
+                             # room for a slow local model to finish a long answer
 mode = "capture"             # capture:    run the harness, grab stdout, route per flags
                              # tmux:       interactive detached session, no capture
                              # foreground: harness takes over the terminal, no capture
@@ -324,7 +327,8 @@ base_url = "https://api.anthropic.com"   # unset = the default for this kind
 models = ["claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"]
 model = "claude-haiku-4-5"   # default for this provider; unset = the first of `models`
 max_tokens = 4096            # output cap. An api run has no process to kill, so this and
-                             # timeout_secs are the only backstops on a runaway completion.
+                             # api_total_timeout_secs are the only backstops on a runaway
+                             # completion.
 
 [[llm.providers]]
 id = "local"

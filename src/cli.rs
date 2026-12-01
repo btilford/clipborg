@@ -155,10 +155,12 @@ MODES (--mode, or `mode` pinned on the prompt, else `[llm] mode`)
               neither flag applies. The TUI shows captured output in a result
               dialog where you decide whether to keep it.
 
-  tmux        Start a detached tmux session (`tmux new-session -d`), send the
-              harness command to it, and print the session name. Interactive
-              and outlives clipborg: `tmux attach -t <session>`. No capture,
-              so copy_result/insert_result are ignored.
+  tmux        Start a detached tmux session (`tmux new-session -d`) running the
+              harness, and print the session name. The prompt goes through a
+              private temp file, never parsed by a shell; when the harness exits
+              the pane drops to $SHELL. Interactive and outlives clipborg:
+              `tmux attach -t <session>`. No capture, so
+              copy_result/insert_result are ignored.
 
   foreground  Exec-replace this process with the harness: it takes over the
               terminal. No capture. Requires a terminal, so it is rejected over
@@ -613,14 +615,20 @@ pub fn run() -> Result<()> {
             }
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let timeout = std::time::Duration::from_secs(config.llm.timeout_secs);
+            use std::io::IsTerminal;
+            let to_terminal = std::io::stdout().is_terminal();
 
             let output = match backend {
                 // An api prompt has no mode — `--mode` is a statement about a
                 // subprocess, and validation already guarantees the prompt never
                 // pins one — so an api run always captures.
                 crate::llm::Backend::Api(target) => {
-                    let rx =
-                        crate::llm::api::run_prompt_streaming(target, composed, timeout, cancel);
+                    let rx = crate::llm::api::run_prompt_streaming(
+                        target,
+                        composed,
+                        config.llm.api_timeouts(),
+                        cancel,
+                    );
                     let mut buf = String::new();
                     for delta in rx {
                         match delta {
@@ -629,7 +637,7 @@ pub fn run() -> Result<()> {
                                 // each token as it lands instead of sitting silent for
                                 // the length of the completion.
                                 if stdout {
-                                    print!("{text}");
+                                    print!("{}", terminal_safe(&text, to_terminal));
                                     std::io::stdout().flush()?;
                                 }
                                 buf.push_str(&text);
@@ -666,11 +674,21 @@ pub fn run() -> Result<()> {
                         let err = std::process::Command::new(program).args(rest).exec();
                         bail!("exec failed for foreground harness {program}: {err}");
                     }
-                    crate::llm::run_harness(&h.argv, &composed, timeout, &cancel)?
+                    // The harness runs in its own process group, out of reach of the
+                    // terminal's Ctrl-C; route SIGINT/SIGTERM/SIGHUP to the cancel flag so
+                    // `run_harness` kills that group instead of orphaning it.
+                    cancel_on_signals();
+                    crate::llm::run_harness(
+                        &h.argv,
+                        &composed,
+                        timeout,
+                        config.llm.max_output_bytes,
+                        &INTERRUPTED,
+                    )?
                 }
             };
             if stdout {
-                print!("{output}");
+                print!("{}", terminal_safe(&output, to_terminal));
             } else {
                 let outcome = crate::llm::route_result(
                     &conn,
@@ -835,6 +853,38 @@ fn restore_default_sigpipe() {
     }
 }
 
+/// Set by [`cancel_on_signals`]'s handler; the cancel flag of a CLI harness run.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    // An atomic store is async-signal-safe; everything else happens in `run_harness`.
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Turn SIGINT, SIGTERM and SIGHUP into a set [`INTERRUPTED`] instead of process death.
+///
+/// `run_harness` puts the harness in its own process group so a timeout can kill
+/// whatever it spawned — which also takes it out of the terminal's foreground group, so
+/// Ctrl-C reaches only clipborg. Without this, clipborg died and the harness ran on
+/// (spending tokens) until it next wrote to the closed pipe. With it, `run_harness` sees
+/// the flag within 50 ms, kills the group, and the command fails with "cancelled".
+///
+/// CLI only: the daemon and TUI cancel through their own flags. `libc` rather than a
+/// signal crate, because a flag store is all the handler does and `libc` is already here.
+fn cancel_on_signals() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: `action` is zeroed plain data with only the handler and flags set; the
+        // handler does one atomic store, which is async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
 fn relaunch_in_terminal(config: &Config, args: &[&str]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let terminal = config
@@ -881,6 +931,23 @@ fn truncate(s: &str, max: usize) -> String {
             s.chars().take(max.saturating_sub(1)).collect::<String>()
         )
     }
+}
+
+/// LLM output bound for a terminal, with every control character except `\n` and
+/// `\t` dropped. The output can be steered by whatever was in the clip, and ESC
+/// (ANSI/OSC sequences: retitle the window, write the clipboard via OSC 52,
+/// hyperlinks), C1 controls and `\r` (overwrite what was printed) all act on the
+/// terminal rather than showing. Dropping ESC leaves a sequence's printable tail
+/// visible, which is the honest rendering. Piped output is left untouched.
+fn terminal_safe(s: &str, to_terminal: bool) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if !to_terminal || !s.contains(unsafe_char) {
+        return s.into();
+    }
+    s.chars()
+        .filter(|&c| !unsafe_char(c))
+        .collect::<String>()
+        .into()
 }
 
 /// `s` with every control character (newlines and ESC included) shown as a space.
@@ -937,6 +1004,38 @@ pub(crate) fn unlink_images(paths: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ctrl-C during a CLI harness run must become the cancel flag, not process death.
+    #[test]
+    fn a_signal_sets_the_cli_cancel_flag() {
+        use std::sync::atomic::Ordering;
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        cancel_on_signals();
+        // SAFETY: the handler installed above only stores to an atomic. Restored to the
+        // default afterwards so the test binary keeps normal Ctrl-C behaviour.
+        unsafe {
+            libc::raise(libc::SIGINT);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        }
+        assert!(INTERRUPTED.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn llm_output_to_a_terminal_loses_its_escapes() {
+        let hostile = "ok\x1b]52;c;SGVsbG8=\x07 \x1b[2J\rred\u{9b}31m\n\tend";
+        assert_eq!(
+            terminal_safe(hostile, true),
+            "ok]52;c;SGVsbG8= [2Jred31m\n\tend"
+        );
+        // Piped output is data, not a terminal: byte-for-byte.
+        assert_eq!(terminal_safe(hostile, false), hostile);
+        assert!(matches!(
+            terminal_safe("plain\ntext", true),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn durations() {

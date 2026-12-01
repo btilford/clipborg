@@ -54,6 +54,10 @@ pub struct LlmConfig {
     /// Defaults to all-on, so an `LlmConfig` built directly (tests) behaves as it always did.
     #[serde(skip)]
     pub features: crate::config::LlmFeatures,
+    /// The most a harness may print before the run is failed: `[storage] max_text_bytes`,
+    /// copied in by `Config::load_layered` like `features`.
+    #[serde(skip)]
+    pub max_output_bytes: usize,
     /// Harness used when a prompt doesn't name one. Unset = the first configured harness.
     pub default_harness: Option<String>,
     /// Copy the harness output back to the clipboard (capture mode).
@@ -63,7 +67,13 @@ pub struct LlmConfig {
     /// Default execution mode. Per-prompt `mode` pins a prompt regardless of
     /// this default.
     pub mode: LlmMode,
+    /// A harness is killed after this long. An api run fails once the provider
+    /// has been silent this long (connecting, or between two reads of the
+    /// stream) — not after this long in total; see `api_total_timeout_secs`.
     pub timeout_secs: u64,
+    /// The cap on a whole api run, however steadily it streams. Separate from
+    /// `timeout_secs` so a slow local model can finish a long answer.
+    pub api_total_timeout_secs: u64,
     pub harnesses: Vec<Harness>,
     pub providers: Vec<Provider>,
     pub prompts: Vec<Prompt>,
@@ -85,7 +95,10 @@ pub enum ProviderKind {
 /// spawn. `api_key` is expected to be an `${ENV}` placeholder in config, expanded
 /// at load, so a live key never has to be written into a committed file. An unset
 /// variable expands to empty with a warning; `Provider::key` rejects that at use.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// The key is kept out of `Debug` (shown as `***`) and never serialized, so the
+/// first `debug!(?target)` or config dump can't leak it.
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub id: String,
@@ -94,6 +107,7 @@ pub struct Provider {
     /// which is what makes the common case three lines of config.
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(skip_serializing)]
     pub api_key: String,
     /// Model ids the user maintains. clipborg ships no model table of its own: a
     /// baked-in table would be stale within a release, and a wrong id is a clear
@@ -122,6 +136,32 @@ pub struct Provider {
     /// runaway completion, since an api run has no process to kill.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured so a new field can't be added without deciding how it shows.
+        let Provider {
+            id,
+            kind,
+            base_url,
+            api_key,
+            models,
+            discover,
+            model,
+            max_tokens,
+        } = self;
+        f.debug_struct("Provider")
+            .field("id", id)
+            .field("kind", kind)
+            .field("base_url", base_url)
+            .field("api_key", &if api_key.is_empty() { "" } else { "***" })
+            .field("models", models)
+            .field("discover", discover)
+            .field("model", model)
+            .field("max_tokens", max_tokens)
+            .finish()
+    }
 }
 
 fn default_max_tokens() -> u32 {
@@ -406,6 +446,7 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             features: crate::config::LlmFeatures::default(),
+            max_output_bytes: 1024 * 1024,
             // No vendor default. clipborg ships no harness list: which CLIs exist, and what
             // they're called, is exactly the kind of knowledge that is stale a release later.
             // `clipborg init` probes `$PATH` and *writes* the harnesses it finds into config,
@@ -418,6 +459,7 @@ impl Default for LlmConfig {
             insert_result: false,
             mode: LlmMode::Capture,
             timeout_secs: 120,
+            api_total_timeout_secs: 900,
             harnesses: Vec::new(),
             providers: Vec::new(),
             prompts: Vec::new(),
@@ -799,6 +841,16 @@ impl LlmConfig {
         Ok(())
     }
 
+    /// The timeouts an api run streams under. `total` never drops below `idle`,
+    /// so a config that only raises `timeout_secs` isn't silently capped lower.
+    pub fn api_timeouts(&self) -> api::Timeouts {
+        let idle = Duration::from_secs(self.timeout_secs);
+        api::Timeouts {
+            idle,
+            total: Duration::from_secs(self.api_total_timeout_secs).max(idle),
+        }
+    }
+
     pub fn effective_copy(&self, prompt: &Prompt) -> bool {
         prompt.copy_result.unwrap_or(self.copy_result)
     }
@@ -935,13 +987,90 @@ pub fn compose_for(prompt: &Prompt, entry: &Entry) -> Result<String> {
     Ok(compose(&template, entry))
 }
 
+/// Read `source` to EOF on its own thread, one chunk per message; the channel
+/// disconnecting is EOF (or a read error, which ends the output the same way).
+/// A thread rather than a blocking read so the caller can stop waiting: a
+/// helper the harness backgrounded can hold the pipe open long after the
+/// harness itself has exited.
+fn pump<R: Read + Send + 'static>(mut source: R) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match source.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+/// Move whatever `rx` already holds into `buf`, keeping at most `cap` bytes
+/// (the rest is read and dropped, so the writer never blocks on a full pipe);
+/// false once it has disconnected.
+fn drain_ready(rx: &std::sync::mpsc::Receiver<Vec<u8>>, buf: &mut Vec<u8>, cap: usize) -> bool {
+    use std::sync::mpsc::TryRecvError;
+    loop {
+        match rx.try_recv() {
+            Ok(chunk) => keep_up_to(buf, &chunk, cap),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+fn keep_up_to(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    let room = cap.saturating_sub(buf.len());
+    buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+}
+
+/// stderr only ever surfaces as a 200-char excerpt in an error.
+const STDERR_CAP: usize = 64 * 1024;
+
+/// How long stdout may stay open after the harness has exited. Normally EOF is
+/// immediate; past this, the writer is a backgrounded helper, not the answer.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Kill the harness's whole process group — the harness and anything it
+/// spawned — then reap the harness. Only called while the harness has not been
+/// reaped, so its pid, which is the group id, can't have been reused.
+fn kill_group(child: &mut std::process::Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id())
+        && group > 0
+    {
+        // SAFETY: plain syscall on the group `run_harness` created, whose leader
+        // is not yet reaped; ESRCH (everyone already gone) is fine.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run a harness argv with the composed prompt, capturing stdout. Blocks until
-/// exit, timeout, or `cancel` is set (checked every 50ms; the child is killed
-/// on both). stderr is captured separately and only surfaces in errors.
+/// exit, timeout, or `cancel` is set (checked every 50ms). The harness runs in
+/// its own process group, and timeout and cancel kill the whole group, helpers
+/// included. stderr is captured separately and only surfaces in errors.
+///
+/// Returns once the harness has exited and stdout reached EOF — or
+/// [`DRAIN_GRACE`] after the exit, with what had arrived by then, when a
+/// backgrounded helper keeps the pipe open. Such a helper is left running: it
+/// outlived a harness that succeeded, so it is the harness's business.
+///
+/// Output is bytes, decoded lossily: one invalid UTF-8 sequence used to turn a
+/// whole answer into an empty "success". More than `max_output_bytes` of it
+/// (`[storage] max_text_bytes` — it could never be stored) fails the run.
 pub fn run_harness(
     argv: &[String],
     prompt: &str,
     timeout: Duration,
+    max_output_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<String> {
     let argv_delivery = argv.iter().any(|a| a.contains("{prompt}"));
@@ -953,6 +1082,7 @@ pub fn run_harness(
     let Some((program, rest)) = rendered.split_first() else {
         bail!("llm harness has an empty argv");
     };
+    use std::os::unix::process::CommandExt;
     let mut child = Command::new(program)
         .args(rest)
         .stdin(if argv_delivery {
@@ -962,6 +1092,7 @@ pub fn run_harness(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .with_context(|| format!("spawning llm harness {program}"))?;
 
@@ -975,43 +1106,72 @@ pub fn run_harness(
             let _ = stdin.write_all(&data);
         });
     }
-    let mut stdout = child.stdout.take().context("child stdout missing")?;
-    let mut stderr = child.stderr.take().context("child stderr missing")?;
-    let out_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
+    let out_rx = pump(child.stdout.take().context("child stdout missing")?);
+    let err_rx = pump(child.stderr.take().context("child stderr missing")?);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out_open, mut err_open) = (true, true);
 
     let started = Instant::now();
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    // One byte over the limit is enough to know it was exceeded.
+    let out_cap = max_output_bytes.saturating_add(1);
+    let too_big = || anyhow::anyhow!("llm harness printed more than {max_output_bytes} bytes");
     let status = loop {
-        if let Some(status) = child.try_wait().context("waiting on llm harness")? {
-            break status;
+        if out_open {
+            out_open = drain_ready(&out_rx, &mut out, out_cap);
         }
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("llm run cancelled");
+        if err_open {
+            err_open = drain_ready(&err_rx, &mut err, STDERR_CAP);
         }
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("llm harness timed out after {}s", timeout.as_secs());
+        if out.len() > max_output_bytes {
+            if exited.is_none() {
+                kill_group(&mut child);
+            }
+            return Err(too_big());
+        }
+        match exited {
+            None => {
+                // `try_wait` reaps; until it returns `Some` the pid is still ours, which
+                // is what makes `kill_group` safe below.
+                if let Some(status) = child.try_wait().context("waiting on llm harness")? {
+                    exited = Some((status, Instant::now()));
+                    continue;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    kill_group(&mut child);
+                    bail!("llm run cancelled");
+                }
+                if started.elapsed() > timeout {
+                    kill_group(&mut child);
+                    bail!("llm harness timed out after {}s", timeout.as_secs());
+                }
+            }
+            Some((status, at)) if !out_open || at.elapsed() >= DRAIN_GRACE => break status,
+            Some(_) => {}
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    drain_ready(&out_rx, &mut out, out_cap);
+    if out.len() > max_output_bytes {
+        return Err(too_big());
+    }
+    // stderr can trail stdout's EOF by a moment; give it the same grace, no more.
+    let deadline = Instant::now() + DRAIN_GRACE;
+    while err_open {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match err_rx.recv_timeout(left) {
+            Ok(chunk) => keep_up_to(&mut err, &chunk, STDERR_CAP),
+            Err(_) => err_open = false,
+        }
+    }
 
-    let out = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
+    let err = String::from_utf8_lossy(&err);
     if !status.success() {
         bail!("llm harness exited with {status}: {}", excerpt(&err));
     }
-    Ok(out)
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Run a capture-mode harness on a worker thread, shaped as the same `Delta`
@@ -1022,11 +1182,12 @@ pub fn run_harness_streaming(
     harness: Harness,
     prompt: String,
     timeout: Duration,
+    max_output_bytes: usize,
     cancel: Arc<AtomicBool>,
 ) -> std::sync::mpsc::Receiver<api::Delta> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = match run_harness(&harness.argv, &prompt, timeout, &cancel) {
+        let _ = match run_harness(&harness.argv, &prompt, timeout, max_output_bytes, &cancel) {
             Ok(output) => tx
                 .send(api::Delta::Text(output))
                 .and_then(|()| tx.send(api::Delta::Done)),
@@ -1070,29 +1231,130 @@ fn sanitize_session_part(s: &str) -> String {
         .collect()
 }
 
+/// The script `sh -c` runs as the tmux pane's process, with the prompt file as
+/// `$1`. It reads the prompt into `$p`, deletes the file, runs the harness with
+/// `$p` in place of `{prompt}` (or appended, like [`interactive_argv`]), and
+/// then `exec`s the user's shell so the pane outlives the harness.
+///
+/// Built only from config: the harness argv, single-quoted for `sh` — which is
+/// what parses it, never the user's interactive shell — and `"$p"`. Clipboard
+/// content is not in it. The trailing `x` survives `$(…)` stripping trailing
+/// newlines, so the prompt arrives byte-for-byte.
+fn tmux_pane_script(argv: &[String]) -> String {
+    use crate::editing::shell_quote;
+    let substitute = argv.iter().any(|a| a.contains("{prompt}"));
+    let mut words: Vec<String> = argv
+        .iter()
+        .map(|a| {
+            if substitute {
+                a.split("{prompt}")
+                    .map(shell_quote)
+                    .collect::<Vec<_>>()
+                    .join("\"$p\"")
+            } else {
+                shell_quote(a)
+            }
+        })
+        .collect();
+    if !substitute {
+        words.push("\"$p\"".into());
+    }
+    format!(
+        "p=$(cat -- \"$1\"; printf x); rm -f -- \"$1\"; p=${{p%x}}; {}; exec \"${{SHELL:-/bin/sh}}\"",
+        words.join(" ")
+    )
+}
+
+/// The `tmux` arguments that start a session running the harness. More than
+/// one argument after `--` makes tmux exec them directly, with no shell in
+/// between — a single argument would go through `default-shell -c`, which is
+/// the user's shell (fish, here) with its own quoting rules.
+fn tmux_new_session_args(
+    name: &str,
+    argv: &[String],
+    prompt_file: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "new-session".into(),
+        "-d".into(),
+        "-s".into(),
+        name.into(),
+        "--".into(),
+        "sh".into(),
+        "-c".into(),
+        tmux_pane_script(argv),
+        "sh".into(),
+        prompt_file.to_string_lossy().into_owned(),
+    ]
+}
+
+/// The composed prompt on its way to a tmux pane: a fresh `0600` file,
+/// exclusively created. Deleted on drop unless [`PromptFile::hand_off`] is
+/// called, at which point the pane script owns it and deletes it as soon as it
+/// has read it — milliseconds after the session starts. Only a pane killed in
+/// that window leaves it behind, still `0600`.
+struct PromptFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PromptFile {
+    fn create(prompt: &str) -> Result<Self> {
+        let dir = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or_default();
+        for attempt in 0..64 {
+            let path = dir.join(format!(
+                "clipborg-prompt-{}-{nanos}-{attempt}.txt",
+                std::process::id()
+            ));
+            if let Ok(mut f) = crate::secure_fs::create_new_private(&path) {
+                let file = PromptFile { path, armed: true };
+                f.write_all(prompt.as_bytes())
+                    .with_context(|| format!("writing {}", file.path.display()))?;
+                return Ok(file);
+            }
+        }
+        bail!("could not create a prompt file in {}", dir.display())
+    }
+
+    fn hand_off(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Start the harness interactively in a new detached tmux session and return
 /// the session name. No output capture / routing — the conversation lives in
-/// the session. Each argv element is single-quoted before tmux joins them
-/// into a shell command, so clipboard content can't break out of the argv.
-/// (The prompt does appear in the session's command line, unlike the
-/// stdin-delivery capture path.)
+/// the session.
 ///
-/// Launch is two-step: `new-session` with the default shell (survives the
-/// harness failing to start), then `send-keys` to actually run the harness.
-/// A one-shot `new-session -d -s name <cmd>` returns 0 and destroys the
-/// session immediately if `<cmd>` fails to spawn (e.g. not on PATH) or exits
-/// fast — `tmux ls` then shows nothing and the failure is invisible.
+/// The prompt never passes through tmux or a shell's parser: it goes into a
+/// `0600` temp file, and tmux execs `sh -c <script> sh <file>` directly (see
+/// [`tmux_pane_script`]). The script reads and deletes the file, then runs the
+/// harness with the prompt as one argv element. It used to be typed into the
+/// pane's interactive shell with `send-keys`, POSIX-quoted — which fish parses
+/// differently, and where control bytes in the clip (`\x03`, `\r`) are keys.
+/// (The prompt is still in the harness's own argv, unlike the stdin-delivery
+/// capture path.)
+///
+/// After the harness exits the script `exec`s `$SHELL`, so the session
+/// survives a harness that fails to start or exits fast; otherwise tmux
+/// destroys it at once and `tmux ls` shows nothing.
 pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<String> {
     let argv = harness.argv_tmux.as_deref().unwrap_or(&harness.argv);
-    let rendered = interactive_argv(argv, prompt);
-    if rendered.is_empty() {
+    if argv.is_empty() {
         bail!("llm harness has an empty argv");
     }
-    let cmdline = rendered
-        .iter()
-        .map(|a| crate::editing::shell_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let prompt_file = PromptFile::create(prompt)?;
 
     let base_name = format!(
         "llm-{}-{}-{}",
@@ -1104,7 +1366,7 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
     let mut attempt = 1;
     loop {
         let new_session = Command::new("tmux")
-            .args(["new-session", "-d", "-s", &name])
+            .args(tmux_new_session_args(&name, argv, &prompt_file.path))
             .env_remove("TMUX")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1127,22 +1389,6 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
         );
     }
 
-    let send_keys = Command::new("tmux")
-        .args(["send-keys", "-t", &name, &cmdline, "Enter"])
-        .env_remove("TMUX")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("spawning tmux send-keys")?;
-    if !send_keys.status.success() {
-        bail!(
-            "tmux send-keys exited with {}: {}",
-            send_keys.status,
-            excerpt(&String::from_utf8_lossy(&send_keys.stderr))
-        );
-    }
-
     let has_session = Command::new("tmux")
         .args(["has-session", "-t", &name])
         .env_remove("TMUX")
@@ -1155,6 +1401,9 @@ pub fn run_in_tmux(harness: &Harness, prompt: &str, entry_id: i64) -> Result<Str
         bail!("tmux session {name} disappeared right after creation");
     }
 
+    // The pane's script deletes the file once it has read it; deleting it here
+    // could race that read.
+    prompt_file.hand_off();
     Ok(name)
 }
 
@@ -1277,9 +1526,12 @@ pub fn run_prompt_blocking(
         // capture-mode harness, which is what keeps `copy_result` /
         // `insert_result` and the "nothing reaches the db unless you ask for
         // it" rule true for both backends without new code.
-        Backend::Api(target) => {
-            drain(api::run_prompt_streaming(target, composed, timeout, cancel))?
-        }
+        Backend::Api(target) => drain(api::run_prompt_streaming(
+            target,
+            composed,
+            llm.api_timeouts(),
+            cancel,
+        ))?,
         Backend::Harness(harness) => match llm.effective_mode(prompt, mode) {
             LlmMode::Tmux => {
                 let session = run_in_tmux(&harness, &composed, entry.id)?;
@@ -1291,7 +1543,13 @@ pub fn run_prompt_blocking(
                 });
             }
             LlmMode::Foreground => bail!("foreground mode requires a terminal"),
-            LlmMode::Capture => run_harness(&harness.argv, &composed, timeout, &cancel)?,
+            LlmMode::Capture => run_harness(
+                &harness.argv,
+                &composed,
+                timeout,
+                llm.max_output_bytes,
+                &cancel,
+            )?,
         },
     };
     route_result(
@@ -1355,6 +1613,7 @@ mod tests {
             &["cat".into()],
             "the composed prompt",
             Duration::from_secs(5),
+            1 << 20,
             &cancel,
         )
         .unwrap();
@@ -1368,6 +1627,7 @@ mod tests {
             &["echo".into(), "{prompt}".into()],
             "hi there",
             Duration::from_secs(5),
+            1 << 20,
             &cancel,
         )
         .unwrap();
@@ -1381,6 +1641,7 @@ mod tests {
             &["sh".into(), "-c".into(), "echo boom >&2; exit 3".into()],
             "x",
             Duration::from_secs(5),
+            1 << 20,
             &cancel,
         )
         .unwrap_err();
@@ -1396,11 +1657,124 @@ mod tests {
             &["sleep".into(), "10".into()],
             "x",
             Duration::from_millis(200),
+            1 << 20,
             &cancel,
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn non_utf8_output_is_decoded_lossily_not_dropped() {
+        let cancel = AtomicBool::new(false);
+        let out = run_harness(
+            &["printf".into(), "ok \\377 done".into()],
+            "x",
+            Duration::from_secs(5),
+            1 << 20,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out, "ok \u{FFFD} done");
+    }
+
+    #[test]
+    fn output_over_the_storage_cap_fails_the_run() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let err =
+            run_harness(&["yes".into()], "x", Duration::from_secs(10), 4096, &cancel).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("more than 4096 bytes"),
+            "{err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let at_cap = run_harness(
+            &[
+                "head".into(),
+                "-c".into(),
+                "4096".into(),
+                "/dev/zero".into(),
+            ],
+            "x",
+            Duration::from_secs(5),
+            4096,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(at_cap.len(), 4096);
+    }
+
+    /// A wrapper that backgrounds a helper keeps stdout open after it exits.
+    /// The run must not wait for that helper's EOF.
+    #[test]
+    fn a_backgrounded_helper_does_not_hold_the_run_open() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let out = run_harness(
+            &["sh".into(), "-c".into(), "sleep 30 & echo hi".into()],
+            "x",
+            Duration::from_secs(2),
+            1 << 20,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out, "hi\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Timeout kills the whole group, so a helper can't keep the pipe — or the
+    /// machine — busy after the run has failed.
+    #[test]
+    fn timeout_kills_the_harness_process_group() {
+        let cancel = AtomicBool::new(false);
+        let marker = std::env::temp_dir().join(format!("clipborg-pg-{}", std::process::id()));
+        let script = format!("(sleep 1; touch '{}') & sleep 30", marker.display());
+        let err = run_harness(
+            &["sh".into(), "-c".into(), script],
+            "x",
+            Duration::from_millis(200),
+            1 << 20,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "the helper survived the timeout");
+    }
+
+    /// What the CLI's Ctrl-C handler relies on: setting the cancel flag kills the
+    /// whole group, a backgrounded helper included, not just the harness.
+    #[test]
+    fn cancel_kills_the_harness_process_group() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let marker =
+            std::env::temp_dir().join(format!("clipborg-pg-cancel-{}", std::process::id()));
+        let script = format!("(sleep 1; touch '{}') & sleep 30", marker.display());
+        let started = Instant::now();
+        let err = run_harness(
+            &["sh".into(), "-c".into(), script],
+            "x",
+            Duration::from_secs(30),
+            1 << 20,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "the helper survived the cancel");
     }
 
     /// A harness to run on. Every test that resolves a backend needs one now: clipborg ships
@@ -1506,6 +1880,77 @@ mod tests {
         assert_eq!(sanitize_session_part("claude"), "claude");
     }
 
+    /// Clip content that broke out of the old `send-keys` path: fish-style
+    /// quote escape, command substitution, a newline, and Ctrl-C + CR.
+    const HOSTILE: &str =
+        "\\'; echo INJECTED; #\n$(echo INJECTED)`echo INJECTED`\x03echo INJECTED\r\n\n";
+
+    #[test]
+    fn tmux_launch_args_never_carry_the_clip() {
+        for argv in [
+            vec!["claude".to_string()],
+            vec!["harness".into(), "--prompt={prompt}".into(), "-x".into()],
+        ] {
+            let args = tmux_new_session_args("llm-x-1-2", &argv, std::path::Path::new("/t/p.txt"));
+            for a in &args {
+                assert!(!a.contains("INJECTED"), "clip content in tmux arg {a:?}");
+                assert!(
+                    !a.contains('\x03') && !a.contains('\r'),
+                    "control byte in {a:?}"
+                );
+            }
+            // Multiple args after `--`: tmux execs them, no default-shell in between.
+            let dashdash = args.iter().position(|a| a == "--").unwrap();
+            assert_eq!(&args[dashdash + 1..dashdash + 3], ["sh", "-c"]);
+            assert_eq!(args.last().unwrap(), "/t/p.txt");
+        }
+    }
+
+    /// Run the pane script the way tmux would, with `$SHELL` stubbed to exit,
+    /// and check the harness received the clip as one literal argument.
+    fn run_pane_script(argv: &[String], prompt: &str) -> (String, bool) {
+        let file = PromptFile::create(prompt).unwrap();
+        let out = Command::new("sh")
+            .args(["-c", &tmux_pane_script(argv), "sh"])
+            .arg(&file.path)
+            .env("SHELL", "true")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (String::from_utf8(out.stdout).unwrap(), file.path.exists())
+    }
+
+    #[test]
+    fn tmux_pane_script_passes_the_clip_literally_and_deletes_the_file() {
+        let appended = vec!["printf".to_string(), "%s".into()];
+        let (out, exists) = run_pane_script(&appended, HOSTILE);
+        assert_eq!(out, HOSTILE);
+        assert!(!exists, "pane script should delete the prompt file");
+
+        let substituted = vec![
+            "printf".to_string(),
+            "%s".into(),
+            "<{prompt}|{prompt}>".into(),
+        ];
+        let (out, _) = run_pane_script(&substituted, HOSTILE);
+        assert_eq!(out, format!("<{HOSTILE}|{HOSTILE}>"));
+    }
+
+    #[test]
+    fn a_prompt_file_is_private_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = PromptFile::create("secret").unwrap();
+        let path = file.path.clone();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(file);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn tmux_session_survives_failing_harness() {
         if Command::new("tmux").arg("-V").output().is_err() {
@@ -1523,9 +1968,30 @@ mod tests {
             .status()
             .unwrap();
         assert!(has.success(), "session should survive a failing harness");
+        // Let the pane script run (it reads and deletes the prompt file) before
+        // killing the session; killing it first would leave the file behind.
+        let started = Instant::now();
+        let mut pane = String::new();
+        while started.elapsed() < Duration::from_secs(5) {
+            let out = Command::new("tmux")
+                .args(["capture-pane", "-p", "-t", &name])
+                .output()
+                .unwrap();
+            pane = String::from_utf8_lossy(&out.stdout).into_owned();
+            if pane.contains("definitely-missing-cmd-xyz") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let has = Command::new("tmux")
+            .args(["has-session", "-t", &name])
+            .status()
+            .unwrap();
         let _ = Command::new("tmux")
             .args(["kill-session", "-t", &name])
             .status();
+        assert!(pane.contains("definitely-missing-cmd-xyz"), "{pane}");
+        assert!(has.success(), "session should outlive the failed harness");
     }
 
     fn prompt_with(harness: Option<&str>) -> Prompt {
@@ -1634,6 +2100,35 @@ mod tests {
             model: None,
             max_tokens: 4096,
         }
+    }
+
+    /// The key is the one field a stray `debug!(?target)` or a serialized config
+    /// must never carry.
+    #[test]
+    fn an_api_key_is_redacted_from_debug_and_serialize() {
+        let mut p = provider("anthropic");
+        p.api_key = "sk-FAKE-not-a-real-key".into();
+        let target = ApiTarget {
+            provider: p.clone(),
+            model: "m".into(),
+        };
+        for shown in [
+            format!("{p:?}"),
+            format!("{target:?}"),
+            format!("{target:#?}"),
+        ] {
+            assert!(!shown.contains("sk-FAKE"), "{shown}");
+            assert!(shown.contains("api_key: \"***\""), "{shown}");
+            assert!(shown.contains("anthropic"), "{shown}");
+        }
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(
+            !json.contains("sk-FAKE") && !json.contains("api_key"),
+            "{json}"
+        );
+
+        p.api_key.clear();
+        assert!(format!("{p:?}").contains("api_key: \"\""));
     }
 
     fn api_prompt(spec: &str) -> Prompt {

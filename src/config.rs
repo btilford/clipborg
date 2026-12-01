@@ -694,6 +694,8 @@ impl Config {
         // resolved inside `LlmConfig`. Hand it over once, here, so no caller has to remember
         // to consult both.
         config.llm.features = config.features.llm.clone();
+        // Same for the storage cap: a harness answer bigger than this could never be stored.
+        config.llm.max_output_bytes = config.storage.max_text_bytes;
         config.llm.validate()?;
         config.storage.validate()?;
         config.remote.validate()?;
@@ -1764,6 +1766,13 @@ mod tests {
         assert!(!cfg.llm.features.api);
         assert!(!cfg.llm.features.tmux);
         assert!(cfg.llm.features.enabled); // untouched flags keep their default
+    }
+
+    #[test]
+    fn load_hands_the_storage_cap_to_the_llm_config() {
+        let cfg =
+            load_files(&[("config.toml", Some("[storage]\nmax_text_bytes = 2000\n"))]).unwrap();
+        assert_eq!(cfg.llm.max_output_bytes, 2000);
     }
 
     // --- ${ENV} expansion -------------------------------------------------------------
