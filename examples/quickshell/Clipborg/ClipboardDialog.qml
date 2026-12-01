@@ -228,6 +228,12 @@ PanelWindow {
     property int llmIndex: 0
     property bool llmOpen: false
     property int llmForId: -1
+    // Bumped by every `inspect` a run starts and by every reopen of the list: a reply that
+    // arrives after the user moved on carries an old number and is dropped.
+    property int llmCheckSeq: 0
+    // An `inspect` for a run is in flight; Enter is ignored until it answers, so a double
+    // Enter can't start two runs.
+    property bool llmInspecting: false
     // Backend override sub-list (`h`), mirroring the TUI's `h` key: every harness
     // and every provider/model pair. `llmPending*`
     // holds the run the picker will fire once a harness is chosen.
@@ -1579,6 +1585,8 @@ PanelWindow {
     // ---- llm prompt sub-list (Ctrl+L) ----
     function openLlm(id) {
         llmForId = id;
+        llmCheckSeq += 1;
+        llmInspecting = false;
         sendReq({
             kind: "llm_prompts"
         }, {
@@ -1651,16 +1659,28 @@ PanelWindow {
     // daemon (`inspect`) first; a credential-shaped clip, or one that couldn't be checked,
     // gets the y-only confirm.
     function runLlm(promptId, label, mode, backend) {
+        if (root.llmInspecting)
+            return;
+        const id = root.llmForId;
         const p = root.llmPrompt(promptId);
         const locality = backend ? backend.locality : (p ? p.locality : undefined);
         if (locality === "local") {
-            root.startLlm(promptId, label, mode, backend);
+            root.startLlm(id, promptId, label, mode, backend);
             return;
         }
         const target = root.llmCue(p, backend);
+        root.llmCheckSeq += 1;
+        root.llmInspecting = true;
+        const token = root.llmCheckSeq;
         root.sendReq({
             kind: "inspect",
             cb: msg => {
+                if (token === root.llmCheckSeq)
+                    root.llmInspecting = false;
+                // Drop a reply that no longer belongs to what is on screen: a newer check
+                // or a reopen, another clip, or the list closed (Esc) while it was in flight.
+                if (token !== root.llmCheckSeq || id !== root.llmForId || !(root.llmOpen || root.llmBackendOpen))
+                    return;
                 let reason = "";
                 if (msg.error !== undefined)
                     reason = "couldn't be checked for secrets";
@@ -1670,6 +1690,7 @@ PanelWindow {
                     root.closeLlm();
                     root.closeLlmBackend();
                     root.llmConfirm = {
+                        id: id,
                         promptId: promptId,
                         label: label || promptId,
                         mode: mode || "",
@@ -1678,26 +1699,27 @@ PanelWindow {
                         target: target
                     };
                 } else {
-                    root.startLlm(promptId, label, mode, backend);
+                    root.startLlm(id, promptId, label, mode, backend);
                 }
             }
         }, {
             op: "inspect",
-            id: root.llmForId
+            id: id
         });
     }
     function llmConfirmKey(e) {
         const c = root.llmConfirm;
         root.llmConfirm = null;
         if (e.key === Qt.Key_Y && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)))
-            root.startLlm(c.promptId, c.label, c.mode, c.backend, c.target);
+            root.startLlm(c.id, c.promptId, c.label, c.mode, c.backend, c.target);
         else
             root.setStatus("not sent", false);
     }
     // Which request field the key goes in is the only thing `kind` is for: a harness id
     // and an `api` spec are different backends, and the daemon rejects a prompt that
     // names both. `cue` is passed when the prompt list is already gone (the confirm).
-    function startLlm(promptId, label, mode, backend, cue) {
+    // `id` is the clip that was checked, never re-read from `llmForId` here.
+    function startLlm(id, promptId, label, mode, backend, cue) {
         // Fired on the dedicated llmSocket, not `socket`: a run holds its connection
         // for the whole completion, which would stall list/get/actions if it shared
         // the main socket. That dedicated socket is also why there is no reqQueue
@@ -1709,7 +1731,7 @@ PanelWindow {
         // lives in the session, not on this socket).
         const req = {
             op: mode === "tmux" ? "llm" : "llm_stream",
-            id: root.llmForId,
+            id: id,
             prompt: promptId
         };
         if (mode)
