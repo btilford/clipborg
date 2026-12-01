@@ -1687,11 +1687,8 @@ fn run_app(
                     KeyCode::Char('d') | KeyCode::Enter => {
                         if !app.bulk.selected.is_empty() {
                             let ids: Vec<i64> = app.bulk.selected.iter().copied().collect();
-                            let n = ids.len();
-                            app.mode = Mode::ConfirmDelete {
-                                ids,
-                                label: format!("delete {n} selected entries?"),
-                            };
+                            let label = bulk_delete_label(ids.len());
+                            app.mode = Mode::ConfirmDelete { ids, label };
                         }
                     }
                     KeyCode::Char('D') => {
@@ -3837,6 +3834,13 @@ fn entries_count(n: usize) -> String {
     }
 }
 
+/// The bulk-delete confirm: `delete 1 selected entry?`, `delete 3 selected entries?` — the
+/// wording the Quickshell confirm uses.
+fn bulk_delete_label(n: usize) -> String {
+    let noun = if n == 1 { "entry" } else { "entries" };
+    format!("delete {n} selected {noun}?")
+}
+
 fn fmt_ts(ts: i64) -> String {
     crate::cli::age(ts) + " ago"
 }
@@ -4692,6 +4696,8 @@ mod tests {
         assert_eq!(entries_count(0), "0 entries");
         assert_eq!(entries_count(1), "1 entry");
         assert_eq!(entries_count(2), "2 entries");
+        assert_eq!(bulk_delete_label(1), "delete 1 selected entry?");
+        assert_eq!(bulk_delete_label(2), "delete 2 selected entries?");
         let s = preview_screen(three_line_clip(), 80, 24);
         assert!(s.contains("│ 1 entry (flat) "), "{s}");
     }
