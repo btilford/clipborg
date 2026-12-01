@@ -263,7 +263,8 @@ enum PreviewCache {
     /// Entry references a single file on disk (a `files`/`file-path` entry) whose content
     /// could not be read for preview — fall back to the plain path text.
     FileUnreadable(String),
-    Plain,
+    /// Any other text entry: its content line by line, unstyled.
+    Plain(Vec<Line<'static>>),
 }
 
 struct App {
@@ -561,7 +562,12 @@ impl App {
             }
             PreviewCache::Highlighted(lines)
         } else {
-            PreviewCache::Plain
+            let mut lines: Vec<Line<'static>> =
+                content.lines().map(|l| Line::from(l.to_string())).collect();
+            if truncated {
+                lines.push(truncated_notice(full_content.len()));
+            }
+            PreviewCache::Plain(lines)
         };
         self.preview = Some((id, cache));
         self.detail_scroll = 0;
@@ -807,42 +813,50 @@ pub fn run(conn: &Connection, config: &Config) -> Result<()> {
     }
 }
 
+impl App {
+    /// A fresh picker state from config. `image_preview` is a parameter because
+    /// `ImagePreview::new` queries the terminal, which only `run_app` may do.
+    fn new(config: &Config, image_preview: ImagePreview) -> App {
+        App {
+            entries: Vec::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            mode: Mode::Normal,
+            view: View::Flat,
+            tabs: config.tabs(),
+            tab: 0,
+            tree: TreeState::default(),
+            bulk: BulkDeleteState::default(),
+            filter: ListFilter {
+                limit: Some(500),
+                ..Default::default()
+            },
+            status: "? for help".into(),
+            status_error: false,
+            all_actions: config.all_actions(),
+            llm: config.llm.clone(),
+            features: config.features.clone(),
+            icons: IconMap::new(&config.tui.icons),
+            terminal: config.terminal.clone(),
+            focus: Pane::List,
+            detail_scroll: 0,
+            detail_view_height: 0,
+            detail_max_scroll: 0,
+            theme: Theme::load(&config.theme),
+            highlighter: Highlighter::load(),
+            image_preview,
+            brand_icon: None,
+            preview: None,
+        }
+    }
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     conn: &Connection,
     config: &Config,
 ) -> Result<Option<Vec<String>>> {
-    let mut app = App {
-        entries: Vec::new(),
-        rows: Vec::new(),
-        cursor: 0,
-        mode: Mode::Normal,
-        view: View::Flat,
-        tabs: config.tabs(),
-        tab: 0,
-        tree: TreeState::default(),
-        bulk: BulkDeleteState::default(),
-        filter: ListFilter {
-            limit: Some(500),
-            ..Default::default()
-        },
-        status: "? for help".into(),
-        status_error: false,
-        all_actions: config.all_actions(),
-        llm: config.llm.clone(),
-        features: config.features.clone(),
-        icons: IconMap::new(&config.tui.icons),
-        terminal: config.terminal.clone(),
-        focus: Pane::List,
-        detail_scroll: 0,
-        detail_view_height: 0,
-        detail_max_scroll: 0,
-        theme: Theme::load(&config.theme),
-        highlighter: Highlighter::load(),
-        image_preview: ImagePreview::new(),
-        brand_icon: None,
-        preview: None,
-    };
+    let mut app = App::new(config, ImagePreview::new());
     if config.tui.brand_icon {
         app.brand_icon = app.image_preview.brand_icon();
     }
@@ -3342,6 +3356,9 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         Some((pid, PreviewCache::Highlighted(highlighted))) if *pid == id => {
             lines.extend(highlighted.iter().cloned());
         }
+        Some((pid, PreviewCache::Plain(plain))) if *pid == id => {
+            lines.extend(plain.iter().cloned());
+        }
         Some((pid, PreviewCache::FileUnreadable(err))) if *pid == id => {
             lines.push(Line::styled(
                 format!("(cannot preview: {err})"),
@@ -4404,6 +4421,88 @@ mod tests {
         assert_eq!(percent_decode("%e2%82%ac"), "€");
         assert_eq!(percent_decode("/tmp/%E2%82%AC.txt"), "/tmp/€.txt");
         assert_eq!(percent_decode("a%ffb"), "a\u{fffd}b");
+    }
+
+    /// The whole TUI, drawn with one selected entry. Never queries the terminal: the image
+    /// picker is the half-block fallback.
+    fn preview_screen(e: Entry, w: u16, h: u16) -> String {
+        preview_screen_at(e, w, h, false)
+    }
+
+    /// `bottom` scrolls the detail pane to its end, where a truncation notice sits.
+    fn preview_screen_at(mut e: Entry, w: u16, h: u16, bottom: bool) -> String {
+        // Ages render relative to now; pin them so captures are stable.
+        let t = db::now() - 3600;
+        (e.created_at, e.modified_at, e.last_used_at) = (t, t, t);
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let mut app = App::new(&Config::default(), ImagePreview::with_picker(picker));
+        app.theme = plain_theme();
+        app.entries = vec![e];
+        app.rebuild_rows();
+        app.ensure_preview();
+        if bottom {
+            // `draw_detail` clamps this to the real bottom.
+            app.detail_scroll = u16::MAX;
+        }
+        screen(w, h, |f| draw(f, &mut app))
+    }
+
+    /// Fixture text only. Prints the screen so a run with `--nocapture` doubles as the
+    /// before/after capture for review.
+    fn three_line_clip() -> Entry {
+        let content = "Shopping list for the weekend\nfresh basil and two lemons\nremember the picnic blanket";
+        Entry {
+            id: 7,
+            kind: "text".into(),
+            category: "text".into(),
+            preview: "Shopping list for the weekend".into(),
+            content: Some(content.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plain_text_preview_shows_every_line() {
+        let screens: Vec<String> = [(80, 24), (160, 48)]
+            .into_iter()
+            .map(|(w, h)| {
+                let s = preview_screen(three_line_clip(), w, h);
+                println!("--- plain {w}x{h}\n{s}");
+                s
+            })
+            .collect();
+        for s in screens {
+            assert!(s.contains("fresh basil and two lemons"), "{s}");
+            assert!(s.contains("remember the picnic blanket"), "{s}");
+        }
+    }
+
+    #[test]
+    fn plain_text_preview_is_truncated_with_the_usual_notice() {
+        let line = "the quick brown fox jumps over the lazy dog\n";
+        let content = line.repeat(PREVIEW_MAX_BYTES / line.len() + 10);
+        let e = Entry {
+            id: 8,
+            kind: "text".into(),
+            category: "text".into(),
+            preview: "the quick brown fox".into(),
+            content: Some(content.clone()),
+            ..Default::default()
+        };
+        let (_, truncated) = truncate_for_preview(&content, PREVIEW_MAX_BYTES);
+        assert!(truncated);
+        let mut app = App::new(
+            &Config::default(),
+            ImagePreview::with_picker(ratatui_image::picker::Picker::halfblocks()),
+        );
+        app.entries = vec![e];
+        app.rebuild_rows();
+        app.ensure_preview();
+        let Some((_, PreviewCache::Plain(lines))) = &app.preview else {
+            panic!("not a plain preview");
+        };
+        let last = lines.last().unwrap().to_string();
+        assert_eq!(last, truncated_notice(content.len()).to_string());
     }
 
     /// Rows key on the `display_*` labels, so `h` (parent) and `zM` (top level) must too:
