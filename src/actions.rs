@@ -411,19 +411,21 @@ pub fn run(action: &Action, entry: &Entry, terminal: Option<&str>) -> Result<()>
             let text = args.join(" ");
             copyback::copy_text(&text)
         }
-        ActionMode::Exec => spawn_detached(&args, action.cwd.as_deref(), entry),
+        ActionMode::Exec => spawn_detached(&args, action.cwd.as_deref(), entry).map(drop),
         ActionMode::Terminal => {
             let terminal = terminal
                 .map(str::to_owned)
                 .unwrap_or_else(|| std::env::var("TERMINAL").unwrap_or_else(|_| "ghostty".into()));
             let mut full = vec![terminal, "-e".into()];
             full.extend(args);
-            spawn_detached(&full, action.cwd.as_deref(), entry)
+            spawn_detached(&full, action.cwd.as_deref(), entry).map(drop)
         }
     }
 }
 
-fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<()> {
+/// Spawn `args` in its own session and return its pid once it has survived a short grace
+/// window (or exited cleanly within it).
+fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<u32> {
     let Some((program, rest)) = args.split_first() else {
         bail!("action has an empty template");
     };
@@ -448,6 +450,7 @@ fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<(
         cmd.current_dir(expand_tilde(&render_one(cwd, entry)));
     }
     let mut child = cmd.spawn().with_context(|| format!("spawning {program}"))?;
+    let pid = child.id();
     // Fire-and-forget, but give it a ~300ms grace window: a handler that dies
     // immediately (bad path, terminal-only app with no terminal) gets reported
     // instead of silently doing nothing. Anything still running is fine.
@@ -457,10 +460,13 @@ fn spawn_detached(args: &[String], cwd: Option<&str>, entry: &Entry) -> Result<(
             if !status.success() {
                 bail!("{program} exited immediately with {status}");
             }
-            return Ok(());
+            return Ok(pid);
         }
     }
-    Ok(())
+    // Still running, and still our child: someone has to wait for it, or every launch
+    // that outlives the grace window (an editor, a viewer) stays a zombie in the daemon.
+    std::thread::spawn(move || child.wait());
+    Ok(pid)
 }
 
 #[cfg(test)]
@@ -633,6 +639,25 @@ mod tests {
         let t = std::time::Instant::now();
         run(&a, &e, None).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// A launch that outlives the grace window is still reaped when it exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_running_launch_is_reaped() {
+        let args: Vec<String> = ["sleep", "0.5"].map(String::from).into();
+        let pid = spawn_detached(&args, None, &entry("text", Some("x"))).unwrap();
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // gone from /proc entirely once reaped; a zombie would stay, in state Z
+        while std::path::Path::new(&stat).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pid {pid} not reaped: {}",
+                std::fs::read_to_string(&stat).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     #[test]
