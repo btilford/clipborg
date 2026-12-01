@@ -1,21 +1,21 @@
 //! Summon-on-hotkey as a toggle: running `clipborg-gui` while a popup is open closes it.
 //!
-//! The first instance binds `$XDG_RUNTIME_DIR/clipborg-gui.sock`; a second launch finds it,
-//! connects, says `toggle` and exits. No resident process: each summon is a fresh, short-lived
-//! window, so a hotkey bound to `clipborg-gui` behaves like the QuickShell
-//! `qs ipc call clipboard toggle`.
+//! The first instance binds `clipborg-gui.sock` beside the daemon's `clipborg.sock`
+//! (`$XDG_RUNTIME_DIR`, or the per-user fallback directory — see `clipborg_ipc::socket`); a
+//! second launch finds it, connects, says `toggle` and exits. No resident process: each
+//! summon is a fresh, short-lived window, so a hotkey bound to `clipborg-gui` behaves like
+//! the QuickShell `qs ipc call clipboard toggle`.
+//!
+//! Only our own user counts on either end: a launch won't toggle another user's listener,
+//! and the popup ignores a toggle from another user.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-
-pub fn socket_path() -> PathBuf {
-    clipborg_ipc::runtime_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("clipborg-gui.sock")
-}
+use clipborg_ipc::socket::{check_peer, ensure_socket_dir, is_trusted, our_uid, peer_uid};
 
 pub enum Launch {
     /// We are the popup. Each accepted connection is a toggle request: close.
@@ -36,24 +36,98 @@ impl Drop for Instance {
 }
 
 impl Instance {
-    /// Block until the next toggle request arrives. `None` when the listener fails.
+    /// Block until the next toggle request from our own user arrives. `None` when the
+    /// listener fails.
     pub fn wait_for_toggle(&self) -> Option<()> {
-        let (stream, _) = self.listener.accept().ok()?;
-        let mut line = String::new();
-        let _ = BufReader::new(stream).read_line(&mut line);
-        Some(())
+        let us = our_uid();
+        loop {
+            let (stream, _) = self.listener.accept().ok()?;
+            if !peer_uid(&stream).is_ok_and(|uid| is_trusted(uid, us)) {
+                tracing::warn!("ignored a toggle from another user");
+                continue;
+            }
+            let mut line = String::new();
+            let _ = BufReader::new(stream).read_line(&mut line);
+            return Some(());
+        }
     }
 }
 
 pub fn claim() -> Result<Launch> {
-    let path = socket_path();
-    if let Ok(mut s) = UnixStream::connect(&path) {
+    let dir = ensure_socket_dir().context("preparing the clipborg socket directory")?;
+    claim_at(&dir.join("clipborg-gui.sock"), our_uid())
+}
+
+fn claim_at(path: &Path, us: u32) -> Result<Launch> {
+    if let Ok(mut s) = UnixStream::connect(path) {
+        check_peer(&s, path, us)?;
         s.write_all(b"toggle\n")?;
         return Ok(Launch::Toggled);
     }
-    // Nobody answered: whatever is at the path is a stale socket from a crashed popup.
-    let _ = std::fs::remove_file(&path);
+    // Nobody answered: whatever is at the path is a stale socket from a crashed popup —
+    // ours to remove only if it is ours at all.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        anyhow::ensure!(
+            meta.uid() == us,
+            "{} is owned by uid {}, not you; refusing",
+            path.display(),
+            meta.uid()
+        );
+        let _ = std::fs::remove_file(path);
+    }
     let listener =
-        UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
-    Ok(Launch::Primary(Instance { listener, path }))
+        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    Ok(Launch::Primary(Instance {
+        listener,
+        path: path.to_path_buf(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Under `/tmp`, not the long worktree `target/` path: `sun_path` is 104–108 bytes.
+    fn scratch(tag: &str) -> PathBuf {
+        let d = Path::new("/tmp").join(format!("cb-inst-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_second_launch_toggles_the_first() {
+        let d = scratch("toggle");
+        let sock = d.join("gui.sock");
+        let Launch::Primary(first) = claim_at(&sock, our_uid()).unwrap() else {
+            panic!("first launch must be primary");
+        };
+        assert!(matches!(
+            claim_at(&sock, our_uid()).unwrap(),
+            Launch::Toggled
+        ));
+        assert!(first.wait_for_toggle().is_some());
+        drop(first);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another user's popup (simulated: we claim as a uid that isn't the listener's) is
+    /// neither toggled nor replaced.
+    #[test]
+    fn another_users_popup_is_left_alone() {
+        let d = scratch("foreign");
+        let sock = d.join("gui.sock");
+        let Launch::Primary(theirs) = claim_at(&sock, our_uid()).unwrap() else {
+            panic!("first launch must be primary");
+        };
+        let not_us = our_uid().wrapping_add(1);
+        let err = claim_at(&sock, not_us).err().unwrap();
+        assert!(err.is::<clipborg_ipc::socket::ForeignSocket>(), "{err:#}");
+        drop(theirs); // removes the socket file; leaves a dead one of "theirs" below
+        drop(UnixListener::bind(&sock).unwrap());
+        let err = claim_at(&sock, not_us).err().unwrap();
+        assert!(err.to_string().contains("not you; refusing"), "{err}");
+        assert!(sock.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
