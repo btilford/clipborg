@@ -463,6 +463,9 @@ PanelWindow {
     property var shellView: null
     // A launch waiting on the y-only confirm: {kind, cmd, target, reason}.
     property var shellPending: null
+    // An llm run held back by the credential confirm: {promptId, label, mode, backend,
+    // reason, target}. Only `y` sends it.
+    property var llmConfirm: null
     property string daemonTerminal: ""
     readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
 
@@ -1009,6 +1012,7 @@ PanelWindow {
         pendingG = false;
         closeSettings();
         shellPending = null;
+        llmConfirm = null;
         closeCmdline();
         statusMsg = "";
         // `:set` changes are for the dialog they were made in; reopening starts from the
@@ -1620,11 +1624,80 @@ PanelWindow {
         llmBackendOpen = false;
         llmBackendList = [];
     }
-    // `backend` is one row from `llm_backends` ({kind, key, label}), or null to let
-    // the prompt's own config decide. Which request field the key goes in is the
-    // only thing `kind` is for: a harness id and an `api` spec are different
-    // backends, and the daemon rejects a prompt that names both.
+    // Where a run goes, as the daemon reports it: "provider/model · remote", "… · local",
+    // or "harness <name>". `backend` is an `llm_backends` row (an override) or null for the
+    // prompt's own; "" when an older daemon sent no `backend`/`locality`.
+    function llmCue(p, backend) {
+        let target = "", locality = "";
+        if (backend) {
+            target = backend.kind === "harness" ? "harness " + backend.label : backend.key;
+            locality = backend.locality || "";
+        } else if (p) {
+            target = p.backend || "";
+            locality = p.locality || "";
+        }
+        if (!target)
+            return "";
+        return (locality && locality !== "harness") ? target + " · " + locality : target;
+    }
+    // Anything not known to be local (remote, a harness — which may call a remote API
+    // itself — or an older daemon that doesn't say) asks before a credential-shaped clip
+    // goes to it. Same rule as `clipborg::llm::send_needs_confirm`.
+    function llmPrompt(promptId) {
+        return root.llmList.find(x => x.id === promptId) || null;
+    }
+    // `backend` is one row from `llm_backends` ({kind, key, label, locality}), or null
+    // for the prompt's own backend. A run whose backend isn't known to be local asks the
+    // daemon (`inspect`) first; a credential-shaped clip, or one that couldn't be checked,
+    // gets the y-only confirm.
     function runLlm(promptId, label, mode, backend) {
+        const p = root.llmPrompt(promptId);
+        const locality = backend ? backend.locality : (p ? p.locality : undefined);
+        if (locality === "local") {
+            root.startLlm(promptId, label, mode, backend);
+            return;
+        }
+        const target = root.llmCue(p, backend);
+        root.sendReq({
+            kind: "inspect",
+            cb: msg => {
+                let reason = "";
+                if (msg.error !== undefined)
+                    reason = "couldn't be checked for secrets";
+                else if (msg.secret)
+                    reason = "looks like a credential (" + msg.secret + ")";
+                if (reason.length) {
+                    root.closeLlm();
+                    root.closeLlmBackend();
+                    root.llmConfirm = {
+                        promptId: promptId,
+                        label: label || promptId,
+                        mode: mode || "",
+                        backend: backend,
+                        reason: reason,
+                        target: target
+                    };
+                } else {
+                    root.startLlm(promptId, label, mode, backend);
+                }
+            }
+        }, {
+            op: "inspect",
+            id: root.llmForId
+        });
+    }
+    function llmConfirmKey(e) {
+        const c = root.llmConfirm;
+        root.llmConfirm = null;
+        if (e.key === Qt.Key_Y && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)))
+            root.startLlm(c.promptId, c.label, c.mode, c.backend, c.target);
+        else
+            root.setStatus("not sent", false);
+    }
+    // Which request field the key goes in is the only thing `kind` is for: a harness id
+    // and an `api` spec are different backends, and the daemon rejects a prompt that
+    // names both. `cue` is passed when the prompt list is already gone (the confirm).
+    function startLlm(promptId, label, mode, backend, cue) {
         // Fired on the dedicated llmSocket, not `socket`: a run holds its connection
         // for the whole completion, which would stall list/get/actions if it shared
         // the main socket. That dedicated socket is also why there is no reqQueue
@@ -1645,7 +1718,8 @@ PanelWindow {
             req.harness = backend.key;
         else if (backend && backend.kind === "api")
             req.api = backend.key;
-        root.llmRunLabel = (label || promptId) + (backend ? "  ·  " + backend.key : "") + (mode === "tmux" ? "  ·  tmux" : "");
+        const where = cue !== undefined ? cue : root.llmCue(root.llmPrompt(promptId), backend);
+        root.llmRunLabel = (label || promptId) + (where ? " — " + where : "") + (mode === "tmux" ? "  ·  tmux" : "");
         root.llmResultBody = "";
         root.llmResultEntryId = -1;
         root.llmResultCopied = false;
@@ -2061,6 +2135,11 @@ PanelWindow {
         root.statusMsg = "";
         if (root.shellPending) {
             root.shellConfirmKey(e);
+            e.accepted = true;
+            return;
+        }
+        if (root.llmConfirm) {
+            root.llmConfirmKey(e);
             e.accepted = true;
             return;
         }
@@ -3530,6 +3609,40 @@ PanelWindow {
         }
     }
 
+    // ---- y-only confirm before sending a credential-shaped clip off the machine ----
+    Rectangle {
+        id: llmConfirmPopup
+        visible: root.llmConfirm !== null
+        z: 13
+        anchors.centerIn: parent
+        width: 440
+        height: llmConfirmCol.implicitHeight + theme.pad * 2
+        radius: theme.radius
+        color: Qt.rgba(theme.bg.r, theme.bg.g, theme.bg.b, 0.97)
+        border.color: root.urgentColor
+        border.width: 1.5
+
+        Column {
+            id: llmConfirmCol
+            anchors.fill: parent
+            anchors.margins: theme.pad
+            spacing: 8
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: root.llmConfirm ? "This clip " + root.llmConfirm.reason + ". Send it to " + (root.llmConfirm.target || "its backend") + " (" + root.llmConfirm.label + ")?" : ""
+                color: theme.fg
+                font.family: theme.fontUi
+                font.pixelSize: theme.fontSize
+            }
+            DimMono {
+                theme: root.theme
+                width: parent.width
+                text: "y sends  ·  any other key cancels"
+            }
+        }
+    }
+
     // ---- settings panel ----
     Rectangle {
         id: settingsPanel
@@ -3791,7 +3904,8 @@ PanelWindow {
                         Text {
                             width: parent.width
                             elide: Text.ElideRight
-                            text: modelData.label
+                            // Where Enter sends the clip, so it is never a surprise.
+                            text: modelData.label + (!unavailable && root.llmCue(modelData, null) ? " — " + root.llmCue(modelData, null) : "")
                             // Greyed label so a misconfigured prompt reads as inactive.
                             color: unavailable ? theme.subtext : theme.fg
                             font.family: theme.fontUi
@@ -3872,7 +3986,8 @@ PanelWindow {
                         anchors.leftMargin: 8
                         // The kind prefix is what carries the hierarchy the flat
                         // list gives up: a harness, or a provider's model.
-                        text: (modelData.kind === "api" ? "API      " : "Harness  ") + modelData.label + (modelData.key === root.llmBackendDefault ? "  (default)" : "")
+                        // An api row also says whether it leaves the machine.
+                        text: (modelData.kind === "api" ? "API      " : "Harness  ") + modelData.label + (modelData.key === root.llmBackendDefault ? "  (default)" : "") + (modelData.kind === "api" && modelData.locality ? "  ·  " + modelData.locality : "")
                     }
                     MouseArea {
                         anchors.fill: parent
