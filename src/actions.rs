@@ -31,6 +31,10 @@ pub enum ActionMode {
     Exec,
     /// Render the template, run it inside the configured terminal
     /// (`terminal` in config, else `$TERMINAL`, else `ghostty`) with `-e`.
+    ///
+    /// The argv guarantee holds only for an emulator whose `-e` takes the rest of the argv
+    /// as the command (ghostty, kitty, alacritty, foot, xterm, ...). One whose `-e` takes a
+    /// single string (xfce4-terminal) re-splits it; the README says to wrap such a terminal.
     Terminal,
 }
 

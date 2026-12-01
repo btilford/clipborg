@@ -29,6 +29,10 @@
 # Does NOT affect `open`-mode actions: those go through xdg-open, which picks its own
 # terminal for Terminal=true desktop entries (mimeapps.list / xdg-terminals.list), so an
 # editor handler can still open in a different emulator than this.
+# Run as `<terminal> -e <argv...>`: -e must take the rest of the argv as the command, as in
+# ghostty, kitty, alacritty, foot, wezterm, xterm and konsole. An emulator whose -e takes a
+# single command *string* (xfce4-terminal, gnome-terminal's deprecated -e) breaks on any
+# argument with a space — point this at a wrapper script that execs it the right way.
 terminal = "ghostty"
 
 [storage]
