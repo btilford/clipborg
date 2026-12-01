@@ -1515,6 +1515,8 @@ fn run_app(
                     copyback::copy_text(buf)?;
                     *copied = true;
                     app.status = "llm: copied".into();
+                    // It replaced a failed run's error: not red any more.
+                    app.status_error = false;
                 }
                 KeyCode::Char('i') if stream.is_none() && !buf.is_empty() => {
                     if inserted.is_none() {
