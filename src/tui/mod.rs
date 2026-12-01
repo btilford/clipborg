@@ -195,8 +195,8 @@ enum Pane {
 
 #[derive(Default)]
 struct TreeState {
-    /// Collapsed node keys: `app_class` for an app node, `app_class\0window_title`
-    /// for a window node.
+    /// Collapsed node keys: `display_app_class` for an app node,
+    /// `display_app_class\0display_window_title` for a window node.
     collapsed: HashSet<String>,
 }
 
@@ -398,6 +398,22 @@ fn build_app_rows(entries: &[Entry], tree: &TreeState) -> Vec<Row> {
 
 fn window_key(app_class: &str, window_title: &str) -> String {
     format!("{app_class}\u{0}{window_title}")
+}
+
+/// Key of the header an entry's item row sits directly under (`h` jumps to it).
+fn parent_key(e: &Entry, grouping: Grouping) -> String {
+    match grouping {
+        Grouping::Host => host_key(&host_label(e)),
+        _ => window_key(&display_app_class(e), &display_window_title(e)),
+    }
+}
+
+/// Key of the top-level node an entry sits under (`zM` folds it).
+fn top_level_key(e: &Entry, grouping: Grouping) -> String {
+    match grouping {
+        Grouping::Host => host_key(&host_label(e)),
+        _ => display_app_class(e),
+    }
 }
 
 /// Fold keys for host groups live in the same `TreeState::collapsed` set as app/window keys,
@@ -693,10 +709,7 @@ impl App {
             Some(Row::Item(i)) => {
                 let e = &self.entries[*i];
                 // Jump to the header this item sits under, whichever kind that is.
-                let parent = match self.grouping() {
-                    Grouping::Host => host_key(&host_label(e)),
-                    _ => window_key(&e.app_class, &e.window_title),
-                };
+                let parent = parent_key(e, self.grouping());
                 if let Some(pos) = self.rows.iter().position(|r| {
                     matches!(r, Row::WindowHeader { key, .. } | Row::GroupHeader { key, .. } if *key == parent)
                 }) {
@@ -736,14 +749,12 @@ impl App {
     /// node is already hidden by `rebuild_rows`).
     fn collapse_all(&mut self) {
         self.tree.collapsed.clear();
-        let keys: Vec<String> = match self.grouping() {
-            Grouping::Host => self
-                .entries
-                .iter()
-                .map(|e| host_key(&host_label(e)))
-                .collect(),
-            _ => self.entries.iter().map(|e| e.app_class.clone()).collect(),
-        };
+        let grouping = self.grouping();
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .map(|e| top_level_key(e, grouping))
+            .collect();
         self.tree.collapsed.extend(keys);
         self.rebuild_rows();
     }
@@ -4393,5 +4404,58 @@ mod tests {
         assert_eq!(percent_decode("%e2%82%ac"), "€");
         assert_eq!(percent_decode("/tmp/%E2%82%AC.txt"), "/tmp/€.txt");
         assert_eq!(percent_decode("a%ffb"), "a\u{fffd}b");
+    }
+
+    /// Rows key on the `display_*` labels, so `h` (parent) and `zM` (top level) must too:
+    /// an nvim yank or an untitled window has empty raw fields and a non-empty label.
+    #[test]
+    fn fold_keys_match_the_headers_rows_are_built_with() {
+        let nvim = Entry {
+            id: 1,
+            source: "nvim".into(),
+            file_path: Some("/src/main.rs".into()),
+            ..Default::default()
+        };
+        let untitled = entry(2, "firefox", "");
+        let entries = vec![nvim, untitled];
+        let rows = build_rows(&entries, Grouping::AppWindow, &TreeState::default());
+        let header_keys: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::AppHeader { key, .. } | Row::WindowHeader { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        for e in &entries {
+            let parent = parent_key(e, Grouping::AppWindow);
+            assert!(
+                header_keys.contains(&parent.as_str()),
+                "{parent:?} not in {header_keys:?}"
+            );
+            let top = top_level_key(e, Grouping::AppWindow);
+            assert!(
+                header_keys.contains(&top.as_str()),
+                "{top:?} not in {header_keys:?}"
+            );
+        }
+
+        // zM with those keys actually folds both groups down to their app headers.
+        let collapsed = TreeState {
+            collapsed: entries
+                .iter()
+                .map(|e| top_level_key(e, Grouping::AppWindow))
+                .collect(),
+        };
+        let rows = build_rows(&entries, Grouping::AppWindow, &collapsed);
+        assert!(
+            rows.iter().all(|r| matches!(
+                r,
+                Row::AppHeader {
+                    collapsed: true,
+                    ..
+                }
+            )),
+            "not fully folded: {rows:?}"
+        );
     }
 }
