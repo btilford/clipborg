@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use crate::categorize;
 use crate::cli::unlink_images;
-use crate::config::Config;
+use crate::config::{CompiledFilters, Config};
 use crate::db::{self, NewEntry};
 
 #[derive(Debug, Default)]
@@ -38,15 +38,8 @@ pub fn insert_text(
     if content.len() > config.storage.max_text_bytes {
         bail!("content exceeds max_text_bytes");
     }
-    let filters = config.compiled_filters()?;
-    // Same gate as the clipboard path, and in the same order: the named reason beats the
-    // silent one.
-    if let Some(rule) = filters.secret_shape(&content) {
-        tracing::info!(rule, "skipping: content is a credential");
-        return Ok(Inserted::Skipped(rule));
-    }
-    if filters.blocks_content(&content) {
-        return Ok(Inserted::Skipped("filtered"));
+    if let Some(why) = refusal(&config.compiled_filters()?, &content) {
+        return Ok(Inserted::Skipped(why));
     }
     let entry = NewEntry {
         hash: blake3::hash(content.as_bytes()).to_hex().to_string(),
@@ -68,6 +61,20 @@ pub fn insert_text(
     };
     unlink_images(&crate::remote::prune(conn, config)?);
     Ok(Inserted::Stored(id))
+}
+
+/// Why `content` must not be stored, if it must not: a built-in credential rule id, or
+/// `"filtered"` for the user's own `content_regex`. Same gate as the clipboard path, and in
+/// the same order: the named reason beats the silent one. Only the rule id is logged.
+///
+/// Every write of text that didn't come off the clipboard goes through this: `insert`, the
+/// LLM's output, and an edit ([`crate::remote::edit_content`]).
+pub fn refusal(filters: &CompiledFilters, content: &str) -> Option<&'static str> {
+    if let Some(rule) = filters.secret_shape(content) {
+        tracing::info!(rule, "skipping: content is a credential");
+        return Some(rule);
+    }
+    filters.blocks_content(content).then_some("filtered")
 }
 
 /// The credential rule `content` matches, if any — always against the built-in patterns,
@@ -116,6 +123,45 @@ mod tests {
             insert_text(&conn, &cfg, "  \n".into(), meta()).unwrap(),
             Inserted::Skipped("empty")
         );
+    }
+
+    /// An edit is a write of new content and passes the same gate as a capture. It is
+    /// refused with an error — the entry keeps its old content — not silently dropped.
+    #[test]
+    fn an_edit_that_would_be_filtered_is_refused() {
+        let conn = mem();
+        let mut cfg = Config::default();
+        // insert_text prunes, and pruning sweeps `<image_dir>/remote`: never the real one
+        let scratch = std::env::temp_dir().join(format!("clipborg-edit-{}", std::process::id()));
+        cfg.storage.image_dir = Some(scratch.join("images"));
+        cfg.filters.content_regex = vec!["^forbidden".into()];
+        let Inserted::Stored(id) = insert_text(&conn, &cfg, "hello".into(), meta()).unwrap() else {
+            panic!("not stored")
+        };
+        let token = format!("glpat-{}", "x".repeat(20));
+        for (content, why) in [
+            (token.as_str(), "gitlab-pat"),
+            ("forbidden fruit", "filter"),
+        ] {
+            let err = crate::remote::edit_content(&conn, &cfg, id, content)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(why), "{err}");
+            assert!(
+                !err.contains(content),
+                "the error must not echo the content: {err}"
+            );
+            assert_eq!(
+                db::get(&conn, id).unwrap().content.as_deref(),
+                Some("hello")
+            );
+        }
+        crate::remote::edit_content(&conn, &cfg, id, "goodbye").unwrap();
+        assert_eq!(
+            db::get(&conn, id).unwrap().content.as_deref(),
+            Some("goodbye")
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
