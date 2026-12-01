@@ -1146,6 +1146,9 @@ pub fn run_harness(
                     bail!("llm harness timed out after {}s", timeout.as_secs());
                 }
             }
+            // Reaped already, so there is no group left that is safe to kill; the
+            // cancel still means nothing from this run may be stored or copied.
+            Some(_) if cancel.load(Ordering::Relaxed) => bail!("llm run cancelled"),
             Some((status, at)) if !out_open || at.elapsed() >= DRAIN_GRACE => break status,
             Some(_) => {}
         }
@@ -1167,6 +1170,10 @@ pub fn run_harness(
         }
     }
 
+    // The stderr wait above can take another grace period.
+    if cancel.load(Ordering::Relaxed) {
+        bail!("llm run cancelled");
+    }
     let err = String::from_utf8_lossy(&err);
     if !status.success() {
         bail!("llm harness exited with {status}: {}", excerpt(&err));
@@ -1770,6 +1777,28 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!marker.exists(), "the helper survived the cancel");
+    }
+
+    /// Ctrl-C right as a harness ends: it has exited, a backgrounded helper holds stdout
+    /// open, and the flag is set during the drain grace. The run is cancelled, not a
+    /// success that goes on to be stored and copied.
+    #[test]
+    fn cancel_during_the_drain_grace_cancels_the_run() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let err = run_harness(
+            &["sh".into(), "-c".into(), "(sleep 1) & echo answer".into()],
+            "x",
+            Duration::from_secs(30),
+            1 << 20,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
     }
 
     /// A harness to run on. Every test that resolves a backend needs one now: clipborg ships
