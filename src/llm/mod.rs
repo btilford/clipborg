@@ -95,7 +95,10 @@ pub enum ProviderKind {
 /// spawn. `api_key` is expected to be an `${ENV}` placeholder in config, expanded
 /// at load, so a live key never has to be written into a committed file. An unset
 /// variable expands to empty with a warning; `Provider::key` rejects that at use.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// The key is kept out of `Debug` (shown as `***`) and never serialized, so the
+/// first `debug!(?target)` or config dump can't leak it.
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub id: String,
@@ -104,6 +107,7 @@ pub struct Provider {
     /// which is what makes the common case three lines of config.
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(skip_serializing)]
     pub api_key: String,
     /// Model ids the user maintains. clipborg ships no model table of its own: a
     /// baked-in table would be stale within a release, and a wrong id is a clear
@@ -132,6 +136,32 @@ pub struct Provider {
     /// runaway completion, since an api run has no process to kill.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured so a new field can't be added without deciding how it shows.
+        let Provider {
+            id,
+            kind,
+            base_url,
+            api_key,
+            models,
+            discover,
+            model,
+            max_tokens,
+        } = self;
+        f.debug_struct("Provider")
+            .field("id", id)
+            .field("kind", kind)
+            .field("base_url", base_url)
+            .field("api_key", &if api_key.is_empty() { "" } else { "***" })
+            .field("models", models)
+            .field("discover", discover)
+            .field("model", model)
+            .field("max_tokens", max_tokens)
+            .finish()
+    }
 }
 
 fn default_max_tokens() -> u32 {
@@ -2020,6 +2050,35 @@ mod tests {
             model: None,
             max_tokens: 4096,
         }
+    }
+
+    /// The key is the one field a stray `debug!(?target)` or a serialized config
+    /// must never carry.
+    #[test]
+    fn an_api_key_is_redacted_from_debug_and_serialize() {
+        let mut p = provider("anthropic");
+        p.api_key = "sk-FAKE-not-a-real-key".into();
+        let target = ApiTarget {
+            provider: p.clone(),
+            model: "m".into(),
+        };
+        for shown in [
+            format!("{p:?}"),
+            format!("{target:?}"),
+            format!("{target:#?}"),
+        ] {
+            assert!(!shown.contains("sk-FAKE"), "{shown}");
+            assert!(shown.contains("api_key: \"***\""), "{shown}");
+            assert!(shown.contains("anthropic"), "{shown}");
+        }
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(
+            !json.contains("sk-FAKE") && !json.contains("api_key"),
+            "{json}"
+        );
+
+        p.api_key.clear();
+        assert!(format!("{p:?}").contains("api_key: \"\""));
     }
 
     fn api_prompt(spec: &str) -> Prompt {
