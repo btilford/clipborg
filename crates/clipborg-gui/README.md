@@ -522,6 +522,17 @@ A port of the QML dialog's (`src/popup/llm.rs`), on the same ops:
 - **Ctrl-L** asks `llm_prompts` for the selected clip. A prompt the daemon marks
   `available: false` is greyed with its `reason`; choosing it shows the reason in the result
   view rather than starting a run that can only fail.
+- **Where the clip goes.** Each prompt row reads `label — provider/model · remote`,
+  `… · local`, or `label — harness <name>`, from the daemon's optional `backend` and
+  `locality` fields; backend-picker rows carry `locality` too, and the result view's title
+  repeats the cue. `local` means the provider's `base_url` host is loopback; a harness may
+  call a remote API itself, so it is never called local. An older daemon sends neither
+  field: the rows show the bare label.
+- **Credential confirm.** Before a run whose backend isn't `local` (including an older
+  daemon that doesn't say), the popup asks the daemon (`inspect`) whether the clip matches a
+  credential pattern. If it does, or couldn't be checked, a confirm says
+  `This clip looks like a credential (<rule>). Send it to <backend>?` — only `y` sends; Enter
+  and every other key cancel, as with the shell confirm.
 - **Enter** (or a click) runs it with `llm_stream` on a **connection of its own**, so the list,
   preview and other requests never queue behind a run. Delta frames append as they arrive,
   errors append as `error: …`, and the one `done` frame sets the saved/copied state. The

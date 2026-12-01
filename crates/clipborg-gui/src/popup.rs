@@ -2267,6 +2267,9 @@ impl Popup {
                 if self.overlay == Overlay::LlmResult {
                     self.llm_discard();
                 }
+                if self.overlay == Overlay::LlmConfirm {
+                    self.llm_confirm_cancel();
+                }
                 self.overlay = Overlay::None;
                 self.bulk_confirm.clear();
                 self.app_confirm = None;
@@ -2384,6 +2387,7 @@ impl Popup {
             }
             // Ctrl-S saves the editor; Enter is a newline there.
             Overlay::LlmPrompts | Overlay::LlmBackends => self.llm_accept(cx),
+            Overlay::LlmConfirm => self.llm_confirm_accept(cx),
             // The result view's Enter is LlmCopyClose.
             Overlay::LlmResult | Overlay::Editor | Overlay::None => {}
         }
@@ -2436,7 +2440,7 @@ fn nonblank(v: &Option<String>) -> Option<String> {
     v.clone().filter(|s| !s.trim().is_empty())
 }
 
-fn call<T: DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
+pub(super) fn call<T: DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
     let mut c = Client::connect()?;
     c.set_timeout(Some(Duration::from_secs(5)))?;
     c.call(req)
@@ -3164,9 +3168,10 @@ impl Popup {
         }
         let inner: AnyElement = match self.overlay {
             Overlay::None | Overlay::Settings | Overlay::Editor => return None,
-            Overlay::LlmPrompts | Overlay::LlmBackends | Overlay::LlmResult => {
-                self.render_llm(t, cx)?
-            }
+            Overlay::LlmPrompts
+            | Overlay::LlmBackends
+            | Overlay::LlmResult
+            | Overlay::LlmConfirm => self.render_llm(t, cx)?,
             Overlay::ShellConfirm => {
                 let (what, reason) = self
                     .pending_shell
