@@ -2177,7 +2177,7 @@ mod tests {
         for url in [
             "https://api.anthropic.com",
             "https://api.openai.com/v1",
-            "http://192.168.1.10:11434/v1",
+            "http://192.168.1.1:11434/v1",
             "http://10.0.0.1/v1",
             "http://[::2]/v1",
             "http://localhost.example.com/v1",
