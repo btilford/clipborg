@@ -195,8 +195,8 @@ enum Pane {
 
 #[derive(Default)]
 struct TreeState {
-    /// Collapsed node keys: `app_class` for an app node, `app_class\0window_title`
-    /// for a window node.
+    /// Collapsed node keys: `display_app_class` for an app node,
+    /// `display_app_class\0display_window_title` for a window node.
     collapsed: HashSet<String>,
 }
 
@@ -263,7 +263,8 @@ enum PreviewCache {
     /// Entry references a single file on disk (a `files`/`file-path` entry) whose content
     /// could not be read for preview — fall back to the plain path text.
     FileUnreadable(String),
-    Plain,
+    /// Any other text entry: its content line by line, unstyled.
+    Plain(Vec<Line<'static>>),
 }
 
 struct App {
@@ -398,6 +399,22 @@ fn build_app_rows(entries: &[Entry], tree: &TreeState) -> Vec<Row> {
 
 fn window_key(app_class: &str, window_title: &str) -> String {
     format!("{app_class}\u{0}{window_title}")
+}
+
+/// Key of the header an entry's item row sits directly under (`h` jumps to it).
+fn parent_key(e: &Entry, grouping: Grouping) -> String {
+    match grouping {
+        Grouping::Host => host_key(&host_label(e)),
+        _ => window_key(&display_app_class(e), &display_window_title(e)),
+    }
+}
+
+/// Key of the top-level node an entry sits under (`zM` folds it).
+fn top_level_key(e: &Entry, grouping: Grouping) -> String {
+    match grouping {
+        Grouping::Host => host_key(&host_label(e)),
+        _ => display_app_class(e),
+    }
 }
 
 /// Fold keys for host groups live in the same `TreeState::collapsed` set as app/window keys,
@@ -545,7 +562,12 @@ impl App {
             }
             PreviewCache::Highlighted(lines)
         } else {
-            PreviewCache::Plain
+            let mut lines: Vec<Line<'static>> =
+                content.lines().map(|l| Line::from(l.to_string())).collect();
+            if truncated {
+                lines.push(truncated_notice(full_content.len()));
+            }
+            PreviewCache::Plain(lines)
         };
         self.preview = Some((id, cache));
         self.detail_scroll = 0;
@@ -554,7 +576,7 @@ impl App {
     /// Reads a resolved on-disk path (from a `files`/`file-path` clipboard entry) and
     /// renders it the same way a native text/image entry would — an image path gets
     /// `ratatui-image`, everything else gets read as text and highlighted by extension.
-    fn build_file_preview(&self, path: &PathBuf) -> PreviewCache {
+    fn build_file_preview(&self, path: &std::path::Path) -> PreviewCache {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -565,19 +587,19 @@ impl App {
                 None => PreviewCache::ImageFailed,
             };
         }
-        match std::fs::read_to_string(path) {
-            Ok(full) => {
-                let (content, truncated) = truncate_for_preview(&full, PREVIEW_MAX_BYTES);
+        match read_file_head(path, PREVIEW_MAX_BYTES) {
+            Ok((content, truncated, total)) => {
+                let total = usize::try_from(total).unwrap_or(usize::MAX);
                 if matches!(ext.as_deref(), Some("md" | "markdown")) {
-                    let mut text = owned_text(tui_markdown::from_str(content));
+                    let mut text = owned_text(tui_markdown::from_str(&content));
                     if truncated {
-                        text.lines.push(truncated_notice(full.len()));
+                        text.lines.push(truncated_notice(total));
                     }
                     PreviewCache::Markdown(text)
                 } else {
-                    let mut lines = self.highlighter.highlight(content, ext.as_deref());
+                    let mut lines = self.highlighter.highlight(&content, ext.as_deref());
                     if truncated {
-                        lines.push(truncated_notice(full.len()));
+                        lines.push(truncated_notice(total));
                     }
                     PreviewCache::Highlighted(lines)
                 }
@@ -693,10 +715,7 @@ impl App {
             Some(Row::Item(i)) => {
                 let e = &self.entries[*i];
                 // Jump to the header this item sits under, whichever kind that is.
-                let parent = match self.grouping() {
-                    Grouping::Host => host_key(&host_label(e)),
-                    _ => window_key(&e.app_class, &e.window_title),
-                };
+                let parent = parent_key(e, self.grouping());
                 if let Some(pos) = self.rows.iter().position(|r| {
                     matches!(r, Row::WindowHeader { key, .. } | Row::GroupHeader { key, .. } if *key == parent)
                 }) {
@@ -736,14 +755,12 @@ impl App {
     /// node is already hidden by `rebuild_rows`).
     fn collapse_all(&mut self) {
         self.tree.collapsed.clear();
-        let keys: Vec<String> = match self.grouping() {
-            Grouping::Host => self
-                .entries
-                .iter()
-                .map(|e| host_key(&host_label(e)))
-                .collect(),
-            _ => self.entries.iter().map(|e| e.app_class.clone()).collect(),
-        };
+        let grouping = self.grouping();
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .map(|e| top_level_key(e, grouping))
+            .collect();
         self.tree.collapsed.extend(keys);
         self.rebuild_rows();
     }
@@ -757,6 +774,68 @@ impl App {
     }
 }
 
+thread_local! {
+    /// Whether *this* thread has the terminal in raw mode + the alternate screen. Per
+    /// thread, because the panic hook is process-wide: a worker thread's panic (an image
+    /// decode, an llm stream) must not drop the terminal out from under a TUI that is
+    /// still running on the main thread.
+    static TUI_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Owns the TUI's hold on the terminal: raw mode, the alternate screen, a hidden cursor.
+/// Dropping it gives all three back, so every way out of the TUI restores the terminal —
+/// an early `?`, a normal quit, and (through the panic hook) a panic. `ratatui::init` is
+/// not used: its hook restores on a panic in *any* thread and knows nothing of
+/// `with_terminal_suspended`.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
+        install_panic_hook();
+        // Armed before the first change, so a failure part-way still undoes the rest.
+        TUI_ACTIVE.set(true);
+        let guard = TerminalGuard;
+        enable_raw_mode()?;
+        let mut stdout = std::io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+        Ok((guard, terminal))
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Best effort: leave raw mode and the alternate screen and show the cursor, if this
+/// thread holds the terminal. Errors are ignored — this runs from `Drop` and a panic hook,
+/// where there is nobody left to report them to.
+fn restore_terminal() {
+    if TUI_ACTIVE.replace(false) {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            std::io::stdout(),
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+    }
+}
+
+/// Restore the terminal before the panic message prints, then chain to the previous hook
+/// (so the message and any backtrace still appear, on the normal screen). Once per process.
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            prev(info);
+        }));
+    });
+}
+
 pub fn run(conn: &Connection, config: &Config) -> Result<()> {
     // Ask any `discover = true` provider for its models while the user is still
     // reading the list — the backend picker draws from the cache, so it must
@@ -766,17 +845,11 @@ pub fn run(conn: &Connection, config: &Config) -> Result<()> {
         std::thread::spawn(move || llm.refresh_discovered());
     }
 
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    let result = run_app(&mut terminal, conn, config);
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    let result = {
+        let (_guard, mut terminal) = TerminalGuard::enter()?;
+        run_app(&mut terminal, conn, config)
+        // `_guard` drops here: the terminal is restored before an exec or an error report.
+    };
 
     // Foreground llm mode: hand the (already-restored) terminal over to the
     // harness via exec-replace instead of spawning a child — inside a
@@ -796,42 +869,50 @@ pub fn run(conn: &Connection, config: &Config) -> Result<()> {
     }
 }
 
+impl App {
+    /// A fresh picker state from config. `image_preview` is a parameter because
+    /// `ImagePreview::new` queries the terminal, which only `run_app` may do.
+    fn new(config: &Config, image_preview: ImagePreview) -> App {
+        App {
+            entries: Vec::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            mode: Mode::Normal,
+            view: View::Flat,
+            tabs: config.tabs(),
+            tab: 0,
+            tree: TreeState::default(),
+            bulk: BulkDeleteState::default(),
+            filter: ListFilter {
+                limit: Some(500),
+                ..Default::default()
+            },
+            status: "? for help".into(),
+            status_error: false,
+            all_actions: config.all_actions(),
+            llm: config.llm.clone(),
+            features: config.features.clone(),
+            icons: IconMap::new(&config.tui.icons),
+            terminal: config.terminal.clone(),
+            focus: Pane::List,
+            detail_scroll: 0,
+            detail_view_height: 0,
+            detail_max_scroll: 0,
+            theme: Theme::load(&config.theme),
+            highlighter: Highlighter::load(),
+            image_preview,
+            brand_icon: None,
+            preview: None,
+        }
+    }
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     conn: &Connection,
     config: &Config,
 ) -> Result<Option<Vec<String>>> {
-    let mut app = App {
-        entries: Vec::new(),
-        rows: Vec::new(),
-        cursor: 0,
-        mode: Mode::Normal,
-        view: View::Flat,
-        tabs: config.tabs(),
-        tab: 0,
-        tree: TreeState::default(),
-        bulk: BulkDeleteState::default(),
-        filter: ListFilter {
-            limit: Some(500),
-            ..Default::default()
-        },
-        status: "? for help".into(),
-        status_error: false,
-        all_actions: config.all_actions(),
-        llm: config.llm.clone(),
-        features: config.features.clone(),
-        icons: IconMap::new(&config.tui.icons),
-        terminal: config.terminal.clone(),
-        focus: Pane::List,
-        detail_scroll: 0,
-        detail_view_height: 0,
-        detail_max_scroll: 0,
-        theme: Theme::load(&config.theme),
-        highlighter: Highlighter::load(),
-        image_preview: ImagePreview::new(),
-        brand_icon: None,
-        preview: None,
-    };
+    let mut app = App::new(config, ImagePreview::new());
     if config.tui.brand_icon {
         app.brand_icon = app.image_preview.brand_icon();
     }
@@ -1749,7 +1830,11 @@ fn with_terminal_suspended<T>(
 ) -> Result<T> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    // The editor owns the terminal now: a panic in `f` must not "restore" it out from
+    // under the editor. Re-armed before re-entering, so a failure part-way is undone.
+    TUI_ACTIVE.set(false);
     let out = f();
+    TUI_ACTIVE.set(true);
     enable_raw_mode()?;
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
     terminal.clear()?;
@@ -3331,6 +3416,9 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         Some((pid, PreviewCache::Highlighted(highlighted))) if *pid == id => {
             lines.extend(highlighted.iter().cloned());
         }
+        Some((pid, PreviewCache::Plain(plain))) if *pid == id => {
+            lines.extend(plain.iter().cloned());
+        }
         Some((pid, PreviewCache::FileUnreadable(err))) if *pid == id => {
             lines.push(Line::styled(
                 format!("(cannot preview: {err})"),
@@ -3536,17 +3624,24 @@ fn file_uri_to_path(s: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Decodes `%XX` escapes on bytes, never on `&str` slices: a `%` followed by a multi-byte
+/// char must not slice through it. Only two ASCII hex digits make an escape (`%+1` stays
+/// literal), and a decoded sequence that is not UTF-8 comes back lossy.
 fn percent_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex(h), hex(l))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -3574,6 +3669,37 @@ fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
         end -= 1;
     }
     (&s[..end], true)
+}
+
+/// Reads the head of a file for the preview: at most `cap` bytes of text, whether it was
+/// cut, and the file's real size. Reading only `cap + 1` bytes keeps a multi-GB log or a
+/// slow network mount from freezing the draw thread; the size comes from `metadata`.
+///
+/// A char split by the cap is dropped, not an error. Anything else that is not UTF-8 is
+/// the same error `read_to_string` gave, so a binary file still says it cannot preview.
+fn read_file_head(path: &std::path::Path, cap: usize) -> std::io::Result<(String, bool, u64)> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut buf = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut buf)?;
+    let truncated = buf.len() > cap;
+    // Some files (procfs) report a size of 0; never claim fewer bytes than were read.
+    let total = len.max(buf.len() as u64);
+    buf.truncate(cap);
+    let valid = match std::str::from_utf8(&buf) {
+        Ok(_) => buf.len(),
+        Err(e) if truncated && e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ));
+        }
+    };
+    buf.truncate(valid);
+    let text = String::from_utf8(buf).expect("validated above");
+    Ok((text, truncated, total))
 }
 
 fn truncated_notice(total_bytes: usize) -> Line<'static> {
@@ -4360,5 +4486,264 @@ mod tests {
         let mut mode = llm_run(rx);
         tx.send(Delta::Done).unwrap();
         assert_eq!(drain_llm_run(&mut mode), RunEnd::Empty);
+    }
+
+    /// A `%` followed by a multi-byte char used to byte-slice through it and panic, which
+    /// (the newest entry being selected at start) crashed every launch.
+    #[test]
+    fn percent_decode_never_slices_through_a_multibyte_char() {
+        assert_eq!(percent_decode("/tmp/%aé"), "/tmp/%aé");
+        assert_eq!(percent_decode("%é1"), "%é1");
+        assert_eq!(percent_decode("é%"), "é%");
+    }
+
+    #[test]
+    fn percent_decode_takes_only_two_ascii_hex_digits() {
+        // `from_str_radix` accepts a sign, so `%+1` used to decode to `\x01`.
+        assert_eq!(percent_decode("%+1"), "%+1");
+        assert_eq!(percent_decode("%-1"), "%-1");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("a%"), "a%");
+        assert_eq!(percent_decode("%20x%2F"), " x/");
+    }
+
+    #[test]
+    fn percent_decode_reassembles_utf8_and_is_lossy_on_garbage() {
+        assert_eq!(percent_decode("%e2%82%ac"), "€");
+        assert_eq!(percent_decode("/tmp/%E2%82%AC.txt"), "/tmp/€.txt");
+        assert_eq!(percent_decode("a%ffb"), "a\u{fffd}b");
+    }
+
+    /// The whole TUI, drawn with one selected entry. Never queries the terminal: the image
+    /// picker is the half-block fallback.
+    fn preview_screen(e: Entry, w: u16, h: u16) -> String {
+        preview_screen_at(e, w, h, false)
+    }
+
+    /// `bottom` scrolls the detail pane to its end, where a truncation notice sits.
+    fn preview_screen_at(mut e: Entry, w: u16, h: u16, bottom: bool) -> String {
+        // Ages render relative to now; pin them so captures are stable.
+        let t = db::now() - 3600;
+        (e.created_at, e.modified_at, e.last_used_at) = (t, t, t);
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let mut app = App::new(&Config::default(), ImagePreview::with_picker(picker));
+        app.theme = plain_theme();
+        app.entries = vec![e];
+        app.rebuild_rows();
+        app.ensure_preview();
+        if bottom {
+            // `draw_detail` clamps this to the real bottom.
+            app.detail_scroll = u16::MAX;
+        }
+        screen(w, h, |f| draw(f, &mut app))
+    }
+
+    /// A text file a little over the preview cap, as a copied `file-path` entry.
+    #[test]
+    fn file_preview_over_the_cap_shows_the_head_and_the_real_size() {
+        let path =
+            std::env::temp_dir().join(format!("clipborg-preview-test-{}.log", std::process::id()));
+        let line = "12:00:01 worker-3 processed batch 42 of the nightly import\n";
+        let body = line.repeat(PREVIEW_MAX_BYTES / line.len() + 50);
+        std::fs::write(&path, &body).unwrap();
+        let e = Entry {
+            id: 9,
+            kind: "text".into(),
+            category: "file-path".into(),
+            preview: path.to_string_lossy().into_owned(),
+            content: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let size = humanize_bytes(body.len());
+        for (w, h) in [(80, 24), (160, 48)] {
+            let s = preview_screen_at(e.clone(), w, h, true);
+            println!("--- file {w}x{h}\n{s}");
+            assert!(s.contains("… preview truncated ("), "{s}");
+            assert!(s.contains(&size), "{size} missing:\n{s}");
+            assert!(s.contains("nightly import"), "{s}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn scratch(tag: &str, body: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "clipborg-head-test-{tag}-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn file_head_reads_at_most_the_cap_and_reports_the_real_size() {
+        let path = scratch("big", &b"0123456789".repeat(10));
+        let (text, truncated, total) = read_file_head(&path, 25).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text, "0123456789012345678901234");
+        assert!(truncated);
+        assert_eq!(total, 100);
+
+        let path = scratch("small", b"short\nfile\n");
+        let (text, truncated, total) = read_file_head(&path, 25).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            (text.as_str(), truncated, total),
+            ("short\nfile\n", false, 11)
+        );
+    }
+
+    /// The cap can land inside a multi-byte char: that is a cut, not a binary file.
+    #[test]
+    fn file_head_cut_mid_char_drops_the_partial_char() {
+        let path = scratch("mid", "ab€€€".as_bytes());
+        let (text, truncated, total) = read_file_head(&path, 4).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((text.as_str(), truncated, total), ("ab", true, 11));
+    }
+
+    /// A binary file stays "cannot preview", as it was with `read_to_string`.
+    #[test]
+    fn file_head_of_a_binary_file_is_an_error() {
+        let path = scratch("bin", &[0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x00, 0x80]);
+        let err = read_file_head(&path, 1000).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.to_string(), "stream did not contain valid UTF-8");
+    }
+
+    /// Fixture text only. Prints the screen so a run with `--nocapture` doubles as the
+    /// before/after capture for review.
+    fn three_line_clip() -> Entry {
+        let content = "Shopping list for the weekend\nfresh basil and two lemons\nremember the picnic blanket";
+        Entry {
+            id: 7,
+            kind: "text".into(),
+            category: "text".into(),
+            preview: "Shopping list for the weekend".into(),
+            content: Some(content.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plain_text_preview_shows_every_line() {
+        let screens: Vec<String> = [(80, 24), (160, 48)]
+            .into_iter()
+            .map(|(w, h)| {
+                let s = preview_screen(three_line_clip(), w, h);
+                println!("--- plain {w}x{h}\n{s}");
+                s
+            })
+            .collect();
+        for s in screens {
+            assert!(s.contains("fresh basil and two lemons"), "{s}");
+            assert!(s.contains("remember the picnic blanket"), "{s}");
+        }
+    }
+
+    #[test]
+    fn plain_text_preview_is_truncated_with_the_usual_notice() {
+        let line = "the quick brown fox jumps over the lazy dog\n";
+        let content = line.repeat(PREVIEW_MAX_BYTES / line.len() + 10);
+        let e = Entry {
+            id: 8,
+            kind: "text".into(),
+            category: "text".into(),
+            preview: "the quick brown fox".into(),
+            content: Some(content.clone()),
+            ..Default::default()
+        };
+        let (_, truncated) = truncate_for_preview(&content, PREVIEW_MAX_BYTES);
+        assert!(truncated);
+        let mut app = App::new(
+            &Config::default(),
+            ImagePreview::with_picker(ratatui_image::picker::Picker::halfblocks()),
+        );
+        app.entries = vec![e];
+        app.rebuild_rows();
+        app.ensure_preview();
+        let Some((_, PreviewCache::Plain(lines))) = &app.preview else {
+            panic!("not a plain preview");
+        };
+        let last = lines.last().unwrap().to_string();
+        assert_eq!(last, truncated_notice(content.len()).to_string());
+    }
+
+    /// The panic hook is process-wide but the terminal belongs to the TUI thread: a worker
+    /// panicking (image decode, llm stream) must not restore it under a live TUI. Never
+    /// touches the real terminal — the flag is only ever cleared by other threads here.
+    #[test]
+    fn terminal_restore_is_scoped_to_the_tui_thread() {
+        install_panic_hook();
+        TUI_ACTIVE.set(true);
+        let worker = std::thread::spawn(|| panic!("worker thread panics (expected)"));
+        assert!(worker.join().is_err());
+        assert!(
+            TUI_ACTIVE.get(),
+            "a worker's panic restored the TUI thread's terminal"
+        );
+        std::thread::spawn(|| {
+            restore_terminal();
+            assert!(!TUI_ACTIVE.get());
+        })
+        .join()
+        .unwrap();
+        assert!(
+            TUI_ACTIVE.get(),
+            "another thread's restore disarmed this one"
+        );
+        TUI_ACTIVE.set(false);
+    }
+
+    /// Rows key on the `display_*` labels, so `h` (parent) and `zM` (top level) must too:
+    /// an nvim yank or an untitled window has empty raw fields and a non-empty label.
+    #[test]
+    fn fold_keys_match_the_headers_rows_are_built_with() {
+        let nvim = Entry {
+            id: 1,
+            source: "nvim".into(),
+            file_path: Some("/src/main.rs".into()),
+            ..Default::default()
+        };
+        let untitled = entry(2, "firefox", "");
+        let entries = vec![nvim, untitled];
+        let rows = build_rows(&entries, Grouping::AppWindow, &TreeState::default());
+        let header_keys: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::AppHeader { key, .. } | Row::WindowHeader { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        for e in &entries {
+            let parent = parent_key(e, Grouping::AppWindow);
+            assert!(
+                header_keys.contains(&parent.as_str()),
+                "{parent:?} not in {header_keys:?}"
+            );
+            let top = top_level_key(e, Grouping::AppWindow);
+            assert!(
+                header_keys.contains(&top.as_str()),
+                "{top:?} not in {header_keys:?}"
+            );
+        }
+
+        // zM with those keys actually folds both groups down to their app headers.
+        let collapsed = TreeState {
+            collapsed: entries
+                .iter()
+                .map(|e| top_level_key(e, Grouping::AppWindow))
+                .collect(),
+        };
+        let rows = build_rows(&entries, Grouping::AppWindow, &collapsed);
+        assert!(
+            rows.iter().all(|r| matches!(
+                r,
+                Row::AppHeader {
+                    collapsed: true,
+                    ..
+                }
+            )),
+            "not fully folded: {rows:?}"
+        );
     }
 }

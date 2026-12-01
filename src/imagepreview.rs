@@ -54,7 +54,11 @@ impl ImagePreview {
     /// events — callers must construct this after `EnterAlternateScreen`, before the event
     /// loop starts.
     pub fn new() -> Self {
-        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+        Self::with_picker(Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks()))
+    }
+
+    /// Like `new`, with a given picker instead of one queried from the terminal (tests).
+    pub fn with_picker(picker: Picker) -> Self {
         let (req_tx, req_rx) = channel::<Request>();
         let (res_tx, res_rx) = channel::<Response>();
         std::thread::spawn(move || {

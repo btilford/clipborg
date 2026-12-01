@@ -4,18 +4,32 @@ use anyhow::{Result, bail};
 /// edited content. Caller is responsible for terminal state around this call.
 pub fn edit_in_editor(current: &str) -> Result<String> {
     let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+    edit_with(&editor, current)
+}
+
+fn edit_with(editor: &str, current: &str) -> Result<String> {
     let tmp = new_scratch_file(current)?;
     let status = std::process::Command::new("sh")
         .arg("-c")
-        .arg(format!("{editor} {}", shell_quote(&tmp.to_string_lossy())))
+        .arg(format!(
+            "{editor} {}",
+            shell_quote(&tmp.0.to_string_lossy())
+        ))
         .status()?;
-    let result = if status.success() {
-        Ok(std::fs::read_to_string(&tmp)?)
-    } else {
-        bail!("editor exited with {status}")
-    };
-    let _ = std::fs::remove_file(&tmp);
-    result
+    if !status.success() {
+        bail!("editor exited with {status}");
+    }
+    Ok(std::fs::read_to_string(&tmp.0)?)
+}
+
+/// The scratch file holding the content being edited — clipboard content, so it is removed
+/// on every way out of an edit (`:cq`, a failed read-back, a failed spawn), not just success.
+struct ScratchFile(std::path::PathBuf);
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Create a fresh `0600` scratch file in the temp dir holding `contents`.
@@ -29,7 +43,7 @@ pub fn edit_in_editor(current: &str) -> Result<String> {
 ///   content or have clipborg write through into a file of their choosing. `O_EXCL` makes
 ///   an already-occupied name an error instead. The counter is there so a genuine
 ///   leftover from a crashed run does not wedge editing until someone clears /tmp.
-fn new_scratch_file(contents: &str) -> Result<std::path::PathBuf> {
+fn new_scratch_file(contents: &str) -> Result<ScratchFile> {
     use std::io::Write;
 
     let dir = std::env::temp_dir();
@@ -41,8 +55,9 @@ fn new_scratch_file(contents: &str) -> Result<std::path::PathBuf> {
         ));
         match crate::secure_fs::create_new_private(&path) {
             Ok(mut f) => {
+                let file = ScratchFile(path);
                 f.write_all(contents.as_bytes())?;
-                return Ok(path);
+                return Ok(file);
             }
             Err(_) => continue,
         }
@@ -67,4 +82,60 @@ pub fn open_in_editor(path: &str) -> Result<()> {
 
 pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An "editor" that records the scratch path it was handed (in `marker`), then runs
+    /// `then`. Records rather than globbing the temp dir, so parallel tests can't race.
+    fn recording_editor(marker: &std::path::Path, then: &str) -> String {
+        format!(
+            "f() {{ printf %s \"$1\" > {}; {then}; }}; f",
+            shell_quote(&marker.to_string_lossy())
+        )
+    }
+
+    fn marker(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "clipborg-edit-test-{tag}-{}.marker",
+            std::process::id()
+        ))
+    }
+
+    fn scratch_path(marker: &std::path::Path) -> std::path::PathBuf {
+        let p = std::fs::read_to_string(marker).expect("editor never ran");
+        let _ = std::fs::remove_file(marker);
+        std::path::PathBuf::from(p)
+    }
+
+    #[test]
+    fn a_failed_editor_still_removes_the_scratch_file() {
+        let m = marker("fail");
+        let err = edit_with(&recording_editor(&m, "exit 1"), "secret").unwrap_err();
+        assert!(err.to_string().contains("editor exited"), "{err:#}");
+        let scratch = scratch_path(&m);
+        assert!(!scratch.exists(), "left behind: {}", scratch.display());
+    }
+
+    #[test]
+    fn an_unreadable_result_still_removes_the_scratch_file() {
+        // The editor exits 0 but swaps the file for a link to a directory, so the read-back
+        // fails (EISDIR) — even as root, which `chmod 000` would not stop.
+        let m = marker("unreadable");
+        let editor = recording_editor(&m, "rm -f \"$1\"; ln -s / \"$1\"");
+        assert!(edit_with(&editor, "secret").is_err());
+        let scratch = scratch_path(&m);
+        assert!(!scratch.exists(), "left behind: {}", scratch.display());
+    }
+
+    #[test]
+    fn a_successful_edit_returns_the_content_and_removes_the_scratch_file() {
+        let m = marker("ok");
+        let editor = recording_editor(&m, "printf edited > \"$1\"");
+        assert_eq!(edit_with(&editor, "secret").unwrap(), "edited");
+        let scratch = scratch_path(&m);
+        assert!(!scratch.exists(), "left behind: {}", scratch.display());
+    }
 }
