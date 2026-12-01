@@ -89,10 +89,15 @@ import tomllib
 import urllib.request
 
 # Pinned rather than `master`: this table is a security control, so it should change when
-# someone runs this script and reads the diff, not when upstream merges a PR.
+# someone runs this script and reads the diff, not when upstream merges a PR. And pinned to
+# the commit, not the tag: a tag is a pointer upstream can move, a commit SHA names exactly
+# the file that was reviewed. The tag stays for display (the generated header names it).
+# Bump both together: `git ls-remote https://github.com/betterleaks/betterleaks 'refs/tags/<tag>^{}'`
+# (or without `^{}` for a lightweight tag) gives the commit.
 DEFAULT_TAG = "v1.10.1"
+DEFAULT_COMMIT = "39d5bdcf34db54e944facac5cf6e8b03db5e2b99"
 CONFIG_URL = (
-    "https://raw.githubusercontent.com/betterleaks/betterleaks/{tag}/config/betterleaks.toml"
+    "https://raw.githubusercontent.com/betterleaks/betterleaks/{ref}/config/betterleaks.toml"
 )
 OUT = pathlib.Path(__file__).resolve().parent.parent / "src" / "secrets_generated.rs"
 
@@ -345,8 +350,11 @@ def relax_big_repeats(pattern: str) -> str:
 
 
 def fetch_rules(tag: str) -> dict[str, tuple[str, list[str]]]:
-    url = CONFIG_URL.format(tag=tag)
-    print(f"fetching {url}", file=sys.stderr)
+    # The pinned tag is fetched by its commit; any other --tag is fetched by name, unpinned,
+    # which is fine for trying a release out and the reason to pin it before committing.
+    ref = DEFAULT_COMMIT if tag == DEFAULT_TAG else tag
+    url = CONFIG_URL.format(ref=ref)
+    print(f"fetching {url}" + ("" if ref != tag else " (unpinned tag)"), file=sys.stderr)
     with urllib.request.urlopen(url, timeout=120) as r:
         config = tomllib.loads(r.read().decode())
 

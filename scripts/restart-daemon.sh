@@ -23,23 +23,30 @@ set -euo pipefail
 }
 
 bin="${CLIPBORG_BIN:-$(command -v clipborg || echo "$HOME/.cargo/bin/clipborg")}"
-[ -x "$bin" ] || { echo "clipborg not found (set CLIPBORG_BIN)"; exit 1; }
+[ -x "$bin" ] || { echo "clipborg not found (set CLIPBORG_BIN)" >&2; exit 1; }
 
 log="${CLIPBORG_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/clipborg/daemon.log}"
 mkdir -p "$(dirname "$log")"
 
 # Match the daemon, not this script or an editor. pgrep -f matches the full cmdline;
-# -x would not, since the cmdline is "clipborg daemon".
-pids=$(pgrep -f 'clipborg daemon' || true)
+# -x would not, since the cmdline is "clipborg daemon". Only this user's processes
+# (another user's daemon is theirs to restart, and kill would fail on it anyway), and
+# anchored: the binary name starts the cmdline or follows a `/`, and `daemon` ends it,
+# so `nvim clipborg daemon.md` or `grep 'clipborg daemon'` never matches.
+daemon_pids() {
+    pgrep -u "$(id -u)" -f '(^|/)clipborg daemon$'
+}
+
+pids=$(daemon_pids || true)
 if [ -n "$pids" ]; then
     echo "stopping: $pids"
     # shellcheck disable=SC2086
     kill $pids 2>/dev/null || true
     for _ in $(seq 1 25); do
-        pgrep -f 'clipborg daemon' >/dev/null || break
+        daemon_pids >/dev/null || break
         sleep 0.2
     done
-    remaining=$(pgrep -f 'clipborg daemon' || true)
+    remaining=$(daemon_pids || true)
     if [ -n "$remaining" ]; then
         echo "force killing: $remaining"
         # shellcheck disable=SC2086
@@ -53,10 +60,10 @@ disown || true
 
 # Confirm it came up (config errors exit immediately).
 sleep 1
-if pid=$(pgrep -f 'clipborg daemon'); then
+if pid=$(daemon_pids); then
     echo "started: $pid  (log: $log)"
 else
-    echo "daemon failed to start — last log lines:"
-    tail -n 20 "$log" || true
+    echo "daemon failed to start — last log lines:" >&2
+    tail -n 20 "$log" >&2 || true
     exit 1
 fi

@@ -5,8 +5,8 @@
 # the Mac is reserved for the questions a compiler can't answer. This is what keeps that honest:
 # a stray `use` in ipc.rs or a wrong AppKit signature fails here, not on a borrowed laptop.
 #
-# Why it isn't just `cargo check --target aarch64-apple-darwin`: three dependencies build C in a
-# build script (libsqlite3-sys, blake3, onig_sys — and ring, via ureq's TLS), and the system cc
+# Why it isn't just `cargo check --target aarch64-apple-darwin`: four dependencies build C in a
+# build script (libsqlite3-sys, blake3, onig_sys, and ring via ureq's TLS), and the system cc
 # cannot target Darwin. zig can: it ships macOS libc headers and cross-compiles C with no Apple
 # SDK. `cc-rs` then hands zig its own `--target=arm64-apple-macosx`, which zig rejects
 # ("unknown architecture: 'arm64'"), so the CC has to be a wrapper that spells the target the way

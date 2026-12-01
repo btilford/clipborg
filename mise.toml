@@ -10,8 +10,12 @@
 # betterleaks — gitleaks successor, same author, MIT. Reads .betterleaks.toml,
 # .gitleaksignore and the gitleaks:allow pragma unchanged. Replaced gitleaks
 # 2026-08-24.
-betterleaks = "latest"
-hk = "latest" # git hooks; replaced lefthook 2026-08-24
+#
+# Exact versions, never "latest": the point of this file is that the dev box runs what CI
+# runs. betterleaks matches the image digest .gitlab-ci.yml and security.yml pin (v1.8.1);
+# hk matches the schema hk.pkl amends (2.8.0). Bump each together with its counterpart.
+betterleaks = "1.8.1"
+hk = "2.8.0" # git hooks; replaced lefthook 2026-08-24
 
 [tasks.hooks]
 description = "Install git hooks (hk) into this clone"

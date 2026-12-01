@@ -286,7 +286,7 @@ impl Remote {
 /// Turning a feature off is **subtractive, not an error**. The config that mentions a disabled
 /// feature still loads, and `validate` skips the checks that only matter when it's on. That is
 /// what lets one committed base config describe every machine while the local layer switches
-/// off whatever *this* machine lacks — see `PLAN-config-features.md`.
+/// off whatever *this* machine lacks.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Features {

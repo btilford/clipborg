@@ -2,7 +2,9 @@
 #
 # Copy to ~/.config/clipborg/config.toml and edit. EVERY key clipborg reads appears
 # here, set to its default unless noted; delete anything you don't want to override.
-# There is no config file by default — clipborg runs on the values below as-is.
+# There is no config file by default — clipborg then runs on those defaults. Not a default:
+# `[llm] default_harness` and the [[llm.harnesses]] blocks, which are examples of what
+# `clipborg init` writes; with no config, no harness is configured.
 #
 # `config_is_complete` in src/config.rs fails the build if a key exists in the code but
 # not in this file, so this stays exhaustive. Unknown keys are a hard parse error
@@ -277,9 +279,10 @@ cwd = "~"                    # working dir for the spawn; unset = clipborg's cwd
 
 # ── LLM prompts (Ctrl+L) ──────────────────────────────────────────────────────────────
 [llm]
-default_harness = "claude"   # harness used when a prompt doesn't pin one.
-                             # Unset = the first [[llm.harnesses]] below, so with only one
-                             # configured there is no need to name it twice.
+default_harness = "claude"   # harness used when a prompt doesn't pin one. Not a default
+                             # (none is built in). Unset = the first [[llm.harnesses]]
+                             # below, so with only one configured there is no need to
+                             # name it twice.
 copy_result = true           # copy the harness output to the clipboard
 insert_result = false        # also store it as a new entry. Off by default: capture-mode
                              # output is shown in a result dialog to review first (`i`
