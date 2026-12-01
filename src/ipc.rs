@@ -4,6 +4,10 @@
 //! push feed. Lets a UI (quickshell) avoid spawning a `clipborg` process per
 //! query and avoid polling for new captures.
 //!
+//! The socket is mode 0600 and every connection's peer uid is checked against the
+//! daemon's own: only the user who runs the daemon can talk to it, even when there is no
+//! private `$XDG_RUNTIME_DIR` and the socket sits in the shared temp dir.
+//!
 //! Each request opens its own short-lived `rusqlite::Connection` (WAL +
 //! busy_timeout already make concurrent opens safe — this mirrors how the
 //! CLI already talks to the db, just without the process-spawn cost). Not a
@@ -95,14 +99,77 @@ pub fn bind_at(path: &Path) -> Result<UnixListener> {
     let _ = std::fs::remove_file(path); // a stale socket from a crashed daemon
     let listener = UnixListener::bind(path)
         .with_context(|| format!("binding ipc socket at {}", path.display()))?;
+    // Not left to the umask or to `$XDG_RUNTIME_DIR` being 0700: without a runtime dir the
+    // socket lives in the shared temp dir. `serve` also checks every peer's uid, which covers
+    // the instant between bind and chmod.
+    crate::secure_fs::tighten_file(path)?;
     debug!(path = %path.display(), "ipc socket listening");
     Ok(listener)
+}
+
+/// The uid of the process at the other end of `stream`.
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are live, correctly sized out-parameters for SO_PEERCRED.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+/// The uid of the process at the other end of `stream`.
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: `uid` and `gid` are live out-parameters.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+/// Only this daemon's own user may talk to it: the socket serves the whole clipboard
+/// history and runs actions.
+fn peer_is_us(stream: &UnixStream) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let us = unsafe { libc::geteuid() };
+    match peer_uid(stream) {
+        Ok(uid) if uid == us => true,
+        Ok(uid) => {
+            warn!(uid, "ipc: refused a connection from another user");
+            false
+        }
+        Err(e) => {
+            warn!("ipc: refused a connection whose peer can't be identified: {e}");
+            false
+        }
+    }
 }
 
 /// Serve on a listener from [`bind`] forever. Meant to run on its own thread.
 pub fn serve(listener: UnixListener, db_path: &Path, config: &Config, subs: Subscribers) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
+        if !peer_is_us(&stream) {
+            continue;
+        }
         let db_path = db_path.to_path_buf();
         let config = config.clone();
         let subs = subs.clone();
@@ -868,6 +935,22 @@ mod tests {
         // the first daemon's socket is still there and still accepts
         let _client = UnixStream::connect(&sock).unwrap();
         assert!(first.accept().is_ok());
+    }
+
+    /// The socket is the user's alone, whatever the umask, and a same-user peer is let in.
+    #[test]
+    fn the_socket_is_private_and_admits_its_own_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDb::new("private-bind");
+        let sock = scratch.0.join("clipborg.sock");
+        let listener = bind_at(&sock).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+
+        let _client = UnixStream::connect(&sock).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        assert_eq!(peer_uid(&server_side).unwrap(), unsafe { libc::geteuid() });
+        assert!(peer_is_us(&server_side));
     }
 
     /// A socket file nobody listens on is what a crashed daemon leaves behind: reclaim it.
