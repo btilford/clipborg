@@ -76,7 +76,7 @@ they are lowercased again here rather than trusted.
 
 A rule whose keywords are not implied by its pattern, and whose pattern offers no leading
 literal to derive one from, is emitted with an empty prefilter, meaning "always compile" —
-slower, never wrong. Three rules are in that state at v1.8.1, together ~0.2 ms per insert.
+slower, never wrong. Three rules are in that state at v1.10.1, together ~0.2 ms per insert.
 A note is printed for each; src/secrets.rs pins the list so it cannot grow unnoticed.
 """
 

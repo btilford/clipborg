@@ -21,7 +21,7 @@ replacement with richer metadata and management tooling.
 - Configurable retention caps per kind, with pinned and annotated entries exempt.
 - Configurable capture-blocking filters (app, title, content regex);
   password-manager clipboard offers are always skipped, and a clip that is
-  literally a credential — ~110 token shapes across GitHub, GitLab, AWS,
+  literally a credential — ~225 token shapes across GitHub, GitLab, AWS,
   Google, Azure, Cloudflare and more — is dropped by default.
 - Entry metadata: a title, note, category override and tags of your own on any
   entry, searchable and kept by prune; fetched page metadata never overwrites them.
@@ -312,7 +312,7 @@ dedup_window_secs = 5
 apps          = []   # app_id/class blocklist, e.g. ["org.keepassxc.KeePassXC"]
 content_regex = []   # e.g. ["(?i)api[_-]?key", "-----BEGIN .*PRIVATE KEY"]
 title_regex   = []   # e.g. ["(?i)incognito"]
-skip_secrets  = true # drop clips matching any of ~110 known credential shapes. A switch,
+skip_secrets  = true # drop clips matching any of ~225 known credential shapes. A switch,
                      # not entries in content_regex above, because that array replaces
                      # wholesale — one pattern of your own would delete every built-in.
 
@@ -434,7 +434,7 @@ Worth knowing before you run a clipboard manager at all:
   macOS backend does the same for `org.nspasteboard.ConcealedType`. A clipboard manager that
   reads a secret and then discards it has still read the secret.
 - **Credentials are dropped before they are stored.** `[filters] skip_secrets` (on by
-  default) recognises ~210 token formats — GitHub, GitLab, AWS, Google/GCP, Azure,
+  default) recognises ~225 token formats — GitHub, GitLab, AWS, Google/GCP, Azure,
   Cloudflare, Slack, Stripe, Docker, npm, PyPI, Anthropic, OpenAI, HuggingFace,
   DigitalOcean, Vault, 1Password, PEM private keys, and more — from
   [betterleaks](https://github.com/betterleaks/betterleaks)' own rule set. Copying a
