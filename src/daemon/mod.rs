@@ -23,11 +23,12 @@ pub fn run(config: &Config) -> Result<()> {
         crate::secure_fs::tighten_files_in(&image_dir)?;
     }
     // Claim the socket before anything that assumes this is the only daemon: a second one
-    // would wipe the first one's session pins below, then capture alongside it. Any other
-    // bind failure only costs the ipc front-ends — capture works without it.
+    // would wipe the first one's session pins below, then capture alongside it. A socket
+    // (or fallback directory) another user holds stops us too. Any other bind failure only
+    // costs the ipc front-ends — capture works without it.
     let listener = match crate::ipc::bind() {
         Ok(l) => Some(l),
-        Err(e) if e.is::<crate::ipc::AlreadyRunning>() => return Err(e),
+        Err(e) if crate::ipc::refuses_start(&e) => return Err(e),
         Err(e) => {
             warn!("ipc server not started: {e:#}");
             None
