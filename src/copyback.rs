@@ -99,20 +99,19 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use anyhow::{Context, Result};
-    use objc2_app_kit::NSPasteboard;
-    use objc2_foundation::{NSData, NSString};
+    use anyhow::{Context, Result, bail};
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
     use crate::db::Entry;
 
     /// No subprocess, and nothing to install. Where Linux needs `wl-copy` to fork a process that
     /// stays alive to serve the selection, macOS's pasteboard *is* the store — write and return.
     pub fn copy(entry: &Entry) -> Result<()> {
-        let pb = NSPasteboard::generalPasteboard();
-        // Writing to a pasteboard means owning it: clear first, or the old types linger and a
-        // paste can hand back a stale flavor of the previous clip.
-        pb.clearContents();
-
+        // Everything that can fail happens before the pasteboard is cleared: a missing image
+        // file must leave the user's clipboard as it was, not empty it and then error.
         match entry.kind.as_str() {
             "image" => {
                 let path = entry
@@ -126,6 +125,7 @@ mod imp {
                     _ => "public.png",
                 };
                 let data = NSData::with_bytes(&bytes);
+                let pb = owned_pasteboard();
                 pb.setData_forType(Some(&data), &NSString::from_str(uti));
                 Ok(())
             }
@@ -135,22 +135,42 @@ mod imp {
                     .as_deref()
                     .context("files entry has no content")?;
                 // A uri-list is what the db holds, because that is what Wayland offered. macOS
-                // wants file URLs under public.file-url; the string form is the same text.
-                set_string(&pb, content, "public.file-url");
+                // wants one NSURL per file, written as separate pasteboard items: a single
+                // public.file-url holding every line is one bogus URL to a paste target.
+                let urls: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .filter_map(|l| NSURL::URLWithString(&NSString::from_str(l)))
+                    .map(ProtocolObject::from_retained)
+                    .collect();
+                if urls.is_empty() {
+                    bail!("files entry has no file URLs");
+                }
+                let pb = owned_pasteboard();
+                if !pb.writeObjects(&NSArray::from_retained_slice(&urls)) {
+                    bail!("the pasteboard refused the file URLs");
+                }
                 Ok(())
             }
             _ => {
                 let content = entry.content.as_deref().context("entry has no content")?;
-                set_string(&pb, content, "public.utf8-plain-text");
+                set_string(&owned_pasteboard(), content, "public.utf8-plain-text");
                 Ok(())
             }
         }
     }
 
-    pub fn copy_text(text: &str) -> Result<()> {
+    /// The general pasteboard, cleared. Writing to a pasteboard means owning it: clear first,
+    /// or the old types linger and a paste can hand back a stale flavor of the previous clip.
+    fn owned_pasteboard() -> Retained<NSPasteboard> {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
-        set_string(&pb, text, "public.utf8-plain-text");
+        pb
+    }
+
+    pub fn copy_text(text: &str) -> Result<()> {
+        set_string(&owned_pasteboard(), text, "public.utf8-plain-text");
         Ok(())
     }
 
