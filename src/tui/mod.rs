@@ -3578,7 +3578,8 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
 /// Single-line, mode- and focus-aware key hints. It is deliberately *not* the full keymap —
 /// that outgrew one line and now lives behind `?`. Hints are ordered most- to least-important
-/// so a narrow terminal clips only what the user can most afford to lose.
+/// (the last one, the way out, aside) so [`fit_hint`] drops only what the user can most
+/// afford to lose.
 fn footer_hint(app: &App) -> String {
     match &app.mode {
         Mode::Normal | Mode::PendingZ if app.focus == Pane::Detail => {
@@ -3589,7 +3590,7 @@ fn footer_hint(app: &App) -> String {
             if active_filter_summary(&app.filter, db::now(), &app.tab().categories).is_some() {
                 s.push_str(" · Esc clear");
             }
-            // Fits 80 columns exactly without `Esc clear`; with it, the tail clips — which is
+            // Wider than 80 columns: `fit_hint` drops from `Tab detail` backwards, which is
             // why the list is ordered by how much the user would miss it.
             s.push_str(" · Enter copy · / search · f filter · d/D delete · Tab detail · q quit");
             s
@@ -3626,9 +3627,32 @@ fn footer_hint(app: &App) -> String {
     }
 }
 
+/// Fits a ` · `-separated hint line into `width` columns. The first hint (`? help`, or the
+/// mode's main key) and the last (`q quit`, `Esc cancel`: the way out) always stay; hints
+/// in between are dropped from the end, least important first, until the rest fits. Only
+/// a width too narrow for those two clips.
+fn fit_hint(hint: &str, width: u16) -> String {
+    const SEP: &str = " · ";
+    let width = usize::from(width);
+    let fits = |s: &str| Span::raw(s).width() <= width;
+    if fits(hint) {
+        return hint.to_string();
+    }
+    let mut parts: Vec<&str> = hint.split(SEP).collect();
+    while parts.len() > 2 {
+        parts.remove(parts.len() - 2);
+        let s = parts.join(SEP);
+        if fits(&s) {
+            return s;
+        }
+    }
+    parts.join(SEP)
+}
+
 fn draw_help(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(
-        Paragraph::new(footer_hint(app)).style(Style::default().fg(app.theme.subtext)),
+        Paragraph::new(fit_hint(&footer_hint(app), area.width))
+            .style(Style::default().fg(app.theme.subtext)),
         area,
     );
 }
@@ -4602,6 +4626,28 @@ mod tests {
             text(20),
             ["id: 7  kind: text", "created: 1h ago", "modified: 1h ago"]
         );
+    }
+
+    #[test]
+    fn narrow_hint_bar_drops_the_middle_and_keeps_help_and_quit() {
+        let hint = "? help · a one · b two · c three · q quit";
+        assert_eq!(fit_hint(hint, 80), hint);
+        assert_eq!(fit_hint(hint, 33), "? help · a one · b two · q quit");
+        assert_eq!(fit_hint(hint, 20), "? help · q quit");
+        // Too narrow for even the two: left for the paragraph to clip.
+        assert_eq!(fit_hint(hint, 5), "? help · q quit");
+
+        for filtered in [false, true] {
+            let s = preview_screen_with(three_line_clip(), 80, 24, |app| {
+                if filtered {
+                    app.filter.app = Some("firefox".into());
+                }
+            });
+            let bar = s.lines().last().unwrap();
+            assert!(bar.starts_with("? help · [ ] tabs"), "{bar}");
+            assert!(bar.ends_with(" · q quit"), "{bar}");
+            assert_eq!(bar.contains("Esc clear"), filtered, "{bar}");
+        }
     }
 
     /// An entry with no source and no pin mode shows neither label; with them, both show.
