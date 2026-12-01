@@ -59,3 +59,7 @@ objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSWorkspace", "N
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData", "NSURL"] }
 objc2-core-foundation = { version = "0.3", features = ["CFString"] }
 objc2-application-services = { version = "0.3", features = ["AXUIElement", "AXError"] }
+
+[dev-dependencies]
+# Test scratch files that are removed even when the test fails.
+tempfile = "3.27.0"
