@@ -63,18 +63,38 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect to the default socket ([`crate::socket_path`]).
+    /// Connect to the default socket ([`crate::socket_path`]). When that is the temp-dir
+    /// fallback, its directory must be ours and private first
+    /// ([`crate::socket::check_socket_dir`]); a missing one reads as "daemon not running".
     pub fn connect() -> Result<Self> {
-        Self::connect_to(&crate::socket_path())
+        let dir = crate::socket::check_socket_dir().map_err(|e| {
+            // NotFound stays an io::Error in the chain so `is_unreachable` sees it.
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::Error::new(e)
+                    .context("clipborg socket directory missing — is `clipborg daemon` running?")
+            } else {
+                anyhow::Error::new(e)
+            }
+        })?;
+        Self::connect_to(&dir.join("clipborg.sock"))
     }
 
+    /// Connect to the socket at `path`. The listener must run as our own user: another
+    /// user's is refused with [`crate::socket::ForeignSocket`] before anything is sent.
     pub fn connect_to(path: &Path) -> Result<Self> {
+        Self::connect_as(path, crate::socket::our_uid())
+    }
+
+    /// [`Self::connect_to`], trusting `us` instead of our real uid — lets a test stand in
+    /// for another user's listener.
+    fn connect_as(path: &Path, us: u32) -> Result<Self> {
         let writer = UnixStream::connect(path).with_context(|| {
             format!(
                 "connecting to {} — is `clipborg daemon` running?",
                 path.display()
             )
         })?;
+        crate::socket::check_peer(&writer, path, us)?;
         let reader = BufReader::new(writer.try_clone()?);
         Ok(Self { writer, reader })
     }
@@ -259,6 +279,38 @@ mod tests {
         assert!(is_unreachable(&err));
         // wrapped in context it is still the same error underneath
         assert!(is_unreachable(&err.context("listing entries")));
+    }
+
+    /// Another user's listener on the socket path (simulated: we claim a uid that isn't the
+    /// listener's). Before the owner check the client connected and would have sent its
+    /// request — an `insert` included. Now it refuses before writing a byte, with an error
+    /// that says why rather than "daemon not running".
+    #[test]
+    fn a_listener_of_another_user_is_refused_before_anything_is_sent() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (path, daemon) = fake_daemon(move |mut s| {
+            // fake_daemon already read up to the first newline; anything at all means the
+            // client wrote to a socket it should not trust.
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest);
+            tx.send(rest).unwrap();
+        });
+        let ours = crate::socket::our_uid();
+        // our own listener is accepted
+        assert!(Client::connect_as(&path, ours).is_ok());
+        daemon.join().unwrap();
+        assert!(rx.recv().unwrap().is_empty());
+
+        let (path2, daemon2) = fake_daemon(|_| {});
+        let err = Client::connect_as(&path2, ours.wrapping_add(1))
+            .err()
+            .unwrap();
+        daemon2.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path2.parent().unwrap());
+        assert!(err.is::<crate::socket::ForeignSocket>(), "{err:#}");
+        assert!(err.to_string().contains("not you; refusing"), "{err}");
+        assert!(!is_unreachable(&err));
     }
 
     /// Unreachable is decided by type: an error that merely says the same words is not it.

@@ -20,6 +20,8 @@ pub mod client;
 pub mod empty;
 pub mod meta;
 pub mod remote;
+#[cfg(unix)]
+pub mod socket;
 pub mod theme;
 
 pub use remote::RemoteMode;
@@ -907,11 +909,12 @@ pub fn runtime_dir() -> Option<PathBuf> {
     )
 }
 
-/// `$XDG_RUNTIME_DIR/clipborg.sock`, or the temp dir when there is no runtime dir at all.
+/// `$XDG_RUNTIME_DIR/clipborg.sock` (or beside the data where there is no runtime dir), or
+/// `<temp>/clipborg-<uid>/clipborg.sock` when there is neither. The one definition of the
+/// path, for the daemon and every Rust client; see [`socket`] for the checks around it.
+#[cfg(unix)]
 pub fn socket_path() -> PathBuf {
-    runtime_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("clipborg.sock")
+    socket::socket_dir().join("clipborg.sock")
 }
 
 #[cfg(test)]
