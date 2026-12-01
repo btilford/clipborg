@@ -298,7 +298,8 @@ shows the shape of an override. The excerpt below is the base file, abridged.
 #terminal = "ghostty"
 
 [storage]
-max_text_bytes = 1048576
+max_text_bytes  = 1048576   # larger text clips are not captured
+max_image_bytes = 67108864  # same for images (64 MiB)
 
 [retention]
 max_text_entries  = 5000

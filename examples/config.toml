@@ -37,6 +37,9 @@ db_path = "~/.local/share/clipborg/db.sqlite3"
 image_dir = "~/.local/share/clipborg/images"
 # Clips larger than this are not captured.
 max_text_bytes = 1048576
+# Same, for images (a screenshot is routinely several MB). A clip over either limit is dropped
+# with a warning, as is one whose source app takes more than a few seconds to send it.
+max_image_bytes = 67108864
 
 [retention]
 # Oldest entries past these counts are pruned. Pinned entries are exempt.

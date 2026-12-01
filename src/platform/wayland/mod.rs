@@ -72,10 +72,11 @@ pub struct WaylandWatcher {
     conn: Connection,
     queue: EventQueue<State>,
     state: State,
+    limits: watch::ReadLimits,
 }
 
 impl WaylandWatcher {
-    pub fn connect() -> Result<Self> {
+    pub fn connect(max_text_bytes: usize, max_image_bytes: usize) -> Result<Self> {
         let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
         let (globals, queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
@@ -106,6 +107,10 @@ impl WaylandWatcher {
                 active_app: String::new(),
                 active_title: String::new(),
             },
+            limits: watch::ReadLimits {
+                max_text_bytes,
+                max_image_bytes,
+            },
         })
     }
 }
@@ -135,6 +140,7 @@ impl ClipboardWatcher for WaylandWatcher {
             mimes,
             app: self.state.active_app.clone(),
             title: self.state.active_title.clone(),
+            limits: self.limits,
         })
     }
 }
@@ -145,6 +151,7 @@ pub struct WaylandSelection<'a> {
     mimes: Vec<String>,
     app: String,
     title: String,
+    limits: watch::ReadLimits,
 }
 
 impl Selection for WaylandSelection<'_> {
@@ -172,7 +179,7 @@ impl Selection for WaylandSelection<'_> {
     }
 
     fn read(&self, mime: &str) -> Result<Vec<u8>> {
-        watch::read_offer(self.conn, &self.offer, mime)
+        watch::read_offer(self.conn, &self.offer, mime, self.limits)
     }
 }
 

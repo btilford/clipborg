@@ -117,8 +117,11 @@ pub trait ClipboardWatcher {
 ///
 /// Wayland ignores `poll_interval_ms` — it gets a real selection event. macOS has no such luxury.
 #[cfg(target_os = "linux")]
-pub fn watcher(_config: &Config) -> Result<wayland::WaylandWatcher> {
-    wayland::WaylandWatcher::connect()
+pub fn watcher(config: &Config) -> Result<wayland::WaylandWatcher> {
+    wayland::WaylandWatcher::connect(
+        config.storage.max_text_bytes,
+        config.storage.max_image_bytes,
+    )
 }
 
 #[cfg(target_os = "macos")]

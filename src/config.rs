@@ -492,6 +492,11 @@ pub struct Storage {
     pub db_path: Option<PathBuf>,
     pub image_dir: Option<PathBuf>,
     pub max_text_bytes: usize,
+    /// Images larger than this are not captured. Separate from `max_text_bytes` because a
+    /// screenshot is routinely tens of megabytes and a text clip that size is a mistake; and
+    /// it has to exist at all because a source can offer an image of any size, which the
+    /// daemon would otherwise buffer whole.
+    pub max_image_bytes: usize,
 }
 
 impl Default for Storage {
@@ -500,6 +505,7 @@ impl Default for Storage {
             db_path: None,
             image_dir: None,
             max_text_bytes: 1024 * 1024,
+            max_image_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -2008,6 +2014,7 @@ mod tests {
                 db_path: Some("/tmp/db.sqlite3".into()),
                 image_dir: Some("/tmp/images".into()),
                 max_text_bytes: 1,
+                max_image_bytes: 2,
             },
             retention: Retention::default(),
             capture: Capture::default(),
