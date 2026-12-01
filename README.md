@@ -63,15 +63,53 @@ without it, entries are stored without app/title attribution.
 
 ## Install
 
+Prerequisites:
+
+- Rust 1.85 or newer (the crate is edition 2024). CI builds on 1.97; no older toolchain is
+  tested, so `Cargo.toml` declares no `rust-version` yet.
+- A C toolchain (`cc`) and `pkg-config`: SQLite (bundled), blake3, onig (via syntect) and
+  ring (via ureq's TLS) compile C in their build scripts.
+- For the `clipborg-gui` popup in the same workspace, the development packages for
+  fontconfig, freetype, xkbcommon, wayland, xcb and GStreamer. `.gitlab-ci.yml` (`.rust-sys`)
+  lists the exact Debian package names. `cargo install --path .` builds only the
+  daemon/CLI/TUI and does not need them.
+
+From a clone:
+
 ```sh
-cargo install --path .
+cargo install --locked --path .
 ```
+
+`--locked` builds against the committed `Cargo.lock`, the dependency set CI tested, instead
+of resolving newer versions at install time.
 
 If you work inside tmux, the title the compositor reports is tmux's
 `set-titles-string`, so all clips share one title unless it names the session —
 see [examples/tmux.conf](examples/tmux.conf).
 
 ## Usage
+
+Every subcommand, from `clipborg --help` (`clipborg <command> --help` has the flags):
+
+| Command | What it does |
+|---|---|
+| `daemon` | Run the capture daemon (foreground) |
+| `list` | List entries, newest first. Filters: `-q`, `--app`, `--category`, `--kind`, `--pin-mode`, `--expiring-before`, `--tag`, `--sub`; `--sort`, `--group-by`, `--limit`, `--json` |
+| `get <id>` | Print one entry (`--raw` for the content only) |
+| `copy <id>` | Copy an entry back to the clipboard |
+| `edit <id>` | Edit a text entry's content (`$EDITOR`, or `--content-from-stdin`) |
+| `pin <id>` | Pin an entry: forever by default, `--session` until the daemon restarts, `--until 24h` for a while |
+| `unpin <id>` | Unpin an entry (back to pin mode `none`) |
+| `delete` | Delete entries by filter |
+| `actions <id>` | List the actions applicable to an entry (open in browser, edit, tmux, …) |
+| `act <id> <action>` | Run one of those actions against the entry |
+| `insert` | Insert an entry from stdin (used by editor hooks) |
+| `llm <id>` | Run one of the `[[llm.prompts]]` against an entry |
+| `meta` | Show or change an entry's metadata (title, note, category override, …) |
+| `tag add\|rm` | Add or remove an entry's tags |
+| `prune` | Apply the retention caps now |
+| `tui` | Interactive TUI |
+| `init` | Detect installed harnesses and API keys, and write a starter config (`--print`, `--force`, `--path`) |
 
 Run the daemon (add to your compositor's autostart):
 
@@ -103,6 +141,20 @@ compositors export it, or add
 `exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP` to
 your compositor config. See the unit's header comment for details.
 
+**The unit is `WantedBy=graphical-session.target`, and not every session reaches that
+target.** uwsm-managed sessions and compositors that start a systemd session target do.
+Plain Hyprland or sway launched from a TTY or a display manager usually do not: `enable`
+succeeds, `--now` starts it for this login, and at the next login the daemon silently does
+not start. If `systemctl --user is-active graphical-session.target` says `inactive` inside
+your session, pick one:
+
+- start the unit from the compositor's autostart, after the environment import above —
+  sway: `exec systemctl --user start clipborg.service`, Hyprland:
+  `exec-once = systemctl --user start clipborg.service`;
+- or have the compositor activate a session target that binds to
+  `graphical-session.target` (uwsm does this for you; sway's distribution docs describe a
+  `sway-session.target`).
+
 Restart after a config change:
 
 ```sh
@@ -128,7 +180,8 @@ clipborg list -q needle
 clipborg list --app com.mitchellh.ghostty
 clipborg list --category url
 clipborg list --kind image
-clipborg list --pinned
+clipborg list --pin-mode forever       # also: none | session | until
+clipborg list --expiring-before 24h    # `until` pins that lapse within a day
 clipborg list --limit 50 --group-by app
 ```
 
@@ -150,7 +203,9 @@ echo "new content" | clipborg edit <id> --content-from-stdin
 Pin entries so they're never pruned or deleted in bulk:
 
 ```sh
-clipborg pin <id>
+clipborg pin <id>                # forever: a favorite, never expires
+clipborg pin <id> --session      # only until the daemon restarts
+clipborg pin <id> --until 24h    # for a while, then back to normal eligibility
 clipborg unpin <id>
 ```
 
@@ -243,8 +298,11 @@ show history and has no "daemon not running" state.
 
 ## Config
 
-Two files, both optional. There is no config file by default — clipborg runs on the
-values below as-is.
+Two files, both optional. There is no config file by default — clipborg runs on built-in
+defaults, which the excerpt further down shows, with one exception: it has no built-in
+harness. `[llm] default_harness` and the `[[llm.harnesses]]` blocks there are what
+`clipborg init` writes when it finds that CLI on `$PATH`; with no config at all, no harness
+is configured.
 
 | File | What it's for |
 |---|---|
@@ -578,7 +636,9 @@ everything you need:
 1. Remove the cliphist watcher and clipse autostart entries from your
    compositor's autostart config.
 2. Rebind whatever key opened clipse to open `clipborg tui` instead.
-3. Optionally backfill history from cliphist's database before removing it.
+3. Delete cliphist's database when you no longer want it. There is no importer: clipborg
+   cannot backfill its history from cliphist or clipse, so history starts from the day the
+   daemon first ran.
 
 ## Contributing
 
