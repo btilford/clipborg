@@ -65,10 +65,23 @@ fn wal_sidecars(path: &Path) -> [std::path::PathBuf; 2] {
 /// finished migration rather than run it again. A crash part-way rolls the whole step back.
 fn migrate(conn: &Connection) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if current >= SCHEMA_VERSION {
+    refuse_newer(current)?;
+    if current == SCHEMA_VERSION {
         return Ok(());
     }
     immediate(conn, "the schema migration", migrate_locked)
+}
+
+/// A database a newer clipborg migrated has a schema this one doesn't know; reading or
+/// writing it could lose data, so don't open it at all.
+fn refuse_newer(version: i64) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        bail!(
+            "the clipboard database is schema version {version}, newer than this clipborg \
+             understands ({SCHEMA_VERSION}); upgrade clipborg"
+        );
+    }
+    Ok(())
 }
 
 /// Run `f` inside `BEGIN IMMEDIATE` … `COMMIT`, rolling back if `f` fails.
@@ -94,7 +107,9 @@ fn immediate<T>(
 }
 
 fn migrate_locked(conn: &Connection) -> Result<()> {
+    // Re-read under the write lock: another process may have migrated meanwhile.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    refuse_newer(version)?;
     if version < 1 {
         conn.execute_batch(SCHEMA)?;
     }
@@ -1755,6 +1770,96 @@ mod tests {
         drop(open(&path).unwrap());
         assert_eq!(mode_of(&home), 0o755);
         assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// The v1 layout: a `pinned` flag instead of `pin_mode`/`expires_at`.
+    fn make_v1(conn: &Connection) {
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_entries_pin_mode;
+             ALTER TABLE entries DROP COLUMN pin_mode;
+             ALTER TABLE entries DROP COLUMN expires_at;
+             ALTER TABLE entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX idx_entries_pinned ON entries(pinned);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        for (i, (text, pinned)) in [("kept", 1), ("plain", 0)].into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO entries (hash, kind, category, content, preview, pinned,
+                    created_at, modified_at, last_used_at)
+                 VALUES (?1, 'text', 'text', ?2, ?2, ?3, ?4, ?4, ?4)",
+                params![format!("h{i}"), text, pinned, 100 + i as i64],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn migrates_a_version_1_database() {
+        let scratch = ScratchDir::new("mig-v1");
+        let path = scratch.0.join("db.sqlite3");
+        make_v1(&Connection::open(&path).unwrap());
+        let conn = open(&path).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let mut modes: Vec<(String, String)> = list(&conn, &ListFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.preview, e.pin_mode))
+            .collect();
+        modes.sort();
+        assert_eq!(
+            modes,
+            vec![
+                ("kept".into(), "forever".into()),
+                ("plain".into(), "none".into())
+            ]
+        );
+        // the v3 tables are there too
+        let id = list(&conn, &ListFilter::default()).unwrap()[0].id;
+        edit_meta(&conn, id, &set(&[("title", "after")])).unwrap();
+    }
+
+    /// A database from a newer clipborg must not be opened (and possibly written) by an
+    /// older one that doesn't know its schema.
+    #[test]
+    fn a_newer_database_is_refused() {
+        let scratch = ScratchDir::new("mig-newer");
+        let path = scratch.0.join("db.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            create_all(&conn);
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = format!("{:#}", open(&path).unwrap_err());
+        assert!(err.contains("newer"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+    }
+
+    /// The database and both WAL sidecars hold clipboard rows; all three are `0600`,
+    /// including a database an older clipborg left `0644`.
+    #[test]
+    fn open_makes_the_database_and_sidecars_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = ScratchDir::new("db-modes");
+        let path = scratch.0.join("db.sqlite3");
+        drop(Connection::open(&path).unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let conn = open(&path).unwrap();
+        insert_or_merge(&conn, &text_entry("secret-ish"), 5).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        for sidecar in wal_sidecars(&path) {
+            assert!(sidecar.exists(), "{}", sidecar.display());
+            assert_eq!(mode_of(&sidecar), 0o600, "{}", sidecar.display());
+        }
     }
 
     #[test]
