@@ -3822,7 +3822,8 @@ mod tests {
         assert_eq!(list_gate(false, true, false, false), ListGate::Loading);
     }
 
-    /// Review fix: a daemon's error reply put "Nothing copied yet" under the error status.
+    /// An error reply from a running daemon already says what went wrong in the status
+    /// line; "Nothing copied yet" under it would claim the history is empty.
     #[test]
     fn a_daemon_error_reply_shows_no_empty_state() {
         assert_eq!(list_gate(true, true, false, true), ListGate::List);
