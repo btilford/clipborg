@@ -469,11 +469,21 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                         .prompts_for(&e)
                         .iter()
                         .map(|o| {
+                            // Where it runs and whether that leaves the machine, so a GUI
+                            // shows the same cue as the TUI and knows when to confirm a
+                            // credential-shaped clip. Both optional on the wire.
+                            let cue = o
+                                .unavailable
+                                .is_none()
+                                .then(|| config.llm.prompt_cue(o.prompt))
+                                .flatten();
                             json!({
                                 "id": o.prompt.id,
                                 "label": o.prompt.label,
                                 "available": o.unavailable.is_none(),
                                 "reason": o.unavailable.as_ref().map(|u| u.reason()),
+                                "backend": cue.as_ref().map(|c| c.target.clone()),
+                                "locality": cue.as_ref().map(|c| c.locality.as_str()),
                             })
                         })
                         .collect();
@@ -564,19 +574,24 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
                 .llm
                 .backends()
                 .iter()
-                .map(|b| match b {
-                    crate::llm::BackendRef::Harness { id, label } => json!({
-                        "kind": "harness",
-                        "key": id,
-                        "label": label,
-                    }),
-                    crate::llm::BackendRef::Api { provider, model } => json!({
-                        "kind": "api",
-                        "key": b.key(),
-                        "label": format!("{provider} ▸ {model}"),
-                        "provider": provider,
-                        "model": model,
-                    }),
+                .map(|b| {
+                    let locality = config.llm.backend_ref_cue(b).locality.as_str();
+                    match b {
+                        crate::llm::BackendRef::Harness { id, label } => json!({
+                            "kind": "harness",
+                            "key": id,
+                            "label": label,
+                            "locality": locality,
+                        }),
+                        crate::llm::BackendRef::Api { provider, model } => json!({
+                            "kind": "api",
+                            "key": b.key(),
+                            "label": format!("{provider} ▸ {model}"),
+                            "provider": provider,
+                            "model": model,
+                            "locality": locality,
+                        }),
+                    }
                 })
                 .collect();
             (json!({"backends": out, "default_key": default_key}), false)

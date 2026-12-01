@@ -630,6 +630,13 @@ pub struct LlmPrompt {
     /// Why it can't run, when `available` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Where the prompt runs with no override: `provider/model` or `harness <name>`.
+    /// Omitted by older daemons, and for a prompt that can't run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// `local`, `remote` or `harness` — see [`Locality`]. Omitted with `backend`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality: Option<String>,
 }
 
 impl LlmPrompt {
@@ -637,6 +644,59 @@ impl LlmPrompt {
     pub fn is_available(&self) -> bool {
         self.available != Some(false)
     }
+
+    pub fn locality(&self) -> Locality {
+        Locality::parse(self.locality.as_deref())
+    }
+
+    /// `label — backend · locality`, or the bare label from an older daemon.
+    pub fn display(&self) -> String {
+        match cue_text(self.backend.as_deref(), self.locality.as_deref()) {
+            Some(cue) => format!("{} — {cue}", self.label),
+            None => self.label.clone(),
+        }
+    }
+}
+
+/// Where an llm backend sends the clip, as the daemon reports it (`locality` on
+/// `llm_prompts` and `llm_backends` rows). Parsed leniently: a value this client doesn't
+/// know, or none at all (an older daemon), is [`Locality::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locality {
+    /// A provider on a loopback host: the clip stays on this machine.
+    Local,
+    /// A provider anywhere else.
+    Remote,
+    /// A subprocess; it may well call a remote API itself.
+    Harness,
+    Unknown,
+}
+
+impl Locality {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("local") => Locality::Local,
+            Some("remote") => Locality::Remote,
+            Some("harness") => Locality::Harness,
+            _ => Locality::Unknown,
+        }
+    }
+
+    /// Whether a credential-shaped clip needs a `y` before it goes to this backend:
+    /// anything not known to be local does. Mirrors `clipborg::llm::send_needs_confirm`.
+    pub fn needs_secret_confirm(self) -> bool {
+        self != Locality::Local
+    }
+}
+
+/// The cue a picker shows after a label: `provider/model · remote`, `… · local`, or
+/// `harness <name>`. `None` when the daemon sent no backend.
+pub fn cue_text(backend: Option<&str>, locality: Option<&str>) -> Option<String> {
+    let backend = backend.filter(|b| !b.is_empty())?;
+    Some(match locality {
+        Some("harness") | None => backend.to_string(),
+        Some(l) => format!("{backend} · {l}"),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -667,6 +727,15 @@ pub struct LlmBackend {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// `local`, `remote` or `harness` — see [`Locality`]. Omitted by older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality: Option<String>,
+}
+
+impl LlmBackend {
+    pub fn locality(&self) -> Locality {
+        Locality::parse(self.locality.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -764,4 +833,43 @@ pub fn socket_path() -> PathBuf {
     runtime_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("clipborg.sock")
+}
+
+#[cfg(test)]
+mod llm_cue_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_display_carries_the_backend_and_locality() {
+        let p: LlmPrompt = serde_json::from_str(
+            r#"{"id":"s","label":"Summarize","backend":"anthropic/m","locality":"remote"}"#,
+        )
+        .unwrap();
+        assert_eq!(p.display(), "Summarize — anthropic/m · remote");
+        assert_eq!(p.locality(), Locality::Remote);
+        let h: LlmPrompt = serde_json::from_str(
+            r#"{"id":"s","label":"Summarize","backend":"harness claude","locality":"harness"}"#,
+        )
+        .unwrap();
+        assert_eq!(h.display(), "Summarize — harness claude");
+    }
+
+    #[test]
+    fn an_older_daemon_shows_the_label_and_confirms_secrets() {
+        let p: LlmPrompt = serde_json::from_str(r#"{"id":"s","label":"Summarize"}"#).unwrap();
+        assert_eq!(p.display(), "Summarize");
+        assert_eq!(p.locality(), Locality::Unknown);
+        assert!(p.locality().needs_secret_confirm());
+        let b: LlmBackend =
+            serde_json::from_str(r#"{"kind":"api","key":"a/m","label":"a"}"#).unwrap();
+        assert_eq!(b.locality(), Locality::Unknown);
+        assert_eq!(Locality::parse(Some("martian")), Locality::Unknown);
+    }
+
+    #[test]
+    fn only_local_skips_the_secret_confirm() {
+        assert!(!Locality::Local.needs_secret_confirm());
+        assert!(Locality::Remote.needs_secret_confirm());
+        assert!(Locality::Harness.needs_secret_confirm());
+    }
 }

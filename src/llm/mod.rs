@@ -246,7 +246,145 @@ impl BackendRef {
     }
 }
 
+/// Where a backend sends the clip, as far as clipborg can tell. Shown next to every
+/// prompt and backend so nobody sends a clip somewhere without seeing where, and the
+/// input to [`send_needs_confirm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locality {
+    /// An api provider whose endpoint host is loopback (`localhost`, `127.0.0.0/8`,
+    /// `::1`): the clip stays on this machine.
+    Local,
+    /// An api provider anywhere else.
+    Remote,
+    /// A subprocess clipborg spawns. It runs here, but what it does with the clip is up
+    /// to it — a CLI agent usually calls a remote API itself — so it is neither `Local`
+    /// nor provably `Remote`, and is treated like `Remote` where it matters.
+    Harness,
+}
+
+impl Locality {
+    /// The wire / display name: `local`, `remote`, `harness`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Locality::Local => "local",
+            Locality::Remote => "remote",
+            Locality::Harness => "harness",
+        }
+    }
+
+    /// An api endpoint's locality, from its URL's host. Anything that doesn't parse as a
+    /// loopback host is remote: a wrong "remote" costs one confirm, a wrong "local" could
+    /// cost a leaked credential.
+    pub fn of_url(url: &str) -> Locality {
+        if url_host_is_loopback(url) {
+            Locality::Local
+        } else {
+            Locality::Remote
+        }
+    }
+}
+
+/// True when `url`'s host is `localhost` or a loopback address (`127.0.0.0/8`, `::1`, or
+/// an IPv4-mapped loopback). A hand-rolled split rather than a URL crate: only the host is
+/// needed, and every unparseable shape falls through to `false` (remote).
+fn url_host_is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // userinfo never contains an unescaped `@`, so the last one ends it.
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = hostport.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => a.is_loopback(),
+        Ok(std::net::IpAddr::V6(a)) => {
+            a.is_loopback() || a.to_ipv4_mapped().is_some_and(|m| m.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether sending a clip to a backend of `locality` needs a `y` first: the clip looks
+/// like a credential (`secret` is the matched rule, from [`crate::insert::secret_rule`])
+/// and the backend isn't provably local. A harness asks too — it may well forward the
+/// clip to a remote API.
+pub fn send_needs_confirm(locality: Locality, secret: Option<&str>) -> bool {
+    secret.is_some() && locality != Locality::Local
+}
+
+/// What a picker shows about a backend: where a run goes (`provider/model`, or
+/// `harness <name>`) and whether that is local.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendCue {
+    pub target: String,
+    pub locality: Locality,
+}
+
+impl BackendCue {
+    /// `provider/model · remote`, `provider/model · local`, or `harness <name>` — a
+    /// harness's marker is already the word "harness".
+    pub fn text(&self) -> String {
+        match self.locality {
+            Locality::Harness => self.target.clone(),
+            l => format!("{} · {}", self.target, l.as_str()),
+        }
+    }
+}
+
+fn harness_cue(h: &Harness) -> BackendCue {
+    BackendCue {
+        target: format!("harness {}", h.label.as_deref().unwrap_or(&h.id)),
+        locality: Locality::Harness,
+    }
+}
+
+impl Backend {
+    pub fn cue(&self) -> BackendCue {
+        match self {
+            Backend::Harness(h) => harness_cue(h),
+            Backend::Api(t) => BackendCue {
+                target: format!("{}/{}", t.provider.id, t.model),
+                locality: Locality::of_url(t.provider.base_url()),
+            },
+        }
+    }
+}
+
 impl LlmConfig {
+    /// Where this prompt runs with no override, for its picker row. `None` when it can't
+    /// run at all (the row is greyed with a reason instead).
+    pub fn prompt_cue(&self, prompt: &Prompt) -> Option<BackendCue> {
+        self.effective_backend(prompt, None, None)
+            .ok()
+            .map(|b| b.cue())
+    }
+
+    /// The cue for one backend-picker row. An api row whose provider has gone missing is
+    /// remote: unknown is never local.
+    pub fn backend_ref_cue(&self, b: &BackendRef) -> BackendCue {
+        match b {
+            BackendRef::Harness { label, .. } => BackendCue {
+                target: format!("harness {label}"),
+                locality: Locality::Harness,
+            },
+            BackendRef::Api { provider, model } => BackendCue {
+                target: format!("{provider}/{model}"),
+                locality: self
+                    .provider(provider)
+                    .map_or(Locality::Remote, |p| Locality::of_url(p.base_url())),
+            },
+        }
+    }
+
     /// Every backend a run could be sent to: the harnesses, then each provider's
     /// models. A provider with no `models` list still contributes its default
     /// model — the one thing it is guaranteed to be able to run.
@@ -2019,5 +2157,93 @@ mod tests {
         };
         assert!(!off.effective_edit_before_send(&prompt));
         assert!(!on.effective_edit_before_send(&prompt_with(None)));
+    }
+
+    #[test]
+    fn locality_is_local_only_for_a_loopback_host() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST/v1",
+            "http://localhost./v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.3.4.5/v1",
+            "http://[::1]:11434/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://user@localhost:1234/v1",
+            "localhost:11434",
+        ] {
+            assert_eq!(Locality::of_url(url), Locality::Local, "{url}");
+        }
+        for url in [
+            "https://api.anthropic.com",
+            "https://api.openai.com/v1",
+            "http://192.168.1.10:11434/v1",
+            "http://10.0.0.1/v1",
+            "http://[::2]/v1",
+            "http://localhost.example.com/v1",
+            "http://localhost@example.com/v1",
+            "http://example.com/127.0.0.1",
+            "http://[::1/v1",
+            "",
+        ] {
+            assert_eq!(Locality::of_url(url), Locality::Remote, "{url}");
+        }
+    }
+
+    #[test]
+    fn cues_name_the_target_and_its_locality() {
+        let local = Provider {
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            kind: ProviderKind::Openai,
+            ..provider("ollama")
+        };
+        let cfg = LlmConfig {
+            harnesses: vec![harness("claude")],
+            providers: vec![provider("anthropic"), local],
+            prompts: vec![
+                api_prompt("anthropic"),
+                api_prompt("ollama/claude-haiku-4-5"),
+            ],
+            ..Default::default()
+        };
+        let remote = cfg.prompt_cue(&cfg.prompts[0]).unwrap();
+        assert_eq!(remote.locality, Locality::Remote);
+        assert_eq!(remote.text(), "anthropic/claude-opus-4-8 · remote");
+        let local = cfg.prompt_cue(&cfg.prompts[1]).unwrap();
+        assert_eq!(local.text(), "ollama/claude-haiku-4-5 · local");
+        let h = cfg.prompt_cue(&prompt_with(None)).unwrap();
+        assert_eq!(h.locality, Locality::Harness);
+        assert_eq!(h.text(), "harness claude");
+        // Every picker row agrees with what the run would resolve to.
+        for b in cfg.backends() {
+            let via_ref = cfg.backend_ref_cue(&b);
+            let via_backend = match &b {
+                BackendRef::Harness { id, .. } => {
+                    cfg.effective_backend(&cfg.prompts[0], Some(id), None)
+                }
+                BackendRef::Api { .. } => {
+                    cfg.effective_backend(&cfg.prompts[0], None, Some(&b.key()))
+                }
+            }
+            .unwrap()
+            .cue();
+            assert_eq!(via_ref, via_backend);
+        }
+        // A provider that has gone missing is never local.
+        let gone = BackendRef::Api {
+            provider: "nope".into(),
+            model: "m".into(),
+        };
+        assert_eq!(cfg.backend_ref_cue(&gone).locality, Locality::Remote);
+    }
+
+    #[test]
+    fn only_a_secret_sent_off_machine_needs_a_confirm() {
+        let rule = Some("gitlab-pat");
+        assert!(send_needs_confirm(Locality::Remote, rule));
+        assert!(send_needs_confirm(Locality::Harness, rule));
+        assert!(!send_needs_confirm(Locality::Local, rule));
+        assert!(!send_needs_confirm(Locality::Remote, None));
+        assert!(!send_needs_confirm(Locality::Harness, None));
     }
 }
