@@ -10,6 +10,13 @@
 //! 2. **Backends** (`h` on a prompt): `llm_backends`, so this one run can go to another
 //!    harness or a provider/model. The row's `kind` says whether its key is sent as
 //!    `harness` or `api`.
+//!
+//! Every prompt and backend row names where the clip goes (`provider/model · remote`,
+//! `· local`, or `harness <name>`) from the daemon's optional `backend` / `locality`
+//! fields. A run whose backend isn't known to be local first asks the daemon (`inspect`)
+//! whether the clip looks like a credential; if so — or if it couldn't be checked — the
+//! **confirm** overlay asks first, and only `y` sends.
+//!
 //! 3. **Result**: the answer. Enter on a prompt streams it (`llm_stream`) on a connection of
 //!    its own, so the main requests never wait behind a run. `t` runs it in a background
 //!    tmux session instead (the blocking `llm` op), which has nothing to show: the user is
@@ -19,8 +26,8 @@ use std::sync::{Arc, Mutex};
 
 use clipborg_ipc::client::{Client, Closer};
 use clipborg_ipc::{
-    EntryReq, LlmBackend, LlmBackendKind, LlmBackendsResp, LlmFrame, LlmInsertResp, LlmPrompt,
-    LlmPromptsResp, LlmReq, LlmResp, OkResp, Request,
+    EntryReq, InspectResp, LlmBackend, LlmBackendKind, LlmBackendsResp, LlmFrame, LlmInsertResp,
+    LlmPrompt, LlmPromptsResp, LlmReq, LlmResp, OkResp, Request, cue_text,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -52,6 +59,14 @@ pub(super) struct LlmState {
     backend_default: String,
     /// The prompt `h` was pressed on, waiting for its backend.
     pending: Option<LlmPrompt>,
+    /// A run waiting on the credential confirm.
+    confirm: Option<PendingRun>,
+    /// Bumped by every `inspect` a run starts and by every reopen of the list, so a reply
+    /// that arrives after the user moved on is recognised as stale and dropped.
+    check_seq: u64,
+    /// An `inspect` for a run is in flight: Enter is ignored until it answers, so a
+    /// double Enter can't start two runs.
+    inspecting: bool,
     run: Option<LlmRun>,
     /// Bumped by every run and every discard. A stream's frames are dropped once it no
     /// longer matches, and dropping the stream closes its connection.
@@ -63,6 +78,60 @@ pub(super) struct LlmState {
     /// Keep the tail of a running stream in view. Off once the user scrolls, so reading
     /// back up isn't yanked down by the next line.
     follow: bool,
+}
+
+/// A run held back by the credential confirm, with what the confirm says.
+pub(super) struct PendingRun {
+    /// The clip that was checked — the one the run sends, whatever is selected by then.
+    id: i64,
+    prompt: LlmPrompt,
+    mode: Option<String>,
+    backend: Option<LlmBackend>,
+    /// "looks like a credential (rule)" or "couldn't be checked for secrets".
+    reason: String,
+}
+
+/// Where a run goes, for its title and the confirm: the override's key and locality, or
+/// the prompt's own backend. `None` from an older daemon that sends neither.
+fn run_cue(prompt: &LlmPrompt, backend: Option<&LlmBackend>) -> Option<String> {
+    match backend {
+        Some(b) => cue_text(
+            Some(if b.kind == LlmBackendKind::Harness {
+                format!("harness {}", b.label)
+            } else {
+                b.key.clone()
+            })
+            .as_deref(),
+            b.locality.as_deref(),
+        ),
+        None => cue_text(prompt.backend.as_deref(), prompt.locality.as_deref()),
+    }
+}
+
+/// Whether an `inspect` reply still belongs to what is on screen: the same check (no newer
+/// one, no reopen since), the same clip, and the prompt list or backend picker still open.
+/// Anything else — Esc while it was in flight, another clip, another Ctrl-L — drops it,
+/// so a reply about one clip never sends, or asks about, another.
+fn inspect_still_wanted(
+    token: u64,
+    check_seq: u64,
+    checked_id: i64,
+    for_id: i64,
+    overlay: Overlay,
+) -> bool {
+    token == check_seq
+        && checked_id == for_id
+        && matches!(overlay, Overlay::LlmPrompts | Overlay::LlmBackends)
+}
+
+/// What the confirm needs to say, given the `inspect` answer: `None` = send without asking.
+fn confirm_reason(res: &anyhow::Result<InspectResp>) -> Option<String> {
+    match res {
+        Ok(InspectResp { secret: Some(rule) }) => Some(format!("looks like a credential ({rule})")),
+        Ok(_) => None,
+        // A daemon too old to answer, or not answering: assume the worst.
+        Err(_) => Some("couldn't be checked for secrets".to_string()),
+    }
 }
 
 type Frames = Box<dyn Iterator<Item = LlmFrame> + Send>;
@@ -148,7 +217,7 @@ impl Popup {
     pub(super) fn llm_is_open(&self) -> bool {
         matches!(
             self.overlay,
-            Overlay::LlmPrompts | Overlay::LlmBackends | Overlay::LlmResult
+            Overlay::LlmPrompts | Overlay::LlmBackends | Overlay::LlmResult | Overlay::LlmConfirm
         )
     }
 
@@ -161,6 +230,7 @@ impl Popup {
             return self.say("E35: no clip selected");
         };
         self.llm.for_id = id;
+        self.llm_forget_check();
         self.request(
             Request::LlmPrompts(EntryReq::id(id)),
             cx,
@@ -194,6 +264,7 @@ impl Popup {
             return self.say("E35: no clip selected");
         };
         self.llm.for_id = id;
+        self.llm_forget_check();
         self.request(
             Request::LlmPrompts(EntryReq::id(id)),
             cx,
@@ -327,6 +398,14 @@ impl Popup {
         });
     }
 
+    /// Forget any `inspect` in flight: its reply will be dropped as stale.
+    fn llm_forget_check(&mut self) {
+        self.llm.check_seq += 1;
+        self.llm.inspecting = false;
+    }
+
+    /// Run `prompt`, unless its backend isn't known to be local and the clip looks like a
+    /// credential (or couldn't be checked): then the confirm asks first.
     fn run_llm(
         &mut self,
         prompt: LlmPrompt,
@@ -334,8 +413,85 @@ impl Popup {
         backend: Option<LlmBackend>,
         cx: &mut Context<Self>,
     ) {
+        // A second Enter while the clip is being checked would start a second run.
+        if self.llm.inspecting {
+            return;
+        }
+        let id = self.llm.for_id;
+        let locality = backend
+            .as_ref()
+            .map_or_else(|| prompt.locality(), LlmBackend::locality);
+        if !locality.needs_secret_confirm() {
+            return self.start_run(id, prompt, mode, backend, cx);
+        }
+        self.llm.check_seq += 1;
+        self.llm.inspecting = true;
+        let token = self.llm.check_seq;
+        let mode = mode.map(String::from);
+        let check = cx
+            .background_executor()
+            .spawn(async move { super::call::<InspectResp>(&Request::Inspect(EntryReq::id(id))) });
+        cx.spawn(async move |this, cx| {
+            let res = check.await;
+            let _ = this.update(cx, |this, cx| {
+                if token == this.llm.check_seq {
+                    this.llm.inspecting = false;
+                }
+                if !inspect_still_wanted(
+                    token,
+                    this.llm.check_seq,
+                    id,
+                    this.llm.for_id,
+                    this.overlay,
+                ) {
+                    return;
+                }
+                match confirm_reason(&res) {
+                    Some(reason) => {
+                        this.llm.pending = None;
+                        this.llm.confirm = Some(PendingRun {
+                            id,
+                            prompt,
+                            mode,
+                            backend,
+                            reason,
+                        });
+                        this.overlay = Overlay::LlmConfirm;
+                    }
+                    None => this.start_run(id, prompt, mode.as_deref(), backend, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `y` on the confirm: send it.
+    pub(super) fn llm_confirm_accept(&mut self, cx: &mut Context<Self>) {
+        self.overlay = Overlay::None;
+        if let Some(p) = self.llm.confirm.take() {
+            self.start_run(p.id, p.prompt, p.mode.as_deref(), p.backend, cx);
+        }
+    }
+
+    /// Any other key on the confirm.
+    pub(super) fn llm_confirm_cancel(&mut self) {
+        self.llm.confirm = None;
+        self.say("not sent");
+    }
+
+    /// Send the run for clip `id` — passed in, never read from `for_id` here, so a run is
+    /// always for the clip that was checked.
+    fn start_run(
+        &mut self,
+        id: i64,
+        prompt: LlmPrompt,
+        mode: Option<&str>,
+        backend: Option<LlmBackend>,
+        cx: &mut Context<Self>,
+    ) {
         let mut req = LlmReq {
-            id: Some(self.llm.for_id),
+            id: Some(id),
             prompt: Some(prompt.id.clone()),
             mode: mode.map(String::from),
             ..Default::default()
@@ -350,8 +506,8 @@ impl Popup {
             }
         }
         let mut label = prompt.label.clone();
-        if let Some(b) = &backend {
-            label.push_str(&format!("  ·  {}", b.key));
+        if let Some(cue) = run_cue(&prompt, backend.as_ref()) {
+            label.push_str(&format!(" — {cue}"));
         }
         if mode == Some("tmux") {
             label.push_str("  ·  tmux");
@@ -684,7 +840,7 @@ impl Popup {
                                 div()
                                     .truncate()
                                     .text_color(if ok && sel { fg } else { sub })
-                                    .child(p.label.clone()),
+                                    .child(p.display()),
                             )
                             .children(p.reason.clone().filter(|_| !ok).map(|r| {
                                 div()
@@ -730,12 +886,21 @@ impl Popup {
                         } else {
                             ""
                         };
+                        // A harness row already says "Harness"; an api row says where it is.
+                        let place = match b.locality.as_deref() {
+                            Some(l) if b.kind != LlmBackendKind::Harness => format!("  ·  {l}"),
+                            _ => String::new(),
+                        };
                         row("llm-backend", i, sel, cx)
                             .flex()
                             .gap(px(8.))
                             .text_color(if sel { fg } else { sub })
                             .child(div().w(px(70.)).flex_none().text_color(sub).child(kind))
-                            .child(div().truncate().child(format!("{}{default}", b.label)))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(format!("{}{default}{place}", b.label)),
+                            )
                     })
                     .collect();
                 Some(
@@ -746,6 +911,37 @@ impl Popup {
                         .gap(px(2.))
                         .child(title(format!("Backend for {label}  ·  j/k  Enter  Esc")))
                         .children(rows)
+                        .into_any_element(),
+                )
+            }
+            // Same shape and words as the shell confirm.
+            Overlay::LlmConfirm => {
+                let p = self.llm.confirm.as_ref()?;
+                let target = run_cue(&p.prompt, p.backend.as_ref())
+                    .unwrap_or_else(|| "its backend".to_string());
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .max_w(px(560.))
+                        .child(
+                            div()
+                                .text_color(urgent)
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!("This clip {}.", p.reason)),
+                        )
+                        .child(
+                            div()
+                                .text_color(fg)
+                                .child(format!("Send it to  {target}  ({})?", p.prompt.label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(small)
+                                .text_color(sub)
+                                .child("y send  ·  any other key cancels"),
+                        )
                         .into_any_element(),
                 )
             }
@@ -820,6 +1016,67 @@ impl Popup {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod cue_tests {
+    use super::{confirm_reason, inspect_still_wanted, run_cue};
+    use crate::keymap::Overlay;
+
+    #[test]
+    fn a_stale_inspect_reply_is_dropped() {
+        // Still on the same check, clip and list: act on it.
+        assert!(inspect_still_wanted(3, 3, 7, 7, Overlay::LlmPrompts));
+        assert!(inspect_still_wanted(3, 3, 7, 7, Overlay::LlmBackends));
+        // Esc while it was in flight.
+        assert!(!inspect_still_wanted(3, 3, 7, 7, Overlay::None));
+        // Another clip selected and its list opened before the reply.
+        assert!(!inspect_still_wanted(3, 3, 7, 8, Overlay::LlmPrompts));
+        // Reopened on the same clip, or a newer check started: a newer token.
+        assert!(!inspect_still_wanted(3, 4, 7, 7, Overlay::LlmPrompts));
+        // A run or confirm already took over the overlay.
+        assert!(!inspect_still_wanted(3, 3, 7, 7, Overlay::LlmResult));
+        assert!(!inspect_still_wanted(3, 3, 7, 7, Overlay::LlmConfirm));
+    }
+    use clipborg_ipc::{InspectResp, LlmBackend, LlmPrompt};
+
+    fn prompt(json: &str) -> LlmPrompt {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn the_run_title_names_the_backend_it_goes_to() {
+        let p = prompt(r#"{"id":"s","label":"S","backend":"anthropic/m","locality":"remote"}"#);
+        assert_eq!(run_cue(&p, None).as_deref(), Some("anthropic/m · remote"));
+        let local: LlmBackend = serde_json::from_str(
+            r#"{"kind":"api","key":"ollama/q","label":"ollama ▸ q","locality":"local"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_cue(&p, Some(&local)).as_deref(),
+            Some("ollama/q · local")
+        );
+        let h: LlmBackend = serde_json::from_str(
+            r#"{"kind":"harness","key":"claude","label":"Claude","locality":"harness"}"#,
+        )
+        .unwrap();
+        assert_eq!(run_cue(&p, Some(&h)).as_deref(), Some("harness Claude"));
+        // An older daemon: no cue, the title stays the bare label.
+        assert_eq!(run_cue(&prompt(r#"{"id":"s","label":"S"}"#), None), None);
+    }
+
+    #[test]
+    fn a_secret_or_an_unchecked_clip_asks() {
+        let rule = Ok(InspectResp {
+            secret: Some("gitlab-pat".into()),
+        });
+        assert_eq!(
+            confirm_reason(&rule).as_deref(),
+            Some("looks like a credential (gitlab-pat)")
+        );
+        assert_eq!(confirm_reason(&Ok(InspectResp { secret: None })), None);
+        assert!(confirm_reason(&Err(anyhow::anyhow!("gone"))).is_some());
     }
 }
 

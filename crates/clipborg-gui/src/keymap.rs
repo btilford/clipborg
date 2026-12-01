@@ -103,6 +103,9 @@ pub enum Overlay {
     LlmPrompts,
     /// `h` on a prompt: which harness or provider/model this run goes to.
     LlmBackends,
+    /// "This clip looks like a credential — send it to <backend>?" before a run whose
+    /// backend isn't known to be local. y sends, anything else cancels.
+    LlmConfirm,
     /// A run's answer, streaming in or done: copy, store, scroll, or discard.
     LlmResult,
 }
@@ -407,7 +410,7 @@ pub fn map(k: &Key, s: &State) -> Option<Cmd> {
             };
         }
         // Only `y` runs: Enter would be too easy to hit by reflex on a secret.
-        Overlay::ShellConfirm => {
+        Overlay::ShellConfirm | Overlay::LlmConfirm => {
             return Some(if k.bare("y") {
                 OverlayAccept
             } else {
@@ -861,6 +864,13 @@ mod tests {
         };
         assert_eq!(m("y", sc), Some(OverlayAccept));
         assert_eq!(m("enter", sc), Some(OverlayClose), "Enter does not confirm");
+        let lc = State {
+            overlay: Overlay::LlmConfirm,
+            ..Default::default()
+        };
+        assert_eq!(m("y", lc), Some(OverlayAccept));
+        assert_eq!(m("enter", lc), Some(OverlayClose), "Enter does not send");
+        assert_eq!(m("shift-y", lc), Some(OverlayClose), "only a bare y sends");
         assert_eq!(
             m("j", c),
             Some(CommandPush("j".into())),

@@ -390,6 +390,20 @@ how to run it), `t` forces a background tmux session, `T` a foreground run, and 
 picks a different harness for this run only. `?` anywhere in the TUI opens the help
 screen, which documents all of this.
 
+**Where the clip goes.** Every picker row, and the run's title, names the backend and
+whether it leaves the machine: `Summarize — anthropic/claude-haiku-4-5 · remote`,
+`Explain — ollama/qwen3 · local`, or `Rewrite — harness claude`. An api provider is
+`local` when its `base_url` host is loopback (`localhost`, `127.0.0.0/8`, `::1`) and
+`remote` otherwise. A harness is a local process, but what it does with the clip is up to
+it (a CLI agent usually calls a remote API), so it is labelled `harness`, not `local`.
+
+**Credential confirm.** Sending a clip that matches a built-in credential pattern (checked
+whatever `skip_secrets` says) to a `remote` or `harness` backend asks first:
+`This clip looks like a credential (<rule>). Send it to <backend>? (y/N)`. Only `y` sends;
+any other key cancels. A `local` backend doesn't ask. The GUI popup and the QuickShell
+dialog show the same cue and ask the same question, naming the prompt too:
+`… Send it to <backend> (<prompt>)?`. They also ask when the clip couldn't be checked.
+
 Database: `~/.local/share/clipborg/db.sqlite3`. Images:
 `~/.local/share/clipborg/images/`.
 
@@ -431,8 +445,10 @@ Worth knowing before you run a clipboard manager at all:
   `title_regex`) for shapes you never want stored, and `clipborg delete --pattern` to
   remove what already is.
 - **LLM prompt actions send entry content to whatever backend you configured.** A harness is
-  a local subprocess; an `[[llm.providers]]` entry is an HTTPS request to a third party.
-  Nothing is sent anywhere unless you run a prompt.
+  a local subprocess (which may call a remote API itself); an `[[llm.providers]]` entry is an
+  HTTP request to its `base_url`: a third party, unless that host is loopback. Every picker
+  marks which (`· local`, `· remote`, `harness`). Nothing is sent anywhere unless you run a
+  prompt.
 - **Previews load nothing from the network unless you opt in.** Rendering a copied
   `![](https://tracker/pixel.gif)` would tell its host what you copied, so both GUIs show
   remote images as links. `[remote] preview_images = "ask"` (or `"on"`) lets the **daemon**
