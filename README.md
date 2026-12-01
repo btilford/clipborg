@@ -499,6 +499,18 @@ Worth knowing before you run a clipboard manager at all:
   clipborg command runs, so upgrading is enough — there is nothing to chmod by hand.
 - **`clipborg edit` round-trips through a temp file**, created `0600` and exclusively, so a
   clip being edited is not readable by other users of a shared `/tmp` either.
+- **The control socket is yours alone, from both ends.** The daemon listens on
+  `$XDG_RUNTIME_DIR/clipborg.sock`; with no runtime dir (macOS, or Linux outside a
+  systemd/elogind session) it sits beside the data instead (`$XDG_DATA_HOME`, else
+  `~/.local/share` on Linux; `~/Library/Application Support` on macOS). Only with neither
+  does it fall back to the temp dir, and then in a private `<temp>/clipborg-<uid>/`, which
+  must be a real directory you own with mode `0700` — anything else is an error naming the
+  path, never silently used. The socket is `0600`; the daemon refuses connections from
+  other users, and the CLI and GUIs refuse a socket another user is listening on ("owned by
+  uid N, not you; refusing") instead of sending it your requests. A daemon that finds
+  another user's listener on its path stops with that error rather than reporting "already
+  running". The QuickShell dialog can't check the listener's owner, so it only ever looks in
+  the runtime or data dir — never the shared `/tmp`.
 - **Password-manager offers are never read**, not merely not stored: on Wayland an offer
   carrying `x-kde-passwordManagerHint` is skipped before the content is fetched, and the
   macOS backend does the same for `org.nspasteboard.ConcealedType`. A clipboard manager that
