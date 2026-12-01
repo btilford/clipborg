@@ -348,15 +348,45 @@ pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let path = entry_path(e).unwrap_or_default();
     let dir = entry_dir(e);
     let basename = entry_basename(&dir);
-    template
-        .replace("{content_urlenc}", &urlencode(&content))
-        .replace("{content}", &content)
-        .replace("{url}", &content)
-        .replace("{path}", &path)
-        .replace("{dir}", &dir)
-        .replace("{basename}", &basename)
-        .replace("{id}", &e.id.to_string())
-        .replace("{first_line}", &e.preview)
+    let id = e.id.to_string();
+    let urlenc = urlencode(&content);
+    let values: [(&str, &str); 8] = [
+        ("{content_urlenc}", &urlenc),
+        ("{content}", &content),
+        ("{url}", &content),
+        ("{path}", &path),
+        ("{dir}", &dir),
+        ("{basename}", &basename),
+        ("{id}", &id),
+        ("{first_line}", &e.preview),
+    ];
+    substitute_once(template, &values)
+}
+
+/// Replace each placeholder token found in `template` with its value, in one
+/// left-to-right pass. Substituted text is never scanned again: chained
+/// `.replace()` calls re-expanded placeholders that arrived *inside* the
+/// content, so a clip of `{url}` repeated grew quadratically and `{path}`/`{id}`
+/// pulled entry metadata into whatever the template fed.
+fn substitute_once(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match values.iter().find(|(token, _)| rest.starts_with(token)) {
+            Some((token, value)) => {
+                out.push_str(value);
+                rest = &rest[token.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn render(template: &[String], e: &Entry) -> Vec<String> {
@@ -472,6 +502,31 @@ mod tests {
         let e = entry("file-path", Some("/tmp/sub/file.txt"));
         let rendered = render_one("{path} in {dir} ({basename})", &e);
         assert_eq!(rendered, "/tmp/sub/file.txt in /tmp/sub (sub)");
+    }
+
+    /// Placeholders are a property of the template: text substituted into it is
+    /// never scanned again, so a clip can't pull in metadata or grow itself.
+    #[test]
+    fn substituted_content_is_not_re_expanded() {
+        let e = entry("text", Some("{url}{path}{id}{dir}{first_line}"));
+        assert_eq!(
+            render_one("<{content}>", &e),
+            "<{url}{path}{id}{dir}{first_line}>"
+        );
+
+        let bomb = "{url}".repeat(1000);
+        let e = entry("text", Some(&bomb));
+        assert_eq!(render_one("{content}", &e), bomb);
+        assert_eq!(render_one("{url}", &e), bomb);
+    }
+
+    #[test]
+    fn unknown_and_partial_placeholders_pass_through() {
+        let e = entry("text", Some("x"));
+        assert_eq!(
+            render_one("{{content}} {nope} {content", &e),
+            "{x} {nope} {content"
+        );
     }
 
     #[test]
