@@ -61,6 +61,12 @@ pub(super) struct LlmState {
     pending: Option<LlmPrompt>,
     /// A run waiting on the credential confirm.
     confirm: Option<PendingRun>,
+    /// Bumped by every `inspect` a run starts and by every reopen of the list, so a reply
+    /// that arrives after the user moved on is recognised as stale and dropped.
+    check_seq: u64,
+    /// An `inspect` for a run is in flight: Enter is ignored until it answers, so a
+    /// double Enter can't start two runs.
+    inspecting: bool,
     run: Option<LlmRun>,
     /// Bumped by every run and every discard. A stream's frames are dropped once it no
     /// longer matches, and dropping the stream closes its connection.
@@ -76,6 +82,8 @@ pub(super) struct LlmState {
 
 /// A run held back by the credential confirm, with what the confirm says.
 pub(super) struct PendingRun {
+    /// The clip that was checked — the one the run sends, whatever is selected by then.
+    id: i64,
     prompt: LlmPrompt,
     mode: Option<String>,
     backend: Option<LlmBackend>,
@@ -98,6 +106,22 @@ fn run_cue(prompt: &LlmPrompt, backend: Option<&LlmBackend>) -> Option<String> {
         ),
         None => cue_text(prompt.backend.as_deref(), prompt.locality.as_deref()),
     }
+}
+
+/// Whether an `inspect` reply still belongs to what is on screen: the same check (no newer
+/// one, no reopen since), the same clip, and the prompt list or backend picker still open.
+/// Anything else — Esc while it was in flight, another clip, another Ctrl-L — drops it,
+/// so a reply about one clip never sends, or asks about, another.
+fn inspect_still_wanted(
+    token: u64,
+    check_seq: u64,
+    checked_id: i64,
+    for_id: i64,
+    overlay: Overlay,
+) -> bool {
+    token == check_seq
+        && checked_id == for_id
+        && matches!(overlay, Overlay::LlmPrompts | Overlay::LlmBackends)
 }
 
 /// What the confirm needs to say, given the `inspect` answer: `None` = send without asking.
@@ -206,6 +230,7 @@ impl Popup {
             return self.say("E35: no clip selected");
         };
         self.llm.for_id = id;
+        self.llm_forget_check();
         self.request(
             Request::LlmPrompts(EntryReq::id(id)),
             cx,
@@ -239,6 +264,7 @@ impl Popup {
             return self.say("E35: no clip selected");
         };
         self.llm.for_id = id;
+        self.llm_forget_check();
         self.request(
             Request::LlmPrompts(EntryReq::id(id)),
             cx,
@@ -372,6 +398,12 @@ impl Popup {
         });
     }
 
+    /// Forget any `inspect` in flight: its reply will be dropped as stale.
+    fn llm_forget_check(&mut self) {
+        self.llm.check_seq += 1;
+        self.llm.inspecting = false;
+    }
+
     /// Run `prompt`, unless its backend isn't known to be local and the clip looks like a
     /// credential (or couldn't be checked): then the confirm asks first.
     fn run_llm(
@@ -381,13 +413,20 @@ impl Popup {
         backend: Option<LlmBackend>,
         cx: &mut Context<Self>,
     ) {
+        // A second Enter while the clip is being checked would start a second run.
+        if self.llm.inspecting {
+            return;
+        }
+        let id = self.llm.for_id;
         let locality = backend
             .as_ref()
             .map_or_else(|| prompt.locality(), LlmBackend::locality);
         if !locality.needs_secret_confirm() {
-            return self.start_run(prompt, mode, backend, cx);
+            return self.start_run(id, prompt, mode, backend, cx);
         }
-        let id = self.llm.for_id;
+        self.llm.check_seq += 1;
+        self.llm.inspecting = true;
+        let token = self.llm.check_seq;
         let mode = mode.map(String::from);
         let check = cx
             .background_executor()
@@ -395,10 +434,23 @@ impl Popup {
         cx.spawn(async move |this, cx| {
             let res = check.await;
             let _ = this.update(cx, |this, cx| {
+                if token == this.llm.check_seq {
+                    this.llm.inspecting = false;
+                }
+                if !inspect_still_wanted(
+                    token,
+                    this.llm.check_seq,
+                    id,
+                    this.llm.for_id,
+                    this.overlay,
+                ) {
+                    return;
+                }
                 match confirm_reason(&res) {
                     Some(reason) => {
                         this.llm.pending = None;
                         this.llm.confirm = Some(PendingRun {
+                            id,
                             prompt,
                             mode,
                             backend,
@@ -406,7 +458,7 @@ impl Popup {
                         });
                         this.overlay = Overlay::LlmConfirm;
                     }
-                    None => this.start_run(prompt, mode.as_deref(), backend, cx),
+                    None => this.start_run(id, prompt, mode.as_deref(), backend, cx),
                 }
                 cx.notify();
             });
@@ -418,7 +470,7 @@ impl Popup {
     pub(super) fn llm_confirm_accept(&mut self, cx: &mut Context<Self>) {
         self.overlay = Overlay::None;
         if let Some(p) = self.llm.confirm.take() {
-            self.start_run(p.prompt, p.mode.as_deref(), p.backend, cx);
+            self.start_run(p.id, p.prompt, p.mode.as_deref(), p.backend, cx);
         }
     }
 
@@ -428,15 +480,18 @@ impl Popup {
         self.say("not sent");
     }
 
+    /// Send the run for clip `id` — passed in, never read from `for_id` here, so a run is
+    /// always for the clip that was checked.
     fn start_run(
         &mut self,
+        id: i64,
         prompt: LlmPrompt,
         mode: Option<&str>,
         backend: Option<LlmBackend>,
         cx: &mut Context<Self>,
     ) {
         let mut req = LlmReq {
-            id: Some(self.llm.for_id),
+            id: Some(id),
             prompt: Some(prompt.id.clone()),
             mode: mode.map(String::from),
             ..Default::default()
@@ -966,7 +1021,24 @@ impl Popup {
 
 #[cfg(test)]
 mod cue_tests {
-    use super::{confirm_reason, run_cue};
+    use super::{confirm_reason, inspect_still_wanted, run_cue};
+    use crate::keymap::Overlay;
+
+    #[test]
+    fn a_stale_inspect_reply_is_dropped() {
+        // Still on the same check, clip and list: act on it.
+        assert!(inspect_still_wanted(3, 3, 7, 7, Overlay::LlmPrompts));
+        assert!(inspect_still_wanted(3, 3, 7, 7, Overlay::LlmBackends));
+        // Esc while it was in flight.
+        assert!(!inspect_still_wanted(3, 3, 7, 7, Overlay::None));
+        // Another clip selected and its list opened before the reply.
+        assert!(!inspect_still_wanted(3, 3, 7, 8, Overlay::LlmPrompts));
+        // Reopened on the same clip, or a newer check started: a newer token.
+        assert!(!inspect_still_wanted(3, 4, 7, 7, Overlay::LlmPrompts));
+        // A run or confirm already took over the overlay.
+        assert!(!inspect_still_wanted(3, 3, 7, 7, Overlay::LlmResult));
+        assert!(!inspect_still_wanted(3, 3, 7, 7, Overlay::LlmConfirm));
+    }
     use clipborg_ipc::{InspectResp, LlmBackend, LlmPrompt};
 
     fn prompt(json: &str) -> LlmPrompt {
