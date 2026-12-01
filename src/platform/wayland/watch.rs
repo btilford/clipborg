@@ -45,10 +45,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
             }
             Event::Selection { id } => {
                 // replace any not-yet-processed selection; destroy the stale offer
-                if let Some(old) = state.pending_selection.take() {
-                    state.offers.remove(&old.id());
-                    old.destroy();
-                }
+                state.discard_pending_selection();
                 state.pending_selection = id;
             }
             // never capture primary selection (mouse-select flood)

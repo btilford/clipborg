@@ -96,7 +96,7 @@ impl WaylandWatcher {
         }
         let _device = data_manager.get_data_device(&seat, &qh, ());
 
-        Ok(Self {
+        let mut watcher = Self {
             conn,
             queue,
             state: State {
@@ -111,7 +111,26 @@ impl WaylandWatcher {
                 max_text_bytes,
                 max_image_bytes,
             },
-        })
+        };
+
+        // A new data-control device is sent the *current* selection straight away. That clip
+        // was copied before this daemon existed — on a restart, it is very likely one already in
+        // the db, or one the user deliberately pruned — so it is not a clipboard change and is
+        // not captured. One roundtrip delivers it; then it is dropped unread. Same rule as the
+        // macOS backend, which starts from the pasteboard's current `changeCount`.
+        watcher.queue.roundtrip(&mut watcher.state)?;
+        watcher.state.discard_pending_selection();
+        Ok(watcher)
+    }
+}
+
+impl State {
+    /// Drop a selection that will not be captured, along with its offer and mime list.
+    fn discard_pending_selection(&mut self) {
+        if let Some(old) = self.pending_selection.take() {
+            self.offers.remove(&old.id());
+            old.destroy();
+        }
     }
 }
 
