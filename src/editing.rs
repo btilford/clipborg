@@ -121,9 +121,10 @@ mod tests {
 
     #[test]
     fn an_unreadable_result_still_removes_the_scratch_file() {
-        // The editor exits 0 but leaves the file unreadable, so the read-back fails.
+        // The editor exits 0 but swaps the file for a link to a directory, so the read-back
+        // fails (EISDIR) — even as root, which `chmod 000` would not stop.
         let m = marker("unreadable");
-        let editor = recording_editor(&m, "chmod 000 \"$1\"");
+        let editor = recording_editor(&m, "rm -f \"$1\"; ln -s / \"$1\"");
         assert!(edit_with(&editor, "secret").is_err());
         let scratch = scratch_path(&m);
         assert!(!scratch.exists(), "left behind: {}", scratch.display());
