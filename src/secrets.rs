@@ -56,8 +56,8 @@ pub struct SecretPattern {
     /// leading literals — which can filter less than upstream, never more.
     ///
     /// This exists for `clipborg insert`, which runs on every nvim yank: compiling the
-    /// whole table costs ~180 ms (214 patterns, release build), and a 180 ms tax on `y` is
-    /// not a thing anyone would accept. Ordinary text contains none of these literals, so
+    /// whole table costs ~180 ms (measured at 214 patterns, release build), and a 180 ms
+    /// tax on `y` is not a thing anyone would accept. Ordinary text contains none of these literals, so
     /// the common path compiles nothing at all.
     ///
     /// Empty means the prefilter could not be established — compile and run it

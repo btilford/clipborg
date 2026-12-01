@@ -450,7 +450,7 @@ impl Default for LlmConfig {
             // No vendor default. clipborg ships no harness list: which CLIs exist, and what
             // they're called, is exactly the kind of knowledge that is stale a release later.
             // `clipborg init` probes `$PATH` and *writes* the harnesses it finds into config,
-            // where they are visible and deletable — see PLAN-config-features.md.
+            // where they are visible and deletable.
             default_harness: None,
             copy_result: true,
             // Auto-insert defaults to off: capture-mode output is shown in the
