@@ -184,10 +184,11 @@ search the list has focus over.
 
 The list says why it is empty, in the same words as the TUI and the GPUI popup (the strings
 are duplicated from `crates/clipborg-ipc/src/empty.rs`): `Nothing copied yet`,
-`No clips match …` (the search and/or the tab), `No live nvim registers`, or
-`clipborg daemon not running` with how to start it. The last one replaces the rows as soon
+`No clips match …` (the search and/or the tab, then how to widen it: `clear the search box ·
+Alt+1 shows all`), `No live nvim registers`, or `clipborg daemon not running` with how to
+start it (`run clipborg daemon (or: systemctl --user start clipborg)`). The last one replaces the rows as soon
 as the list socket errors, and clears when the respawned socket connects. A first query
-slower than 150 ms shows `Loading…`.
+slower than 150 ms shows `Loading…`, which then stays up at least 300 ms so it never flashes.
 
 ## Preview
 

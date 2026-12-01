@@ -459,15 +459,18 @@ The list pane says why it is empty, in the same words as the TUI and the QuickSh
 (they live in `clipborg_ipc::empty`):
 
 - `Nothing copied yet`: no clips, nothing narrowing the list.
-- `No clips match "foo" in images`: the search, the tab, or both, match nothing.
-- `clipborg daemon not running`, with how to start it (`systemctl --user start
-  clipborg.service`, or `clipborg daemon`). Shown when a request cannot reach the socket, and
-  it replaces the rows, which are stale by then. The `subscribe` feed notices the daemon
+- `No clips match "foo" in images`: the search, the tab, or both, match nothing. Under it,
+  how to widen the list: `clear the search box · Alt+1 shows all`.
+- `clipborg daemon not running`, with how to start it (`run clipborg daemon (or:
+  systemctl --user start clipborg)`). Shown when a request cannot reach the socket, and
+  it replaces the rows, which are stale by then. The raw connect error is not repeated in
+  the status line meanwhile. The `subscribe` feed notices the daemon
   going and coming back, so the list recovers by itself.
 - `No live nvim registers` on the registers tab.
 
 The first query of an open shows nothing for 150 ms and then `Loading…`, so a fast answer
-never flashes it.
+never flashes it; once shown, `Loading…` stays at least 300 ms, so a slightly slower one
+doesn't either.
 
 ## Open and close
 

@@ -1005,6 +1005,7 @@ PanelWindow {
         // Not asked yet: blank, then "Loading…", never a stale "Nothing copied yet".
         answered = false;
         loadingShown = false;
+        loadingHold.stop();
         treeMode = false;
         collapsed = ({});
         bulkMode = false;
@@ -1065,19 +1066,30 @@ PanelWindow {
         // empty::LOADING_DELAY_MS: a fast answer never flashes "Loading…"
         interval: 150
         running: root.visible && !root.answered && !root.daemonDown
-        onTriggered: root.loadingShown = true
+        onTriggered: {
+            root.loadingShown = true;
+            loadingHold.restart();
+        }
+    }
+    Timer {
+        // empty::LOADING_MIN_MS: once up, "Loading…" stays this long, so an answer that lands
+        // just after the delay doesn't flash it for one frame.
+        id: loadingHold
+        interval: 300
     }
     // { title, hint } for the list pane, or null to show the rows.
     readonly property var emptyState: {
         if (root.daemonDown)
-            return { title: "clipborg daemon not running", hint: "start it: systemctl --user start clipborg.service  (or run: clipborg daemon)" };
+            return { title: "clipborg daemon not running", hint: "run clipborg daemon (or: systemctl --user start clipborg)" };
+        if (root.loadingShown && loadingHold.running)
+            return { title: "Loading…", hint: "" };
         if (root.results.length > 0)
             return null;
         if (!root.answered)
             return root.loadingShown ? { title: "Loading…", hint: "" } : null;
         const q = root.query.trim();
-        // "🖼 images" -> "images", as the GPUI popup names it
-        const t = root.tab.categories !== "" ? root.tab.label.split(" ").pop() : "";
+        // "🖼 images" -> "images": empty::describe_filter's one casing, lower case, no icon
+        const t = root.tab.categories !== "" ? root.tab.label.split(" ").pop().toLowerCase() : "";
         let f = "";
         if (q && t)
             f = "\"" + q + "\" in " + t;
@@ -1085,8 +1097,15 @@ PanelWindow {
             f = "\"" + q + "\"";
         else if (t)
             f = "the " + t + " tab";
+        // empty::no_match_hint, in this dialog's keys: no key clears the search box (it is
+        // plain text), Alt+1 is the `all` tab.
+        const widen = [];
+        if (q)
+            widen.push("clear the search box");
+        if (t)
+            widen.push("Alt+1 shows all");
         if (f)
-            return { title: "No clips match " + f, hint: "" };
+            return { title: "No clips match " + f, hint: widen.join(" · ") };
         if (root.tab.registers)
             return { title: "No live nvim registers", hint: "is nvim running?" };
         return { title: "Nothing copied yet", hint: "copy something and it shows up here" };

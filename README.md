@@ -234,7 +234,8 @@ A run that fails keeps its dialog open with the error at the top in the urgent c
 The same error stays in the status line, also in the urgent colour, until the next key.
 
 An empty list says why: `Nothing copied yet`, or `No clips match …` naming the search,
-filter and tab in force. The TUI reads the database directly, so it needs no daemon to
+filter and tab in force, with how to widen it (`Esc clears the search · 1 shows all`). The
+TUI reads the database directly, so it needs no daemon to
 show history and has no "daemon not running" state.
 
 ## Config

@@ -13,9 +13,9 @@ pub const NOTHING_COPIED: &str = "Nothing copied yet";
 pub const NOTHING_COPIED_HINT: &str = "copy something and it shows up here";
 /// The list query could not reach `clipborg.sock`. The GUIs only: the TUI reads the db itself.
 pub const DAEMON_DOWN: &str = "clipborg daemon not running";
-/// How to start it, for the unit `packaging/linux/clipborg.service` installs or a bare run.
-pub const DAEMON_DOWN_HINT: &str =
-    "start it: systemctl --user start clipborg.service  (or run: clipborg daemon)";
+/// How to start it: the bare command first (it works everywhere), then the unit
+/// `packaging/linux/clipborg.service` installs.
+pub const DAEMON_DOWN_HINT: &str = "run clipborg daemon (or: systemctl --user start clipborg)";
 /// The registers tab with nothing to show: there is no history to be empty, only nvim.
 pub const NO_REGISTERS: &str = "No live nvim registers";
 pub const NO_REGISTERS_HINT: &str = "is nvim running?";
@@ -23,6 +23,15 @@ pub const NO_REGISTERS_HINT: &str = "is nvim running?";
 /// answer never flashes it.
 pub const LOADING: &str = "Loading…";
 pub const LOADING_DELAY_MS: u64 = 150;
+/// Once shown, "Loading…" stays up at least this long, so an answer that lands just after
+/// [`LOADING_DELAY_MS`] doesn't flash it for one frame.
+pub const LOADING_MIN_MS: u64 = 300;
+
+/// Whether "Loading…", shown `shown_ms_ago` (`None`: never shown), must stay up a while longer
+/// even though the answer is in: see [`LOADING_MIN_MS`].
+pub fn loading_held(shown_ms_ago: Option<u64>) -> bool {
+    shown_ms_ago.is_some_and(|ms| ms < LOADING_MIN_MS)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmptyState {
@@ -54,6 +63,8 @@ impl EmptyState {
         }
     }
 
+    /// The dimmed next step under the title. A no-match list has none here: its next step
+    /// names the surface's own keys, see [`Self::hint_with`].
     pub fn hint(&self) -> Option<&'static str> {
         match self {
             Self::NothingCopied => Some(NOTHING_COPIED_HINT),
@@ -62,19 +73,67 @@ impl EmptyState {
             Self::NoRegisters => Some(NO_REGISTERS_HINT),
         }
     }
+
+    /// [`Self::hint`], plus a no-match list's [`no_match_hint`]: `searched` when a search
+    /// narrows the list, `on_tab` when a category tab does, and the surface's keys.
+    pub fn hint_with(
+        &self,
+        searched: bool,
+        on_tab: bool,
+        clear_search: Option<&str>,
+        all_tab: Option<&str>,
+    ) -> Option<String> {
+        match self {
+            Self::NoMatch(_) => no_match_hint(searched, on_tab, clear_search, all_tab),
+            _ => self.hint().map(String::from),
+        }
+    }
+}
+
+/// How to widen a list that matches nothing, in one surface's keys: `Esc clears the search ·
+/// 1 shows all`. `clear_search` is the key that clears the search, `None` where there is none
+/// (the GUIs' search box is edited like any text); `all_tab` the key for the tab that shows
+/// everything, `None` when there is no such tab. `None` when nothing narrows the list.
+pub fn no_match_hint(
+    searched: bool,
+    on_tab: bool,
+    clear_search: Option<&str>,
+    all_tab: Option<&str>,
+) -> Option<String> {
+    let search = searched.then(|| match clear_search {
+        Some(k) => format!("{k} clears the search"),
+        None => "clear the search box".to_string(),
+    });
+    let tab = all_tab.filter(|_| on_tab).map(|k| format!("{k} shows all"));
+    match (search, tab) {
+        (Some(s), Some(t)) => Some(format!("{s} · {t}")),
+        (s, t) => s.or(t),
+    }
 }
 
 /// The `<filter>` in "No clips match <filter>": the typed search (quoted) and the tab it was
 /// typed on. `tab` is `None` on a tab that shows everything. `None` when nothing narrows the
 /// list.
+///
+/// The tab is named in one casing on every surface: lower case, without the label's leading
+/// icon (`🖼 images` → `images`), as the GUIs' tab bars show it.
 pub fn describe_filter(search: Option<&str>, tab: Option<&str>) -> Option<String> {
     let search = search.map(str::trim).filter(|s| !s.is_empty());
+    let tab = tab.map(tab_name);
     match (search, tab) {
         (Some(s), Some(t)) => Some(format!("\"{s}\" in {t}")),
         (Some(s), None) => Some(format!("\"{s}\"")),
         (None, Some(t)) => Some(format!("the {t} tab")),
         (None, None) => None,
     }
+}
+
+/// A tab label as [`describe_filter`] names it: lower case, leading icon dropped.
+fn tab_name(label: &str) -> String {
+    label
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim()
+        .to_lowercase()
 }
 
 #[cfg(test)]
@@ -98,10 +157,10 @@ mod tests {
         let f = describe_filter(None, Some("Images"));
         assert_eq!(
             EmptyState::pick(false, false, f).title(),
-            "No clips match the Images tab"
+            "No clips match the images tab"
         );
         let f = describe_filter(Some("foo"), Some("Images"));
-        assert_eq!(f.as_deref(), Some("\"foo\" in Images"));
+        assert_eq!(f.as_deref(), Some("\"foo\" in images"));
         assert!(EmptyState::pick(false, false, f).hint().is_none());
     }
 
@@ -127,5 +186,67 @@ mod tests {
             EmptyState::pick(false, true, f),
             EmptyState::NoMatch(_)
         ));
+    }
+
+    /// One casing on every surface: the TUI passes its label with the icon (`🖼 images`),
+    /// a user tab can be capitalised, the GUIs pass the bare lower-case name.
+    #[test]
+    fn the_tab_is_named_lower_case_without_its_icon() {
+        for label in ["🖼 images", "Images", "images", "  ✉ Images "] {
+            assert_eq!(
+                describe_filter(None, Some(label)).as_deref(),
+                Some("the images tab"),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_match_says_how_to_widen_in_the_surfaces_keys() {
+        let tui = |searched, on_tab| no_match_hint(searched, on_tab, Some("Esc"), Some("1"));
+        assert_eq!(
+            tui(true, true).as_deref(),
+            Some("Esc clears the search · 1 shows all")
+        );
+        assert_eq!(tui(true, false).as_deref(), Some("Esc clears the search"));
+        assert_eq!(tui(false, true).as_deref(), Some("1 shows all"));
+        assert_eq!(tui(false, false), None);
+        // the GUIs: no clear key, the search box is plain text
+        assert_eq!(
+            no_match_hint(true, true, None, Some("Alt+1")).as_deref(),
+            Some("clear the search box · Alt+1 shows all")
+        );
+        // no all tab to go to: only the search part
+        assert_eq!(
+            no_match_hint(true, true, Some("Esc"), None).as_deref(),
+            Some("Esc clears the search")
+        );
+        // through the state: a no-match list gets it, the others keep their own hint
+        let f = describe_filter(Some("foo"), Some("images"));
+        let s = EmptyState::pick(false, false, f);
+        assert_eq!(
+            s.hint_with(true, true, Some("Esc"), Some("1")).as_deref(),
+            Some("Esc clears the search · 1 shows all")
+        );
+        assert_eq!(
+            EmptyState::NothingCopied
+                .hint_with(false, false, Some("Esc"), Some("1"))
+                .as_deref(),
+            Some(NOTHING_COPIED_HINT)
+        );
+    }
+
+    #[test]
+    fn the_daemon_hint_leads_with_the_bare_command() {
+        assert!(DAEMON_DOWN_HINT.starts_with("run clipborg daemon"));
+        assert!(!DAEMON_DOWN_HINT.contains("  "), "no double space");
+    }
+
+    #[test]
+    fn loading_once_shown_stays_up_a_minimum() {
+        assert!(!loading_held(None), "never shown: nothing to hold");
+        assert!(loading_held(Some(0)));
+        assert!(loading_held(Some(LOADING_MIN_MS - 1)));
+        assert!(!loading_held(Some(LOADING_MIN_MS)));
     }
 }

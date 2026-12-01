@@ -3067,8 +3067,33 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
     if app.rows.is_empty() {
         let state = list_empty_state(&app.filter, db::now(), app.tab());
-        draw_empty_state(f, area, &state, theme);
+        let hint = list_empty_hint(&state, &app.filter, db::now(), app.tab(), &app.tabs);
+        draw_empty_state(f, area, &state, hint.as_deref(), theme);
     }
+}
+
+/// The dimmed line under the empty state. A list that matches nothing says how to widen it
+/// in this front-end's keys: `Esc` clears the search and filters, a digit goes to the tab
+/// that shows everything (if there is one, within the 1-9 the digits reach).
+fn list_empty_hint(
+    state: &clipborg_ipc::empty::EmptyState,
+    filter: &ListFilter,
+    now: i64,
+    tab: &crate::config::ResolvedTab,
+    tabs: &[crate::config::ResolvedTab],
+) -> Option<String> {
+    let searched = active_filter_summary(filter, now, &tab.categories).is_some();
+    let all_tab = tabs
+        .iter()
+        .position(|t| t.categories.is_empty())
+        .filter(|&i| i < 9)
+        .map(|i| (i + 1).to_string());
+    state.hint_with(
+        searched,
+        !tab.categories.is_empty(),
+        Some("Esc"),
+        all_tab.as_deref(),
+    )
 }
 
 /// Which empty state the list is in. There is no "daemon not running" here: the TUI reads the
@@ -3089,11 +3114,15 @@ fn draw_empty_state(
     f: &mut ratatui::Frame,
     area: Rect,
     state: &clipborg_ipc::empty::EmptyState,
+    hint: Option<&str>,
     theme: &Theme,
 ) {
     let mut lines = vec![Line::styled(state.title(), Style::default().fg(theme.fg))];
-    if let Some(hint) = state.hint() {
-        lines.push(Line::styled(hint, Style::default().fg(theme.subtext)));
+    if let Some(hint) = hint {
+        lines.push(Line::styled(
+            hint.to_string(),
+            Style::default().fg(theme.subtext),
+        ));
     }
     let inner = Block::default().borders(Borders::ALL).inner(area);
     let h = (lines.len() as u16).min(inner.height);
@@ -4130,7 +4159,7 @@ mod tests {
         };
         assert_eq!(
             list_empty_state(&on_tab, 0, &images).title(),
-            "No clips match the Images tab"
+            "No clips match the images tab"
         );
         let both = ListFilter {
             query: Some("cat".into()),
@@ -4138,7 +4167,7 @@ mod tests {
         };
         assert_eq!(
             list_empty_state(&both, 0, &images).title(),
-            "No clips match \"/cat\" in Images"
+            "No clips match \"/cat\" in images"
         );
     }
 
@@ -4146,13 +4175,55 @@ mod tests {
     fn empty_state_is_centred_in_the_list_pane() {
         let theme = plain_theme();
         let state = list_empty_state(&ListFilter::default(), 0, &tab("All", ""));
-        let s = screen(50, 9, |f| draw_empty_state(f, f.area(), &state, &theme));
+        let s = screen(50, 9, |f| {
+            draw_empty_state(f, f.area(), &state, state.hint(), &theme)
+        });
         println!("{s}");
         let lines: Vec<&str> = s.lines().collect();
         assert!(lines[3].contains("Nothing copied yet"), "{s}");
         assert!(lines[4].contains("copy something"), "{s}");
         let title_col = lines[3].find('N').unwrap();
         assert!(title_col > 10, "not centred:\n{s}");
+    }
+
+    /// No match says how to widen the list, in the TUI's keys: Esc for the search, the digit
+    /// of the tab that shows everything for the tab.
+    #[test]
+    fn no_match_says_how_to_widen_the_list() {
+        let tabs = vec![tab("all", ""), tab("🖼 images", "image,image_path")];
+        let both = ListFilter {
+            query: Some("kittens".into()),
+            category: Some("image,image_path".into()),
+            ..Default::default()
+        };
+        let state = list_empty_state(&both, 0, &tabs[1]);
+        let hint = list_empty_hint(&state, &both, 0, &tabs[1], &tabs);
+        assert_eq!(hint.as_deref(), Some("Esc clears the search · 1 shows all"));
+        let theme = plain_theme();
+        let s = screen(60, 9, |f| {
+            draw_empty_state(f, f.area(), &state, hint.as_deref(), &theme)
+        });
+        println!("{s}");
+        assert!(s.contains("No clips match \"/kittens\" in images"), "{s}");
+        assert!(s.contains("Esc clears the search · 1 shows all"), "{s}");
+        // only a search, on the all tab: nothing to say about tabs
+        let typed = ListFilter {
+            query: Some("kittens".into()),
+            ..Default::default()
+        };
+        let state = list_empty_state(&typed, 0, &tabs[0]);
+        assert_eq!(
+            list_empty_hint(&state, &typed, 0, &tabs[0], &tabs).as_deref(),
+            Some("Esc clears the search")
+        );
+        // a tab with nothing in it, no all tab configured: no step to offer
+        let only = vec![tabs[1].clone()];
+        let on_tab = ListFilter {
+            category: Some("image,image_path".into()),
+            ..Default::default()
+        };
+        let state = list_empty_state(&on_tab, 0, &only[0]);
+        assert_eq!(list_empty_hint(&state, &on_tab, 0, &only[0], &only), None);
     }
 
     fn llm_run(rx: std::sync::mpsc::Receiver<crate::llm::api::Delta>) -> Mode {
