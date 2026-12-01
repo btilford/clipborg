@@ -229,6 +229,13 @@ match any of several tags). `m` works from either pane.
 runs in the status line while the harness works and `Esc` cancels it. `t` in
 the picker starts the harness interactively in a detached tmux session
 instead (attach with the session name shown in the status line).
+A run that fails keeps its dialog open with the error at the top in the urgent colour
+(and any partial output below it, which `i` can still save); the title says `run failed`.
+The same error stays in the status line, also in the urgent colour, until the next key.
+
+An empty list says why: `Nothing copied yet`, or `No clips match …` naming the search,
+filter and tab in force. The TUI reads the database directly, so it needs no daemon to
+show history and has no "daemon not running" state.
 
 ## Config
 

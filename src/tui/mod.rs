@@ -137,6 +137,9 @@ enum Mode {
         copy_result: bool,
         inserted: Option<i64>,
         copied: bool,
+        /// The run ended with this error. Shown inside the dialog, in `urgent`, and the
+        /// title says the run failed rather than "not inserted".
+        failed: Option<String>,
     },
     /// `?` — the keymap plus the parts that aren't guessable from it (llm modes,
     /// content types, where the db lives).
@@ -281,6 +284,9 @@ struct App {
     bulk: BulkDeleteState,
     filter: ListFilter,
     status: String,
+    /// `status` is an error: drawn in `urgent`, and cleared by the next key (the TUI's
+    /// `status_sticky`; other statuses stay until replaced).
+    status_error: bool,
     all_actions: Vec<Action>,
     llm: crate::llm::LlmConfig,
     features: crate::config::Features,
@@ -452,6 +458,12 @@ fn display_window_title(e: &Entry) -> String {
 }
 
 impl App {
+    /// An error for the status line: `urgent`, and gone at the next key.
+    fn set_error(&mut self, msg: String) {
+        self.status = msg;
+        self.status_error = true;
+    }
+
     /// `Config::tabs()` guarantees a non-empty bar and `switch_tab` clamps the index, so the
     /// current tab always exists.
     fn tab(&self) -> &crate::config::ResolvedTab {
@@ -808,6 +820,7 @@ fn run_app(
             ..Default::default()
         },
         status: "? for help".into(),
+        status_error: false,
         all_actions: config.all_actions(),
         llm: config.llm.clone(),
         features: config.features.clone(),
@@ -859,6 +872,13 @@ fn run_app(
         };
         if key.kind != KeyEventKind::Press {
             continue;
+        }
+        // An error status has been seen once the list is back in view and a key comes in.
+        // Not from inside a dialog: the key that dismisses the failed llm run is the one
+        // that first shows the status underneath it.
+        if app.status_error && matches!(app.mode, Mode::Normal) {
+            app.status_error = false;
+            app.status.clear();
         }
 
         match &mut app.mode {
@@ -1489,13 +1509,14 @@ fn run_app(
                     *scroll = scroll.saturating_sub(10)
                 }
                 // Copy and insert are meaningless mid-stream: there's no finished
-                // answer yet to copy or to store.
-                KeyCode::Char('c') | KeyCode::Char('y') if stream.is_none() => {
+                // answer yet to copy or to store. Nor after a run that failed with
+                // nothing: the dialog is only there to say why.
+                KeyCode::Char('c') | KeyCode::Char('y') if stream.is_none() && !buf.is_empty() => {
                     copyback::copy_text(buf)?;
                     *copied = true;
                     app.status = "llm: copied".into();
                 }
-                KeyCode::Char('i') if stream.is_none() => {
+                KeyCode::Char('i') if stream.is_none() && !buf.is_empty() => {
                     if inserted.is_none() {
                         match crate::llm::route_result(conn, config, buf, true, false) {
                             Ok(outcome) => {
@@ -2016,6 +2037,7 @@ fn dispatch_llm_run(
         copy_result: app.llm.effective_copy(&prompt),
         inserted: None,
         copied: false,
+        failed: None,
     };
     Ok(None)
 }
@@ -2030,6 +2052,57 @@ fn poll_llm_stream(
     conn: &rusqlite::Connection,
     config: &crate::config::Config,
 ) -> Result<()> {
+    match drain_llm_run(&mut app.mode) {
+        RunEnd::Live => {}
+        // The dialog stays up and says so itself (`drain_llm_run` recorded the error in
+        // it); the status repeats it, in `urgent`, for after it is dismissed, until the
+        // next key.
+        RunEnd::Failed(msg) => app.set_error(format!("llm failed: {msg}")),
+        RunEnd::Empty => {
+            app.mode = Mode::Normal;
+            app.status = "llm: empty output".into();
+        }
+        RunEnd::Output { text, insert, copy } => {
+            match crate::llm::route_result(conn, config, &text, insert, copy) {
+                Ok(outcome) => {
+                    app.reload(conn)?;
+                    if let Mode::LlmRun {
+                        inserted, copied, ..
+                    } = &mut app.mode
+                    {
+                        *inserted = outcome.entry_id;
+                        *copied = outcome.copied;
+                    }
+                }
+                Err(e) => app.status = format!("llm result failed: {e:#}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What one drain of a live `LlmRun` found.
+#[derive(Debug, PartialEq)]
+enum RunEnd {
+    /// Still running, or not a live run at all.
+    Live,
+    /// The run reported an error. The dialog stays open with it in `failed`, partial output
+    /// or not: closing it left only an easily missed status line to say what went wrong.
+    Failed(String),
+    /// Ended cleanly with nothing to show.
+    Empty,
+    /// Ended with output for `route_result`, with the run's routing flags.
+    Output {
+        text: String,
+        insert: bool,
+        copy: bool,
+    },
+}
+
+/// Drain whatever the in-flight run has produced since the last tick, into the dialog. When
+/// the stream ends, the run stops being live and the outcome says what to do next; the db
+/// side of that is the caller's, so this needs neither a connection nor an `App`.
+fn drain_llm_run(mode: &mut Mode) -> RunEnd {
     use crate::llm::api::Delta;
     use std::sync::mpsc::TryRecvError;
 
@@ -2038,12 +2111,15 @@ fn poll_llm_stream(
         stream,
         insert_result,
         copy_result,
+        failed,
         ..
-    } = &mut app.mode
+    } = mode
     else {
-        return Ok(());
+        return RunEnd::Live;
     };
-    let Some(live) = stream else { return Ok(()) };
+    let Some(live) = stream else {
+        return RunEnd::Live;
+    };
 
     let mut failure = None;
     let mut ended = false;
@@ -2069,43 +2145,25 @@ fn poll_llm_stream(
         }
     }
     if !ended {
-        return Ok(());
+        return RunEnd::Live;
     }
 
     *stream = None;
-    let insert = *insert_result;
-    let copy = *copy_result;
     let text = buf.trim().to_string();
     *buf = text.clone();
 
     if let Some(msg) = failure {
-        app.status = format!("llm failed: {msg}");
-        // A failure with no partial output has nothing to show; one with partial
-        // output keeps the dialog so the user can still read (and keep) it.
-        if text.is_empty() {
-            app.mode = Mode::Normal;
-        }
-        return Ok(());
+        *failed = Some(msg.clone());
+        return RunEnd::Failed(msg);
     }
     if text.is_empty() {
-        app.mode = Mode::Normal;
-        app.status = "llm: empty output".into();
-        return Ok(());
+        return RunEnd::Empty;
     }
-    match crate::llm::route_result(conn, config, &text, insert, copy) {
-        Ok(outcome) => {
-            app.reload(conn)?;
-            if let Mode::LlmRun {
-                inserted, copied, ..
-            } = &mut app.mode
-            {
-                *inserted = outcome.entry_id;
-                *copied = outcome.copied;
-            }
-        }
-        Err(e) => app.status = format!("llm result failed: {e:#}"),
+    RunEnd::Output {
+        text,
+        insert: *insert_result,
+        copy: *copy_result,
     }
-    Ok(())
 }
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
@@ -2189,12 +2247,22 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         started,
         inserted,
         copied,
+        failed,
         ..
     } = &mut app.mode
     {
         let live = stream.is_some().then_some(*started);
         draw_llm_run(
-            f, area, title, buf, scroll, live, *inserted, *copied, &app.theme,
+            f,
+            area,
+            title,
+            buf,
+            scroll,
+            live,
+            *inserted,
+            *copied,
+            failed.as_deref(),
+            &app.theme,
         );
     }
     if let Mode::Help { scroll } = &mut app.mode {
@@ -2531,6 +2599,7 @@ fn draw_llm_run(
     live: Option<std::time::Instant>,
     inserted: Option<i64>,
     copied: bool,
+    failed: Option<&str>,
     theme: &Theme,
 ) {
     let width = (area.width as f32 * 0.8) as u16;
@@ -2549,6 +2618,7 @@ fn draw_llm_run(
             let frame = FRAMES[(elapsed.as_millis() / 150) as usize % FRAMES.len()];
             format!("{frame} {}s", elapsed.as_secs())
         }
+        None if failed.is_some() => "run failed".into(),
         None => match (inserted, copied) {
             (Some(id), true) => format!("#{id} inserted, copied"),
             (Some(id), false) => format!("#{id} inserted"),
@@ -2562,7 +2632,19 @@ fn draw_llm_run(
         width: popup.width.saturating_sub(2),
         height: popup.height.saturating_sub(2),
     };
-    let p = Paragraph::new(text)
+    // A failure leads, in `urgent`, above whatever partial output arrived before it.
+    let mut body = ratatui::text::Text::default();
+    if let Some(err) = failed {
+        body.push_line(Line::styled(
+            format!("llm failed: {err}"),
+            Style::default().fg(theme.urgent),
+        ));
+        if !text.is_empty() {
+            body.push_line(Line::raw(""));
+        }
+    }
+    body.extend(ratatui::text::Text::raw(text));
+    let p = Paragraph::new(body)
         .style(Style::default().fg(theme.fg))
         .wrap(Wrap { trim: false });
     let total = p.line_count(inner.width).min(u16::MAX as usize) as u16;
@@ -2918,6 +3000,50 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
         )
         .highlight_style(Style::default().bg(theme.accent).fg(theme.bg));
     f.render_stateful_widget(list, area, &mut render_state);
+
+    if app.rows.is_empty() {
+        let state = list_empty_state(&app.filter, db::now(), app.tab());
+        draw_empty_state(f, area, &state, theme);
+    }
+}
+
+/// Which empty state the list is in. There is no "daemon not running" here: the TUI reads the
+/// db itself, so an empty list only ever means nothing was copied or nothing matches.
+fn list_empty_state(
+    filter: &ListFilter,
+    now: i64,
+    tab: &crate::config::ResolvedTab,
+) -> clipborg_ipc::empty::EmptyState {
+    use clipborg_ipc::empty::{EmptyState, describe_filter};
+    let typed = active_filter_summary(filter, now, &tab.categories);
+    let tab = (!tab.categories.is_empty()).then_some(tab.label.as_str());
+    EmptyState::pick(false, false, describe_filter(typed.as_deref(), tab))
+}
+
+/// The empty state, centred in the list pane's border: the title, and the hint dimmed below.
+fn draw_empty_state(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &clipborg_ipc::empty::EmptyState,
+    theme: &Theme,
+) {
+    let mut lines = vec![Line::styled(state.title(), Style::default().fg(theme.fg))];
+    if let Some(hint) = state.hint() {
+        lines.push(Line::styled(hint, Style::default().fg(theme.subtext)));
+    }
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let h = (lines.len() as u16).min(inner.height);
+    let rect = Rect {
+        y: inner.y + inner.height.saturating_sub(h) / 2,
+        height: h,
+        ..inner
+    };
+    f.render_widget(
+        Paragraph::new(lines)
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        rect,
+    );
 }
 
 impl App {
@@ -3116,10 +3242,14 @@ fn llm_picker_status(notice: Option<&str>) -> String {
 }
 
 fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let urgent = matches!(
-        app.mode,
-        Mode::ConfirmDelete { .. } | Mode::ConfirmDeleteAll { .. } | Mode::ConfirmLlmSend { .. }
-    );
+    let urgent = match &app.mode {
+        Mode::ConfirmDelete { .. }
+        | Mode::ConfirmDeleteAll { .. }
+        | Mode::ConfirmLlmSend { .. } => true,
+        Mode::LlmRun { failed, .. } => failed.is_some(),
+        Mode::Normal => app.status_error,
+        _ => false,
+    };
     let line = match &app.mode {
         Mode::PendingZ => "z…  a=toggle fold  R=open all  M=close all".into(),
         Mode::Search(buf) => format!("search: {buf}"),
@@ -3144,12 +3274,20 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
             title,
             stream,
             started,
+            failed,
+            buf,
             ..
         } => match stream {
             Some(_) => {
                 const FRAMES: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
                 let i = (started.elapsed().as_millis() / 150) as usize % FRAMES.len();
                 format!("{} llm: {title} running…", FRAMES[i])
+            }
+            None if failed.is_some() && buf.is_empty() => {
+                "llm run failed — nothing was saved".into()
+            }
+            None if failed.is_some() => {
+                "llm run failed — partial output, nothing is saved unless you press i".into()
             }
             None => "llm result — nothing is saved unless you press i".into(),
         },
@@ -3213,8 +3351,9 @@ fn footer_hint(app: &App) -> String {
         Mode::LlmBackendPicker { .. } | Mode::LlmDispatch { .. } => {
             "j/k move · Enter select · Esc cancel".into()
         }
-        Mode::LlmRun { stream, .. } => match stream {
+        Mode::LlmRun { stream, buf, .. } => match stream {
             Some(_) => "j/k ^d/^u scroll · Esc cancel the run".into(),
+            None if buf.is_empty() => "Esc dismiss".into(),
             None => "c copy · i save as entry · j/k ^d/^u scroll · Esc dismiss".into(),
         },
         Mode::Help { .. } => "j/k ^d/^u scroll · Esc close".into(),
@@ -3768,6 +3907,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 &theme,
             )
         });
@@ -3801,5 +3941,170 @@ mod tests {
             llm_send_question(&cue(0), None).is_none(),
             "clean clip doesn't"
         );
+    }
+
+    fn tab(label: &str, categories: &str) -> crate::config::ResolvedTab {
+        crate::config::ResolvedTab {
+            id: label.to_lowercase(),
+            label: label.into(),
+            categories: categories.into(),
+            by_host: false,
+        }
+    }
+
+    /// POP-13/TUI: a blank list said nothing about why it was blank.
+    #[test]
+    fn empty_list_says_nothing_copied_or_what_did_not_match() {
+        use clipborg_ipc::empty::EmptyState;
+        let all = tab("All", "");
+        let none = ListFilter::default();
+        assert_eq!(list_empty_state(&none, 0, &all), EmptyState::NothingCopied);
+        let typed = ListFilter {
+            query: Some("kittens".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            list_empty_state(&typed, 0, &all).title(),
+            "No clips match \"/kittens\""
+        );
+        // The tab's own category is the tab, not a typed filter: named once, as the tab.
+        let images = tab("Images", "image,image_path");
+        let on_tab = ListFilter {
+            category: Some("image,image_path".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            list_empty_state(&on_tab, 0, &images).title(),
+            "No clips match the Images tab"
+        );
+        let both = ListFilter {
+            query: Some("cat".into()),
+            ..on_tab
+        };
+        assert_eq!(
+            list_empty_state(&both, 0, &images).title(),
+            "No clips match \"/cat\" in Images"
+        );
+    }
+
+    #[test]
+    fn empty_state_is_centred_in_the_list_pane() {
+        let theme = plain_theme();
+        let state = list_empty_state(&ListFilter::default(), 0, &tab("All", ""));
+        let s = screen(50, 9, |f| draw_empty_state(f, f.area(), &state, &theme));
+        println!("{s}");
+        let lines: Vec<&str> = s.lines().collect();
+        assert!(lines[3].contains("Nothing copied yet"), "{s}");
+        assert!(lines[4].contains("copy something"), "{s}");
+        let title_col = lines[3].find('N').unwrap();
+        assert!(title_col > 10, "not centred:\n{s}");
+    }
+
+    fn llm_run(rx: std::sync::mpsc::Receiver<crate::llm::api::Delta>) -> Mode {
+        Mode::LlmRun {
+            title: "Summarize".into(),
+            buf: String::new(),
+            stream: Some(LlmStream {
+                rx,
+                cancel: Default::default(),
+            }),
+            scroll: 0,
+            started: std::time::Instant::now(),
+            insert_result: false,
+            copy_result: true,
+            inserted: None,
+            copied: false,
+            failed: None,
+        }
+    }
+
+    fn draw_run(mode: &mut Mode) -> String {
+        let theme = plain_theme();
+        let Mode::LlmRun {
+            title,
+            buf,
+            scroll,
+            inserted,
+            copied,
+            failed,
+            ..
+        } = mode
+        else {
+            panic!("not an llm run");
+        };
+        screen(60, 10, |f| {
+            draw_llm_run(
+                f,
+                f.area(),
+                title,
+                buf,
+                scroll,
+                None,
+                *inserted,
+                *copied,
+                failed.as_deref(),
+                &theme,
+            )
+        })
+    }
+
+    /// TUI-10: a failure with no output closed the dialog, leaving only a status line.
+    #[test]
+    fn llm_failure_without_output_keeps_the_dialog_and_shows_the_error() {
+        use crate::llm::api::Delta;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut mode = llm_run(rx);
+        assert_eq!(drain_llm_run(&mut mode), RunEnd::Live);
+        tx.send(Delta::Error("401 unauthorized".into())).unwrap();
+        assert_eq!(
+            drain_llm_run(&mut mode),
+            RunEnd::Failed("401 unauthorized".into())
+        );
+        assert!(matches!(
+            &mode,
+            Mode::LlmRun { stream: None, failed: Some(m), .. } if m == "401 unauthorized"
+        ));
+        let s = draw_run(&mut mode);
+        println!("{s}");
+        assert!(s.contains("Summarize — run failed"), "{s}");
+        assert!(s.contains("llm failed: 401 unauthorized"), "{s}");
+    }
+
+    /// TUI-10: with partial output, the title said "not inserted" as if the run had finished.
+    #[test]
+    fn llm_failure_with_partial_output_says_the_run_failed() {
+        use crate::llm::api::Delta;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut mode = llm_run(rx);
+        tx.send(Delta::Text("The first half of".into())).unwrap();
+        tx.send(Delta::Error("connection reset".into())).unwrap();
+        assert!(matches!(drain_llm_run(&mut mode), RunEnd::Failed(_)));
+        let s = draw_run(&mut mode);
+        println!("{s}");
+        assert!(s.contains("run failed"), "{s}");
+        assert!(!s.contains("not inserted"), "{s}");
+        assert!(s.contains("llm failed: connection reset"), "{s}");
+        assert!(s.contains("The first half of"), "{s}");
+    }
+
+    #[test]
+    fn a_clean_run_still_routes_its_output() {
+        use crate::llm::api::Delta;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut mode = llm_run(rx);
+        tx.send(Delta::Text(" answer ".into())).unwrap();
+        tx.send(Delta::Done).unwrap();
+        assert_eq!(
+            drain_llm_run(&mut mode),
+            RunEnd::Output {
+                text: "answer".into(),
+                insert: false,
+                copy: true
+            }
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut mode = llm_run(rx);
+        tx.send(Delta::Done).unwrap();
+        assert_eq!(drain_llm_run(&mut mode), RunEnd::Empty);
     }
 }
