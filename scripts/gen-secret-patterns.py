@@ -76,7 +76,7 @@ they are lowercased again here rather than trusted.
 
 A rule whose keywords are not implied by its pattern, and whose pattern offers no leading
 literal to derive one from, is emitted with an empty prefilter, meaning "always compile" —
-slower, never wrong. Three rules are in that state at v1.8.1, together ~0.2 ms per insert.
+slower, never wrong. Three rules are in that state at v1.10.1, together ~0.2 ms per insert.
 A note is printed for each; src/secrets.rs pins the list so it cannot grow unnoticed.
 """
 
@@ -90,7 +90,7 @@ import urllib.request
 
 # Pinned rather than `master`: this table is a security control, so it should change when
 # someone runs this script and reads the diff, not when upstream merges a PR.
-DEFAULT_TAG = "v1.8.1"
+DEFAULT_TAG = "v1.10.1"
 CONFIG_URL = (
     "https://raw.githubusercontent.com/betterleaks/betterleaks/{tag}/config/betterleaks.toml"
 )
@@ -131,6 +131,21 @@ OVERRIDE = {
     # key body contains one, as does most encoded binary. Verified: the `EAAA` alternative
     # claimed an ssh key before the private-key rule could. Square's `sq0atp-` is kept.
     "square-access-token": (r"sq0atp-[\w-]{22,60}", ["sq0atp-"]),
+}
+
+# Prefilters read off the pattern by hand, for rules whose upstream keywords are not implied
+# by the pattern AND whose leading literal cannot be derived (the pattern opens with an
+# alternation whose branches do not share one). Without an entry here such a rule is
+# compiled on every insert, which is safe. An entry must list a literal that EVERY branch
+# requires, or the rule silently stops matching — re-read the upstream regex on every bump.
+PREFILTER = {
+    # `\b(?:AccountKey|(?:azure…)?(?:storage…)?(?:account…)?(?:access…)?key)\b…` — every
+    # branch ends in `key` (case-insensitive). v1.10.0 dropped `key` from upstream's keywords.
+    "azure-storage-account-key": ["key"],
+    # `(?:hvs\.…|s\.(?i:[a-z0-9]{24}))` — the legacy `s.` form has no other literal. `s.` is
+    # in most prose, so this rule compiles for most clips; it is listed here only so the
+    # `hvs.` keyword alone can never be mistaken for a complete prefilter again.
+    "vault-service-token": ["hvs.", "s."],
 }
 
 # Documented prefixes with no rule upstream. Kept here rather than in the hand-written
@@ -227,6 +242,37 @@ def keyword_is_implied(keyword: str, pattern: str) -> bool:
     return keyword.lower() in DEESCAPE.sub(r"\1", pattern).lower()
 
 
+def has_top_level_alternation(body: str) -> bool:
+    """Does the group whose body starts here have a `|` outside any nested group or class?"""
+    depth = 0
+    in_class = False
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+            # `[]…]` and `[^]…]`: a leading `]` is a member, not the end of the class.
+            if body[i + 1 : i + 2] == "^":
+                i += 1
+            if body[i + 1 : i + 2] == "]":
+                i += 1
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return False
+            depth -= 1
+        elif char == "|" and depth == 0:
+            return True
+        i += 1
+    return False
+
+
 def leading_literals(pattern: str) -> list[str]:
     """The literal strings every match must START with, as far as they can be read off.
 
@@ -251,6 +297,13 @@ def leading_literals(pattern: str) -> list[str]:
             continue
         noop = LEADING_NOOP.match(rest)
         if noop:
+            # Stepping into a group is only safe if the group has ONE branch. In
+            # `(?:AccountKey|(?:azure…)?key)` the walk below would read `AccountKey` and
+            # stop at the `|`, and in `(?:hvs\.…|s\.…)` it reads `hvs.` and stops at a
+            # class — either way the literal belongs to the first branch only, and every
+            # match through the others would be hidden by the prefilter.
+            if noop.group().startswith("(") and has_top_level_alternation(rest[noop.end() :]):
+                return []
             rest = rest[noop.end() :]
             continue
         break
@@ -315,7 +368,14 @@ def fetch_rules(tag: str) -> dict[str, tuple[str, list[str]]]:
             dropped["semi-generic"] += 1
             continue
         keywords = sorted({k.lower() for k in rule.get("keywords", [])})
-        rules[rule["id"]] = (rule["regex"], prefilter_for(rule["id"], rule["regex"], keywords))
+        if rule["id"] in PREFILTER:
+            prefilter = PREFILTER[rule["id"]]
+            missing = [k for k in prefilter if not keyword_is_implied(k, rule["regex"])]
+            if missing:
+                sys.exit(f"PREFILTER['{rule['id']}']: {missing} no longer in the upstream regex")
+        else:
+            prefilter = prefilter_for(rule["id"], rule["regex"], keywords)
+        rules[rule["id"]] = (rule["regex"], prefilter)
     print(
         f"{len(config['rules'])} rules upstream: {len(rules)} self-standing; skipped "
         + ", ".join(f"{n} {why}" for why, n in dropped.items() if n),
@@ -340,6 +400,9 @@ def main() -> int:
         print(f"only {len(rules)} usable rules — upstream layout probably changed", file=sys.stderr)
         return 1
 
+    for rid in PREFILTER:
+        if rid not in rules:
+            print(f"note: prefilter '{rid}' is no longer taken upstream — drop it", file=sys.stderr)
     for rid in EXCLUDE:
         if rid not in rules:
             print(f"note: exclusion '{rid}' is no longer taken upstream — drop it", file=sys.stderr)
