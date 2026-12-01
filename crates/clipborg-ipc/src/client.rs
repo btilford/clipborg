@@ -27,6 +27,21 @@ impl Closer {
     }
 }
 
+/// Whether `err` (from [`Client::connect`] or a call on it) means the daemon isn't there —
+/// no socket, nobody listening, or the connection dropped — rather than a daemon that
+/// answered with an error. Drives the "daemon not running" empty state.
+pub fn is_unreachable(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                NotFound | ConnectionRefused | ConnectionReset | BrokenPipe
+            )
+        })
+    }) || err.to_string() == "daemon closed the connection"
+}
+
 pub struct Client {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
@@ -189,6 +204,28 @@ mod tests {
             serve(stream);
         });
         (path, handle)
+    }
+
+    #[test]
+    fn a_missing_socket_is_unreachable() {
+        let err = Client::connect_to(std::path::Path::new("/nonexistent/clipborg.sock"))
+            .err()
+            .unwrap();
+        assert!(is_unreachable(&err));
+    }
+
+    #[test]
+    fn a_daemon_error_reply_is_not_unreachable() {
+        let (path, daemon) = fake_daemon(|mut s| {
+            s.write_all(b"{\"error\":\"no such op\"}\n").unwrap();
+        });
+        let err = Client::connect_to(&path)
+            .unwrap()
+            .call_raw(&Request::Registers)
+            .unwrap_err();
+        assert!(!is_unreachable(&err));
+        daemon.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

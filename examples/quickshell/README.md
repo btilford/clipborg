@@ -180,6 +180,15 @@ filter. The status line at the foot of the frame shows the pane (`-- LIST --`).
 In the list, a letter that isn't a key above is swallowed rather than typed into a
 search the list has focus over.
 
+## Empty list
+
+The list says why it is empty, in the same words as the TUI and the GPUI popup (the strings
+are duplicated from `crates/clipborg-ipc/src/empty.rs`): `Nothing copied yet`,
+`No clips match …` (the search and/or the tab), `No live nvim registers`, or
+`clipborg daemon not running` with how to start it. The last one replaces the rows as soon
+as the list socket errors, and clears when the respawned socket connects. A first query
+slower than 150 ms shows `Loading…`.
+
 ## Preview
 
 Text clips render as one of three things, chosen by `Clipborg/preview.js` — a port of
