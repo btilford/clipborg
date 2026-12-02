@@ -207,8 +207,15 @@ fn download(
     // was installed is not served forever after
     let merge = if ffmpeg.is_some() { "+av" } else { "" };
     let key = Cache::key(&format!("{url}#media{}{merge}", remote.media_height));
+    // A file cached under a larger `media_max_bytes` is not served once the cap is lowered:
+    // fetch again, and the step-down below finds a height that fits the new cap.
+    // The oversized file is removed, not just skipped: the new download may get another
+    // extension, and a stale hit left beside it would be found (and refetched) every time.
     if let Some(hit) = cache.lookup(entry_id, &key).filter(|p| has_media_ext(p)) {
-        return Ok(hit);
+        if std::fs::metadata(&hit).is_ok_and(|m| m.len() <= remote.media_max_bytes) {
+            return Ok(hit);
+        }
+        let _ = std::fs::remove_file(&hit);
     }
     let work = cache
         .scratch_dir(entry_id)
@@ -465,6 +472,29 @@ mod tests {
                 .as_deref(),
             Some(path.as_str())
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A cached file over a since-lowered `media_max_bytes` is not served: it is dropped and
+    /// fetched again under the new cap.
+    #[test]
+    fn a_lowered_cap_refetches() {
+        let dir = scratch();
+        let cache = Cache::new(&dir);
+        let url = "http://127.0.0.1:9/v.mp4";
+        let first = fetch_media(&fake(&dir, WRITE_MP4), &cache, 7, url).items[0]
+            .path
+            .clone()
+            .expect("a path");
+        let size = std::fs::metadata(&first).unwrap().len();
+        // the cap drops below the cached file, and this yt-dlp fails: no stale hit is served
+        let lowered = Remote {
+            media_max_bytes: size - 1,
+            ..fake(&dir, "exit 1")
+        };
+        let again = &fetch_media(&lowered, &cache, 7, url).items[0];
+        assert_eq!(again.path, None, "{again:?}");
+        assert!(!Path::new(&first).exists(), "the oversized file is removed");
         std::fs::remove_dir_all(dir).ok();
     }
 
