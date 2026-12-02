@@ -2731,10 +2731,8 @@ impl Render for Popup {
                 div()
                     .text_size(px(hint_size(t.font_size)))
                     .text_color(sub)
-                    .child(format!(
-                        "{count} {}",
-                        if count == 1 { "result" } else { "results" }
-                    )),
+                    // no count while the daemon is down: the rows are the last answer's
+                    .child(result_count(count, self.daemon_down)),
             )
             // The way into settings for a mouse, and a reminder of the key for everyone else.
             .child(
@@ -2989,6 +2987,15 @@ fn list_gate(phase: ListPhase) -> ListGate {
     }
 }
 
+/// The header's "N results", or nothing while the daemon is down.
+fn result_count(count: usize, daemon_down: bool) -> String {
+    if daemon_down {
+        String::new()
+    } else {
+        format!("{count} {}", if count == 1 { "result" } else { "results" })
+    }
+}
+
 /// An empty-state message, centred in the list pane: the title, and the hint dimmed below.
 fn render_placeholder(t: &Tokens, title: String, hint: Option<String>) -> impl IntoElement {
     div()
@@ -3163,7 +3170,10 @@ impl Popup {
                 .child(v)
         };
 
-        let content = match self.model.current().map(|r| &r.kind) {
+        // With the daemon down the list shows its state, not rows: a detail pane still
+        // holding the last entry would describe a list that isn't there.
+        let current = (!self.daemon_down).then(|| self.model.current()).flatten();
+        let content = match current.map(|r| &r.kind) {
             Some(RowKind::Register(r)) => div()
                 .flex()
                 .flex_col()
@@ -3967,7 +3977,7 @@ mod tests {
     // Not `super::*`: that brings in gpui's own `test` macro.
     use super::{
         ListGate, ListPhase, failure_marks_down, failure_status, fetch_wait, footer_line, hint,
-        list_gate,
+        list_gate, result_count,
     };
     use crate::keymap::Focus;
     use crate::model::Model;
@@ -4055,6 +4065,14 @@ mod tests {
 
     /// A query sent while the daemon was down can fail after a newer one got through: that
     /// late failure must not put "daemon not running" back over the newer answer.
+    /// The header's count is of a live answer: none while the daemon is down.
+    #[test]
+    fn no_result_count_while_the_daemon_is_down() {
+        assert_eq!(result_count(100, false), "100 results");
+        assert_eq!(result_count(1, false), "1 result");
+        assert_eq!(result_count(100, true), "");
+    }
+
     #[test]
     fn only_the_latest_query_failure_marks_the_daemon_down() {
         assert!(failure_marks_down(true, Some(4), 4));
