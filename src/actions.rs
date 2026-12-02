@@ -353,6 +353,14 @@ fn shell_quote(s: &str) -> String {
 
 pub(crate) fn render_one(template: &str, e: &Entry) -> String {
     let content = e.content.clone().unwrap_or_default();
+    // A url or email clip was recognised from its trimmed text, so surrounding whitespace
+    // is never part of it: `echo URL | wl-copy` stores a trailing newline, which ended up
+    // inside the quoted URL of "Copy as curl command" (and in the browser's and curl's
+    // argument).
+    let content = match e.category.as_str() {
+        "url" | "email" => content.trim().to_string(),
+        _ => content,
+    };
     let path = entry_path(e).unwrap_or_default();
     let dir = entry_dir(e);
     let basename = entry_basename(&dir);
@@ -705,6 +713,27 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), url);
+    }
+
+    /// `echo URL | wl-copy` stores a trailing newline; it is not part of the URL.
+    #[test]
+    fn url_actions_drop_the_clips_surrounding_whitespace() {
+        let e = entry("url", Some("https://example.com/?q=it's\n"));
+        let by_id = |id: &str| {
+            let a = builtin_actions().into_iter().find(|a| a.id == id).unwrap();
+            render(&a.template, &e)
+        };
+        assert_eq!(
+            by_id("curl-cmd"),
+            [r"curl -sL 'https://example.com/?q=it'\''s'"]
+        );
+        assert_eq!(
+            by_id("download"),
+            ["curl", "-LO", "https://example.com/?q=it's"]
+        );
+        // other kinds keep their content as copied
+        let text = entry("text", Some("line\n"));
+        assert_eq!(render_one("{content}", &text), "line\n");
     }
 
     #[test]
