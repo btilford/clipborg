@@ -2578,6 +2578,11 @@ fn fetch_wait(req: &Request) -> Duration {
 /// The footer's left side: which pane has focus, the player state, the mode's keys, then the
 /// pane's own navigation. Ordered so a narrow footer, which truncates at the right, drops the
 /// navigation keys (also listed in `:help`) before the actions.
+/// [`footer_line`] with its key names in the platform's spelling ([`keymap::platform_keys`]).
+fn platform_footer(line: String) -> String {
+    keymap::platform_keys(&line).into_owned()
+}
+
 fn footer_line(focus: Focus, media: Option<&str>, keys: &str) -> String {
     let (pane, nav) = match focus {
         Focus::Filter => ("filter", ": command (empty search)  ·  Tab: list"),
@@ -2745,8 +2750,10 @@ impl Render for Popup {
                     })
                     .hover(|d| d.text_color(accent).bg(accent.opacity(0.12)))
                     .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new("Settings  (Ctrl+,)")
-                            .build(window, cx)
+                        gpui_component::tooltip::Tooltip::new(
+                            keymap::platform_keys("Settings  (Ctrl+,)").into_owned(),
+                        )
+                        .build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.overlay == Overlay::None {
@@ -2857,17 +2864,21 @@ impl Render for Popup {
                 .text_size(px(hint_size(t.font_size)))
                 .text_color(sub)
                 .child(
-                    div().flex_1().min_w_0().truncate().child(footer_line(
-                        self.focus,
-                        // visible from any pane, and for audio-only clips (no video surface);
-                        // left out while a status message is up, so it never squeezes that out
-                        self.media_entry()
-                            .filter(|_| self.status.is_none())
-                            .and_then(|e| self.player.state_for(e.id))
-                            .map(PlayState::hint)
-                            .filter(|h| !h.is_empty()),
-                        hint(&self.model, self.model.bulk.is_some()).1,
-                    )),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(platform_footer(footer_line(
+                            self.focus,
+                            // visible from any pane, and for audio-only clips (no video surface);
+                            // left out while a status message is up, so it never squeezes that out
+                            self.media_entry()
+                                .filter(|_| self.status.is_none())
+                                .and_then(|e| self.player.state_for(e.id))
+                                .map(PlayState::hint)
+                                .filter(|h| !h.is_empty()),
+                            hint(&self.model, self.model.bulk.is_some()).1,
+                        ))),
                 )
                 // the message wins over the keys, but never takes more than half the line
                 .children(self.status.clone().map(|s| {
@@ -3024,8 +3035,9 @@ impl Popup {
                     .empty_state(&search, self.daemon_down)
                     .map(|s: EmptyState| {
                         // No key clears the search box (it is plain text); Alt+1 is `all`.
-                        let hint =
-                            s.hint_with(!search.trim().is_empty(), on_tab, None, Some("Alt+1"));
+                        let hint = s
+                            .hint_with(!search.trim().is_empty(), on_tab, None, Some("Alt+1"))
+                            .map(|h| keymap::platform_keys(&h).into_owned());
                         (s.title(), hint)
                     })
             }
@@ -3264,7 +3276,13 @@ impl Popup {
                             && !self.player_open_for(e.id);
                         ready.then(|| preview::READY_MEDIA_HINT.to_string())
                     })
-                    .map(|h| div().text_size(small).text_color(sub).mb(px(6.)).child(h));
+                    .map(|h| {
+                        div()
+                            .text_size(small)
+                            .text_color(sub)
+                            .mb(px(6.))
+                            .child(keymap::platform_keys(&h).into_owned())
+                    });
                 let media_view = {
                     let pane = self.preview_scroll.bounds().size;
                     let w = if pane.width > px(0.) {
@@ -3348,7 +3366,13 @@ impl Popup {
                     }
                     _ => None,
                 }
-                .map(|h| div().text_size(small).text_color(sub).mb(px(6.)).child(h));
+                .map(|h| {
+                    div()
+                        .text_size(small)
+                        .text_color(sub)
+                        .mb(px(6.))
+                        .child(keymap::platform_keys(&h).into_owned())
+                });
                 let body: AnyElement = match (&e.image_path, &e.content) {
                     (Some(path), _) if e.kind == "image" => img(PathBuf::from(path))
                         .max_w_full()
