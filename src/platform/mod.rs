@@ -184,14 +184,6 @@ pub fn data_dir() -> Option<PathBuf> {
     xdg_or("XDG_DATA_HOME", dirs::data_dir())
 }
 
-/// Where the IPC socket lives. macOS has no runtime dir, so it lands beside the data.
-pub fn runtime_dir() -> Option<PathBuf> {
-    xdg_or(
-        "XDG_RUNTIME_DIR",
-        dirs::runtime_dir().or_else(dirs::data_dir),
-    )
-}
-
 /// Directories that may contain a running Neovim's RPC socket (`nvim.<pid>.0`).
 ///
 /// The filename shape is the same on both platforms; only where nvim puts it differs. On Linux
@@ -226,7 +218,7 @@ pub fn nvim_socket_dirs() -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        runtime_dir()
+        clipborg_ipc::runtime_dir()
             .or_else(|| Some(PathBuf::from(format!("/run/user/{}", current_uid()))))
             .into_iter()
             .collect()
