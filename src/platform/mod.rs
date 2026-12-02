@@ -128,7 +128,11 @@ pub fn watcher(config: &Config) -> Result<wayland::WaylandWatcher> {
 pub fn watcher(config: &Config) -> Result<macos::MacWatcher> {
     macos::warn_if_denied();
     macos::warn_if_titles_unavailable();
-    macos::MacWatcher::new(config.capture.poll_interval_ms)
+    macos::MacWatcher::new(
+        config.capture.poll_interval_ms,
+        config.storage.max_text_bytes,
+        config.storage.max_image_bytes,
+    )
 }
 
 /// The command that hands a file or URL to whatever the desktop thinks should open it.

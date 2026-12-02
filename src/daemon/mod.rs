@@ -190,7 +190,11 @@ fn capture(
             return Ok(());
         }
         if text.len() > config.storage.max_text_bytes {
-            debug!(len = text.len(), "skipping: exceeds max_text_bytes");
+            warn!(
+                len = text.len(),
+                limit = config.storage.max_text_bytes,
+                "skipping: text exceeds max_text_bytes"
+            );
             return Ok(());
         }
         // Before the user's own list, not after: someone whose `content_regex` already
