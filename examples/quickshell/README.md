@@ -302,7 +302,8 @@ Moving to another clip closes it.
 A URL clip (YouTube, Rumble, a direct `.mp4` link, …) can play too when `[remote] media =
 "ask"`: `Space` (or `:play`) asks the daemon, which checks the page URL against the fetch
 rules and resolves it with **yt-dlp** (`--ignore-config`, no cookies, at most
-`media_height` and `media_max_bytes`, killed as soon as it writes more) and downloads it into
+`media_height` and `media_max_bytes`, killed as soon as it writes more, then a lower height
+when the video is too big: 480, 360, 240) and downloads it into
 the clip's cache; the player then plays the local file. Where the site serves video and audio
 separately, as YouTube does, yt-dlp merges them into one `.mp4` with **ffmpeg** (`[remote]
 ffmpeg`); without ffmpeg such a clip plays as audio only. With `media_delivery = "stream"` the

@@ -181,7 +181,9 @@ ffmpeg = "ffmpeg"            # download only: yt-dlp merges separate video + aud
                              #   with both, or audio only. stream never merges: a site with only
                              #   separate video + audio is refused there (use download).
 media_max_bytes = 104857600  # 100 MiB, the merged file included; at most cache_max_bytes
-media_height = 720           # tallest video allowed; none that short = audio only
+media_height = 720           # tallest video tried first; over media_max_bytes, 480/360/240
+                             #   are tried in turn (one media_timeout_secs for all). None that
+                             #   short = audio only
 media_timeout_secs = 120
 
 # URL clips' page metadata: title, site name and description, saved on the entry as

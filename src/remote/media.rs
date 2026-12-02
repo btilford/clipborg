@@ -20,7 +20,9 @@
 //! - `"stream"`: only the stream URL is resolved (`-g`) and handed back; the player fetches
 //!   it, so the GUI does touch the network. Its host is still checked by [`check_url`].
 //!
-//! Formats, never taller than `media_height`:
+//! Formats, never taller than `media_height`. A download over `media_max_bytes` tries again a
+//! step lower ([`fallback_heights`]: 720, 480, 360, 240), all within one `media_timeout_secs`:
+//! a long video plays at a lower height instead of not at all.
 //!
 //! - `download` with `ffmpeg` found (`[remote] ffmpeg`): the best video merged with the best
 //!   audio into one `.mp4` (YouTube serves almost nothing else now), else one file with both,
@@ -33,7 +35,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clipborg_ipc::remote::MEDIA_EXTS;
 use clipborg_ipc::{FetchItem, FetchResp};
@@ -110,13 +112,24 @@ fn common_args() -> Vec<OsString> {
 /// A download without merging: [`format`].
 #[cfg(test)]
 fn download_argv(remote: &Remote, url: &str, out_template: &Path) -> Vec<OsString> {
-    download_argv_with(remote, url, out_template, None)
+    download_argv_with(remote, remote.media_height, url, out_template, None)
+}
+
+/// The heights a download tries, tallest first: `media_height`, then each lower step. A long
+/// video's 720p track is often past `media_max_bytes` (a 25-minute YouTube video's is about
+/// 110 MB against the 100 MB default), and yt-dlp then aborts it and exits 0 with no file; a
+/// lower height usually fits, and plays, where failing played nothing.
+fn fallback_heights(max: u32) -> Vec<u32> {
+    let mut heights = vec![max];
+    heights.extend([720, 480, 360, 240].into_iter().filter(|h| *h < max));
+    heights
 }
 
 /// A download; with `ffmpeg`, separate video and audio are merged ([`merge_format`]) by that
 /// ffmpeg. `--max-filesize` is per format, so the merged file is checked again afterwards.
 pub(super) fn download_argv_with(
     remote: &Remote,
+    height: u32,
     url: &str,
     out_template: &Path,
     ffmpeg: Option<&Path>,
@@ -124,13 +137,13 @@ pub(super) fn download_argv_with(
     let mut argv = common_args();
     match ffmpeg {
         Some(ff) => {
-            argv.push(merge_format(remote.media_height).into());
+            argv.push(merge_format(height).into());
             argv.push("--merge-output-format".into());
             argv.push(MERGE_EXT.into());
             argv.push("--ffmpeg-location".into());
             argv.push(ff.into());
         }
-        None => argv.push(format(remote.media_height).into()),
+        None => argv.push(format(height).into()),
     }
     argv.push("--max-filesize".into());
     argv.push(remote.media_max_bytes.to_string().into());
@@ -208,43 +221,120 @@ fn download(
     } else {
         remote.media_max_bytes
     };
-    let result = (|| {
-        let argv = download_argv_with(remote, url, &work.join("media.%(ext)s"), ffmpeg.as_deref());
-        run_bounded_in(ytdlp, &argv, limit, &work, cap)
-            .map_err(|e| e.replace("the browser", "yt-dlp"))?;
-        // `media.<ext>`, the finished file — not a part (`media.f137.mp4`) left over from a merge
-        let file = std::fs::read_dir(&work)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| has_media_ext(p) && p.file_stem().is_some_and(|s| s == "media"))
-            .ok_or_else(|| format!("yt-dlp produced no playable file (or it was {TOO_BIG})"))?;
-        let len = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
-        if len > remote.media_max_bytes {
-            return Err(TOO_BIG.into());
+    // One deadline for every attempt: falling back must not stretch media_timeout_secs.
+    let deadline = Instant::now() + limit;
+    let mut result = Err(format!(
+        "yt-dlp produced no playable file (or it was {TOO_BIG})"
+    ));
+    for height in fallback_heights(remote.media_height) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
         }
-        // by its bytes, not its name: a playlist or manifest saved as `media.mp4` would make
-        // the player go out to the network on its own
-        let mut head = [0u8; 16];
-        let n = std::io::Read::read(
-            &mut std::fs::File::open(&file).map_err(|e| e.to_string())?,
-            &mut head,
-        )
-        .map_err(|e| e.to_string())?;
-        if !clipborg_ipc::remote::is_media_container(&head[..n]) {
-            return Err("yt-dlp's file is not a media container (a playlist or page?)".into());
+        match attempt(
+            remote,
+            height,
+            url,
+            ytdlp,
+            ffmpeg.as_deref(),
+            left,
+            &work,
+            cap,
+        ) {
+            Ok(file) => {
+                result = adopt(cache, entry_id, &key, &file);
+                break;
+            }
+            Err(Attempt::TooBig(why)) => {
+                result = Err(why);
+                // a part left by the aborted attempt would count against the next one's cap
+                let _ = std::fs::remove_dir_all(&work);
+                if let Err(e) = std::fs::create_dir_all(&work) {
+                    result = Err(format!("cache: {e}"));
+                    break;
+                }
+            }
+            Err(Attempt::Failed(why)) => {
+                result = Err(why);
+                break;
+            }
         }
-        let ext = file
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("bin")
-            .to_ascii_lowercase();
-        cache
-            .adopt(entry_id, &key, &ext, &file)
-            .map_err(|e| format!("cache: {e:#}"))
-    })();
+    }
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// Why one height's download didn't produce a file.
+enum Attempt {
+    /// Too big (or nothing came out: yt-dlp exits 0 with no file when `--max-filesize`
+    /// aborts): a lower height may fit.
+    TooBig(String),
+    /// Anything else; a lower height would fail the same way.
+    Failed(String),
+}
+
+/// One download at `height` into `work`: the finished `media.<ext>`, within the cap.
+#[allow(clippy::too_many_arguments)]
+fn attempt(
+    remote: &Remote,
+    height: u32,
+    url: &str,
+    ytdlp: &Path,
+    ffmpeg: Option<&Path>,
+    limit: Duration,
+    work: &Path,
+    cap: u64,
+) -> Result<PathBuf, Attempt> {
+    let failed = |e: String| Attempt::Failed(e);
+    let argv = download_argv_with(remote, height, url, &work.join("media.%(ext)s"), ffmpeg);
+    run_bounded_in(ytdlp, &argv, limit, work, cap).map_err(|e| {
+        if e == TOO_BIG {
+            Attempt::TooBig(e)
+        } else {
+            Attempt::Failed(e.replace("the browser", "yt-dlp"))
+        }
+    })?;
+    // `media.<ext>`, the finished file — not a part (`media.f137.mp4`) left over from a merge
+    let file = std::fs::read_dir(work)
+        .map_err(|e| failed(e.to_string()))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| has_media_ext(p) && p.file_stem().is_some_and(|s| s == "media"))
+        .ok_or_else(|| {
+            Attempt::TooBig(format!(
+                "yt-dlp produced no playable file (or it was {TOO_BIG})"
+            ))
+        })?;
+    let len = std::fs::metadata(&file)
+        .map_err(|e| failed(e.to_string()))?
+        .len();
+    if len > remote.media_max_bytes {
+        return Err(Attempt::TooBig(TOO_BIG.into()));
+    }
+    Ok(file)
+}
+
+/// Check the downloaded file's bytes, then move it into the cache.
+fn adopt(cache: &Cache, entry_id: i64, key: &str, file: &Path) -> Result<PathBuf, String> {
+    // by its bytes, not its name: a playlist or manifest saved as `media.mp4` would make
+    // the player go out to the network on its own
+    let mut head = [0u8; 16];
+    let n = std::io::Read::read(
+        &mut std::fs::File::open(file).map_err(|e| e.to_string())?,
+        &mut head,
+    )
+    .map_err(|e| e.to_string())?;
+    if !clipborg_ipc::remote::is_media_container(&head[..n]) {
+        return Err("yt-dlp's file is not a media container (a playlist or page?)".into());
+    }
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+    cache
+        .adopt(entry_id, key, &ext, file)
+        .map_err(|e| format!("cache: {e:#}"))
 }
 
 /// `yt-dlp -g`: the URL to stream, checked like any other.
@@ -375,6 +465,55 @@ mod tests {
                 .as_deref(),
             Some(path.as_str())
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn heights_step_down_from_the_configured_one() {
+        assert_eq!(fallback_heights(720), [720, 480, 360, 240]);
+        assert_eq!(fallback_heights(1080), [1080, 720, 480, 360, 240]);
+        assert_eq!(fallback_heights(360), [360, 240]);
+        assert_eq!(fallback_heights(144), [144]);
+    }
+
+    /// yt-dlp aborts a format over `--max-filesize` and exits 0 with no file. The download
+    /// then tries the next height down instead of failing, within the one deadline.
+    #[test]
+    fn a_download_too_big_at_one_height_falls_back_to_a_lower_one() {
+        let dir = scratch();
+        let cache = Cache::new(&dir);
+        let log = dir.join("formats.log");
+        let r = fake(
+            &dir,
+            &format!(
+                r#"prev=""; for a in "$@"; do [ "$prev" = "-f" ] && f="$a"; [ "$prev" = "-o" ] && o="$a"; prev="$a"; done
+echo "$f" >> '{}'
+case "$f" in *"height<=360]"*) printf '\000\000\000\040ftypisom' > "$(dirname "$o")/media.mp4";; esac"#,
+                log.display()
+            ),
+        );
+        let got = fetch_media(&r, &cache, 9, "http://127.0.0.1:9/long");
+        let path = got.items[0].path.clone().expect("played at a lower height");
+        assert!(path.contains("/remote/9/"), "{path}");
+        let tried: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            // the first `height<=N` of each `-f`, merged (ffmpeg found) or not
+            .map(|l| {
+                let n = &l[l.find("height<=").unwrap() + 8..];
+                n[..n.find(']').unwrap()].to_string()
+            })
+            .collect();
+        assert_eq!(tried, ["720", "480", "360"], "{tried:?}");
+        // a failure that is not about size does not walk down the heights
+        let log2 = dir.join("failed.log");
+        let broken = fake(&dir, &format!("echo x >> '{}'; exit 1", log2.display()));
+        assert!(
+            fetch_media(&broken, &cache, 10, "http://127.0.0.1:9/gone").items[0]
+                .refused
+                .is_some()
+        );
+        assert_eq!(std::fs::read_to_string(&log2).unwrap().lines().count(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -586,6 +725,7 @@ d=$(dirname "$out")
         let out = Path::new("/c/w/media.%(ext)s");
         let m = s(download_argv_with(
             &remote(),
+            720,
             url,
             out,
             Some(Path::new("/opt/ff/ffmpeg")),
@@ -596,7 +736,7 @@ d=$(dirname "$out")
         assert_eq!(after("--ffmpeg-location"), "/opt/ff/ffmpeg");
         assert!(m.contains(&"--ignore-config".to_string()));
         assert_eq!(&m[m.len() - 2..], ["--", url]);
-        let p = s(download_argv_with(&remote(), url, out, None));
+        let p = s(download_argv_with(&remote(), 720, url, out, None));
         assert!(p.contains(&PLAIN_SEL.to_string()));
         assert!(!p.contains(&"--merge-output-format".to_string()));
         assert!(!p.contains(&"--ffmpeg-location".to_string()));
