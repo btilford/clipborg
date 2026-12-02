@@ -359,12 +359,38 @@ fn build_app_rows(entries: &[Entry], tree: &TreeState) -> Vec<Row> {
         *counts.entry(app).or_default() += 1;
     }
 
+    // `db::list` groups by the *stored* app and title, but headers are by the displayed ones:
+    // an empty `app_class` is "nvim" for a yank and "(unknown app)" otherwise, and those
+    // arrive interleaved. Walked in SQL order, "(unknown app)" split around an nvim group into
+    // two headers, each claiming the whole count. So order by first appearance of the
+    // displayed app, then of its window, keeping SQL order within a window.
+    let keys: Vec<(String, String)> = entries
+        .iter()
+        .map(|e| (display_app_class(e), display_window_title(e)))
+        .collect();
+    let mut app_rank: HashMap<&str, usize> = HashMap::new();
+    let mut win_rank: HashMap<(&str, &str), usize> = HashMap::new();
+    for (app, win) in &keys {
+        let next = app_rank.len();
+        app_rank.entry(app).or_insert(next);
+        let next = win_rank.len();
+        win_rank.entry((app, win)).or_insert(next);
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| {
+        let (app, win) = &keys[i];
+        (
+            app_rank[app.as_str()],
+            win_rank[&(app.as_str(), win.as_str())],
+            i,
+        )
+    });
+
     let mut rows = Vec::with_capacity(entries.len());
     let mut prev_app: Option<String> = None;
     let mut prev_win: Option<String> = None;
-    for (i, e) in entries.iter().enumerate() {
-        let app = display_app_class(e);
-        let win = display_window_title(e);
+    for i in order {
+        let (app, win) = keys[i].clone();
         if prev_app.as_deref() != Some(app.as_str()) {
             let collapsed = tree.collapsed.contains(&app);
             rows.push(Row::AppHeader {
@@ -3988,6 +4014,40 @@ mod tests {
                 ("mail", 1),
                 ("ghostty", 1),
                 ("nvim", 1),
+            ]
+        );
+    }
+
+    /// An nvim yank (empty app, source nvim) between two unattributed clips (empty app) is
+    /// one SQL group but two display groups: "(unknown app)" gets one header, counted once.
+    #[test]
+    fn unknown_app_is_one_group_around_nvim() {
+        let nvim = |id| Entry {
+            source: "nvim".into(),
+            file_path: Some("/src/a.rs".into()),
+            ..entry(id, "", "")
+        };
+        let entries = vec![entry(1, "", ""), nvim(2), entry(3, "", "")];
+        let rows = build_rows(&entries, Grouping::AppWindow, &TreeState::default());
+        let shape: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                Row::AppHeader { label, count, .. } => format!("{label} ({count})"),
+                Row::WindowHeader { label, count, .. } => format!("  {label} ({count})"),
+                Row::Item(i) => format!("    #{}", entries[*i].id),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "(unknown app) (2)",
+                "  (no title) (2)",
+                "    #1",
+                "    #3",
+                "nvim (1)",
+                "  a.rs (1)",
+                "    #2",
             ]
         );
     }
