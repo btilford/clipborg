@@ -474,11 +474,17 @@ fn relay_deltas(
 /// Whether the client closed its end. `POLLHUP` only, not end-of-input: a client that is
 /// done *sending* (`shutdown(SHUT_WR)`, as `socat` does at the end of its stdin) is still
 /// reading the answer.
+///
+/// `events` asks for `POLLOUT`, not nothing. Linux reports `POLLHUP` whatever `events` asks
+/// for, but macOS reports nothing at all for a closed AF_UNIX peer unless an event is
+/// requested. Asking for `POLLIN` doesn't work either: macOS then sets `POLLHUP` for a peer
+/// that only shut down its write half, which is exactly the client to keep. With `POLLOUT`,
+/// a half-closed peer stays writable (`POLLOUT`) and a gone one is `POLLHUP`, on both.
 fn peer_hung_up(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut pfd = libc::pollfd {
         fd: stream.as_raw_fd(),
-        events: 0,
+        events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: one live pollfd, count 1, zero timeout.
@@ -1010,15 +1016,20 @@ fn handle_op(op: &str, req: &Value, db_path: &Path, config: &Config) -> (Value, 
 mod tests {
     use super::*;
 
+    /// Makes each scratch dir unique within this process (tests run in parallel).
+    static NEXT_SCRATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     /// Scratch database file, removed on drop. `handle_op` opens by path, like the daemon.
     struct ScratchDb(std::path::PathBuf);
 
     impl ScratchDb {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "clipborg-ipc-{tag}-{}-{:?}",
+            // Under `/tmp`, not `temp_dir()`: some of these hold a socket, `sun_path` is 104
+            // bytes on macOS, and its `$TMPDIR` (`/var/folders/…/T/`) is already ~50.
+            let dir = std::path::Path::new("/tmp").join(format!(
+                "cbipc-{tag}-{}-{}",
                 std::process::id(),
-                std::thread::current().id()
+                NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1086,13 +1097,21 @@ mod tests {
     #[test]
     fn a_hung_up_client_cancels_a_silent_stream() {
         let (mut server, client) = UnixStream::pair().unwrap();
-        let (_tx, rx) = mpsc::channel();
-        let cancel = AtomicBool::new(false);
         drop(client);
-        let t = std::time::Instant::now();
-        assert!(relay_deltas(&mut server, &rx, &cancel).is_err());
-        assert!(cancel.load(Ordering::Relaxed));
-        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        // On its own thread: if the hang-up goes unnoticed, `relay_deltas` waits forever (as it
+        // did on macOS with `events: 0`), and the test must fail, not hang the suite.
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (_tx, rx) = mpsc::channel::<crate::llm::api::Delta>();
+            let cancel = AtomicBool::new(false);
+            let r = relay_deltas(&mut server, &rx, &cancel);
+            let _ = done_tx.send((r.is_err(), cancel.load(Ordering::Relaxed)));
+        });
+        let (errored, cancelled) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("relay_deltas did not notice the hang-up within 2 s");
+        assert!(errored);
+        assert!(cancelled);
     }
 
     #[test]
