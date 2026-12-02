@@ -948,7 +948,11 @@ pub struct PromptOffer<'a> {
 }
 
 /// Resolve a prompt's `file` to an absolute path: absolute and `~` paths as-is
-/// (expanded), anything else relative to `~/.config/clipborg/`.
+/// (expanded), anything else relative to the directory the config file is in
+/// (`~/.config/clipborg/` by default, or beside `$CLIPBORG_CONFIG`).
+///
+/// Not `dirs::config_dir()`: on macOS that is `~/Library/Application Support` whatever
+/// `XDG_CONFIG_HOME` says, so a config read from `~/.config` looked for its prompts elsewhere.
 pub fn prompt_path(file: &str) -> Result<PathBuf> {
     if let Some(rest) = file.strip_prefix("~/") {
         return Ok(dirs::home_dir().context("no home dir")?.join(rest));
@@ -957,10 +961,7 @@ pub fn prompt_path(file: &str) -> Result<PathBuf> {
     if p.is_absolute() {
         return Ok(p);
     }
-    Ok(dirs::config_dir()
-        .context("no XDG config dir")?
-        .join("clipborg")
-        .join(p))
+    Ok(crate::config::base_dir()?.join(p))
 }
 
 /// Compose the final prompt. All action placeholders ({content}, {path},
