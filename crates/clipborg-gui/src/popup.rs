@@ -3619,10 +3619,16 @@ impl Popup {
                 .flex()
                 .items_center()
                 .justify_center()
+                // a margin round the card, and a ceiling for it: a card taller than the popup
+                // (a long backend list) spilled past its edges; now its list scrolls instead
+                .p(px(t.pad))
                 .bg(bg.opacity(0.4))
                 .child(
                     div()
                         .min_w(px(320.))
+                        .max_h_full()
+                        .flex()
+                        .flex_col()
                         .p(px(t.pad))
                         .bg(bg)
                         .border_1()

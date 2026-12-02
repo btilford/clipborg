@@ -76,6 +76,9 @@ pub(super) struct LlmState {
     /// once rather than after its next frame.
     cancel: Cancel,
     scroll: ScrollHandle,
+    /// The prompt list's or backend picker's rows, which scroll when there are more than
+    /// fit (a discovering provider can list dozens of models); the selection is kept in view.
+    list_scroll: ScrollHandle,
     /// Keep the tail of a running stream in view. Off once the user scrolls, so reading
     /// back up isn't yanked down by the next line.
     follow: bool,
@@ -256,6 +259,7 @@ impl Popup {
                 }
                 this.llm.prompts = r.prompts;
                 this.llm.index = 0;
+                this.llm.list_scroll.set_offset(point(px(0.), px(0.)));
                 this.overlay = Overlay::LlmPrompts;
             },
         );
@@ -413,6 +417,9 @@ impl Popup {
                 .unwrap_or(0);
             this.llm.backends = r.backends;
             this.llm.backend_default = r.default_key;
+            this.llm.list_scroll.set_offset(point(px(0.), px(0.)));
+            // the default may sit far down a long list
+            this.llm.list_scroll.scroll_to_item(this.llm.backend_index);
             this.overlay = Overlay::LlmBackends;
         });
     }
@@ -785,6 +792,8 @@ impl Popup {
             _ => return,
         };
         *idx = (*idx as isize + d).clamp(0, len.saturating_sub(1) as isize) as usize;
+        let i = *idx;
+        self.llm.list_scroll.scroll_to_item(i);
     }
 
     /// A click on item `i` of the prompt list or backend picker: select and accept.
@@ -800,6 +809,21 @@ impl Popup {
     // ---- rendering --------------------------------------------------------------------
 
     /// The box inside the scrim for whichever LLM overlay is open.
+    /// A picker's rows: they shrink to the space the card leaves under the title and scroll,
+    /// rather than growing the card past the popup's edge. The rows are the scroll handle's
+    /// items, so `scroll_to_item(index)` keeps the selection in view.
+    fn picker_rows(&self, id: &'static str, rows: Vec<impl IntoElement>) -> impl IntoElement {
+        div()
+            .id(id)
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .overflow_y_scroll()
+            .track_scroll(&self.llm.list_scroll)
+            .children(rows)
+    }
+
     pub(super) fn render_llm(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (fg, sub, accent, urgent) =
             (hsla(t.fg), hsla(t.subtext), hsla(t.accent), hsla(t.urgent));
@@ -870,11 +894,12 @@ impl Popup {
                 Some(
                     div()
                         .w(px(480.))
+                        .max_h_full()
+                        .min_h_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
                         .child(title(hint))
-                        .children(rows)
+                        .child(self.picker_rows("llm-prompt-list", rows))
                         .into_any_element(),
                 )
             }
@@ -926,11 +951,12 @@ impl Popup {
                 Some(
                     div()
                         .w(px(420.))
+                        .max_h_full()
+                        .min_h_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
                         .child(title(format!("Backend for {label}  ·  j/k  Enter  Esc")))
-                        .children(rows)
+                        .child(self.picker_rows("llm-backend-list", rows))
                         .into_any_element(),
                 )
             }
