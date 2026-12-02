@@ -66,8 +66,26 @@ fi
 
 mkdir -p "$data/applications"
 # Both front-ends get a launcher entry with the icon: the popup and the TUI.
-cp "$here/../clipborg-gui.desktop" "$data/applications/clipborg-gui.desktop"
-cp "$here/../clipborg.desktop" "$data/applications/clipborg.desktop"
+#
+# Exec= is rewritten to the binary's absolute path when it can be found. A launcher started
+# by the compositor or a systemd unit gets the session PATH, which usually lacks
+# ~/.cargo/bin, so a bare `Exec=clipborg-gui` resolves in your shell and fails silently from
+# the launcher. Without the binary on PATH here, the bare name is kept.
+install_entry() { # <file> <program>
+    bin=$(command -v "$2" 2>/dev/null || true)
+    # A version-manager shim (mise, asdf) only finds the real binary through the PATH that is
+    # missing from the launcher's environment, so point the entry past it.
+    case "$bin" in
+        */shims/*) bin=$(mise which "$2" 2>/dev/null || asdf which "$2" 2>/dev/null || echo "$bin") ;;
+    esac
+    case "$bin" in
+        /*) sed -e "s|^Exec=$2\$|Exec=$bin|" -e "s|^Exec=$2 |Exec=$bin |" \
+                "$here/../$1" >"$data/applications/$1" ;;
+        *) cp "$here/../$1" "$data/applications/$1" ;;
+    esac
+}
+install_entry clipborg-gui.desktop clipborg-gui
+install_entry clipborg.desktop clipborg
 gtk-update-icon-cache -f -t "$data/icons/hicolor" >/dev/null 2>&1 || true
 update-desktop-database "$data/applications" >/dev/null 2>&1 || true
 echo "installed $variant as the clipborg app icon ($data/icons/hicolor)"
