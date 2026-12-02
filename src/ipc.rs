@@ -93,7 +93,50 @@ impl std::error::Error for AlreadyRunning {}
 /// symlink) — anything else is an error naming the path. See [`bind_at`].
 pub fn bind() -> Result<UnixListener> {
     let dir = clipborg_ipc::socket::ensure_socket_dir().map_err(UnsafeSocketDir)?;
-    bind_at(&dir.join("clipborg.sock"))
+    let path = dir.join("clipborg.sock");
+    let listener = bind_at(&path)?;
+    unlink_on_exit_signals(&path);
+    Ok(listener)
+}
+
+/// The socket path for [`on_exit_signal`], leaked once: a signal handler may not allocate.
+static SOCKET_TO_UNLINK: std::sync::atomic::AtomicPtr<libc::c_char> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Remove the socket when SIGTERM, SIGINT or SIGHUP ends the daemon (`systemctl stop`, `kill`,
+/// Ctrl-C), then die of that signal as before, so a supervisor sees the same exit. The next
+/// start would reclaim a stale socket anyway; this just doesn't leave one lying around.
+fn unlink_on_exit_signals(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    SOCKET_TO_UNLINK.store(c.into_raw(), Ordering::SeqCst);
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: `action` is zeroed plain data with only the handler and mask set; the
+        // handler calls only async-signal-safe functions (unlink, signal, raise).
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction =
+                on_exit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+extern "C" fn on_exit_signal(sig: libc::c_int) {
+    let path = SOCKET_TO_UNLINK.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    // SAFETY: `path` is null or the leaked CString from `unlink_on_exit_signals`; unlink,
+    // signal and raise are async-signal-safe. Restoring the default action and re-raising
+    // ends the process with the signal's own status.
+    unsafe {
+        if !path.is_null() {
+            libc::unlink(path);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
 }
 
 /// The per-user fallback socket directory exists but isn't ours, isn't 0700, or is a
