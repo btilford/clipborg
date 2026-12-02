@@ -150,6 +150,19 @@ pub const fn open_command() -> &'static str {
     }
 }
 
+/// The builtin "Reveal in file manager" argv. macOS can select the file itself in Finder
+/// (`open -R`); `xdg-open` has no such option, so Linux opens the folder it is in.
+pub fn reveal_template() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        vec!["open".into(), "-R".into(), "{path}".into()]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![open_command().into(), "{dir}".into()]
+    }
+}
+
 /// XDG first, platform default second.
 ///
 /// `dirs` knows the platform-correct answer (`~/Library/Application Support` on macOS) but on
