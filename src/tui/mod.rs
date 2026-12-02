@@ -512,7 +512,11 @@ impl App {
         self.filter.group_by = self.group_by();
         self.cursor = 0;
         self.reload(conn)?;
-        self.status = format!("{} ({} entries)", self.tab().label, self.entries.len());
+        self.status = format!(
+            "{} ({})",
+            self.tab().label,
+            entries_count(self.entries.len())
+        );
         Ok(())
     }
 
@@ -552,20 +556,21 @@ impl App {
         } else if is_md {
             let mut text = owned_text(tui_markdown::from_str(content));
             if truncated {
-                text.lines.push(truncated_notice(full_content.len()));
+                text.lines
+                    .push(truncated_notice(content.len(), full_content.len()));
             }
             PreviewCache::Markdown(text)
         } else if is_code {
             let mut lines = self.highlighter.highlight(content, filetype.as_deref());
             if truncated {
-                lines.push(truncated_notice(full_content.len()));
+                lines.push(truncated_notice(content.len(), full_content.len()));
             }
             PreviewCache::Highlighted(lines)
         } else {
             let mut lines: Vec<Line<'static>> =
                 content.lines().map(|l| Line::from(l.to_string())).collect();
             if truncated {
-                lines.push(truncated_notice(full_content.len()));
+                lines.push(truncated_notice(content.len(), full_content.len()));
             }
             PreviewCache::Plain(lines)
         };
@@ -588,18 +593,19 @@ impl App {
             };
         }
         match read_file_head(path, PREVIEW_MAX_BYTES) {
-            Ok((content, truncated, total)) => {
+            Ok((head, truncated, total)) => {
                 let total = usize::try_from(total).unwrap_or(usize::MAX);
+                let content = if truncated { whole_lines(&head) } else { &head };
                 if matches!(ext.as_deref(), Some("md" | "markdown")) {
-                    let mut text = owned_text(tui_markdown::from_str(&content));
+                    let mut text = owned_text(tui_markdown::from_str(content));
                     if truncated {
-                        text.lines.push(truncated_notice(total));
+                        text.lines.push(truncated_notice(content.len(), total));
                     }
                     PreviewCache::Markdown(text)
                 } else {
-                    let mut lines = self.highlighter.highlight(&content, ext.as_deref());
+                    let mut lines = self.highlighter.highlight(content, ext.as_deref());
                     if truncated {
-                        lines.push(truncated_notice(total));
+                        lines.push(truncated_notice(content.len(), total));
                     }
                     PreviewCache::Highlighted(lines)
                 }
@@ -1316,7 +1322,7 @@ fn run_app(
                     for p in images {
                         let _ = std::fs::remove_file(p);
                     }
-                    app.status = format!("deleted {n} entries");
+                    app.status = format!("deleted {}", entries_count(n));
                     app.mode = Mode::Normal;
                     app.reload(conn)?;
                 }
@@ -1351,7 +1357,7 @@ fn run_app(
                         for p in images {
                             let _ = std::fs::remove_file(p);
                         }
-                        app.status = format!("deleted {n} entries");
+                        app.status = format!("deleted {}", entries_count(n));
                         app.bulk = BulkDeleteState::default();
                         app.mode = Mode::Normal;
                         app.reload(conn)?;
@@ -1681,11 +1687,8 @@ fn run_app(
                     KeyCode::Char('d') | KeyCode::Enter => {
                         if !app.bulk.selected.is_empty() {
                             let ids: Vec<i64> = app.bulk.selected.iter().copied().collect();
-                            let n = ids.len();
-                            app.mode = Mode::ConfirmDelete {
-                                ids,
-                                label: format!("delete {n} selected entries?"),
-                            };
+                            let label = bulk_delete_label(ids.len());
+                            app.mode = Mode::ConfirmDelete { ids, label };
                         }
                     }
                     KeyCode::Char('D') => {
@@ -3147,13 +3150,17 @@ fn draw_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     // A full row count would need a second COUNT query; instead, a list that came back exactly
     // at the `limit` is reported as "500+" — it was truncated, and by how much doesn't matter.
     let capped = app.filter.limit == Some(app.entries.len() as u64);
-    let total = format!("{}{}", app.entries.len(), if capped { "+" } else { "" });
+    let total = if capped {
+        format!("{}+ entries", app.entries.len())
+    } else {
+        entries_count(app.entries.len())
+    };
     let shape = match app.grouping() {
         Grouping::Flat => "flat",
         Grouping::AppWindow => "tree",
         Grouping::Host => "by site",
     };
-    let mut status = format!("{total} entries ({shape})");
+    let mut status = format!("{total} ({shape})");
     // No "(Esc clears)" here — the title is only ~half the screen wide and a long summary
     // would push it off the end. The footer advertises `Esc clear` whenever this is `Some`.
     if let Some(summary) = active_filter_summary(&app.filter, db::now(), &app.tab().categories) {
@@ -3332,25 +3339,31 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         ),
         other => other.to_string(),
     };
-    let mut lines = vec![
-        Line::from(match e.meta("subcategory") {
-            Some(sub) => format!(
-                "id: {}  kind: {}  category: {} ({sub})",
-                e.id, kind, category
-            ),
-            None => format!("id: {}  kind: {}  category: {}", e.id, kind, category),
-        }),
-        Line::from(format!("app: {}", display_app_class(e))),
-        Line::from(format!("window: {}", display_window_title(e))),
-        Line::from(format!("source: {}  pin: {}", e.source, pin_desc)),
-        Line::from(format!(
-            "created: {}  modified: {}  used: {} (x{})",
-            fmt_ts(e.created_at),
-            fmt_ts(e.modified_at),
-            fmt_ts(e.last_used_at),
-            e.use_count
-        )),
-    ];
+    let category = match e.meta("subcategory") {
+        Some(sub) => format!("{category} ({sub})"),
+        None => category,
+    };
+    let mut lines = field_lines(
+        &[
+            vec![
+                ("id", e.id.to_string()),
+                ("kind", kind),
+                ("category", category),
+            ],
+            vec![("app", display_app_class(e))],
+            vec![("window", display_window_title(e))],
+            vec![("source", e.source.clone()), ("pin", pin_desc)],
+            vec![
+                ("created", fmt_ts(e.created_at)),
+                ("modified", fmt_ts(e.modified_at)),
+                (
+                    "used",
+                    format!("{} (x{})", fmt_ts(e.last_used_at), e.use_count),
+                ),
+            ],
+        ],
+        inner.width,
+    );
     // Metadata first: it is what the user wrote about the entry (or what its page says).
     let meta = meta_lines(e);
     if !meta.is_empty() {
@@ -3449,6 +3462,38 @@ fn draw_detail(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
 }
 
+/// The detail pane's fixed `label: value` fields, one group per line. A group's pairs pack
+/// into `width` columns two spaces apart, and a pair that would not fit starts the next
+/// line — so a narrow pane wraps between pairs, never between a label and its value. A
+/// single pair wider than the pane is left to the paragraph's own wrap. A field with no
+/// value is left out, label and all.
+fn field_lines(groups: &[Vec<(&str, String)>], width: u16) -> Vec<Line<'static>> {
+    const SEP: &str = "  ";
+    let width = usize::from(width);
+    let mut out = Vec::new();
+    for group in groups {
+        let mut line = String::new();
+        for (label, value) in group.iter().filter(|(_, v)| !v.trim().is_empty()) {
+            let pair = format!("{label}: {value}");
+            if !line.is_empty() {
+                if Span::raw(line.as_str()).width() + SEP.len() + Span::raw(pair.as_str()).width()
+                    <= width
+                {
+                    line.push_str(SEP);
+                    line.push_str(&pair);
+                    continue;
+                }
+                out.push(Line::from(std::mem::take(&mut line)));
+            }
+            line = pair;
+        }
+        if !line.is_empty() {
+            out.push(Line::from(line));
+        }
+    }
+    out
+}
+
 /// The status-bar prompt for typing a filter (list and bulk-delete); the buffer follows `: `.
 const FILTER_PROMPT: &str = "filter (app:X cat:X kind:X pin:X tag:X sub:X expiring:24h)";
 
@@ -3477,7 +3522,10 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Mode::ConfirmDelete { label, .. } => format!("{label} (y/N)"),
         Mode::ConfirmLlmSend { question, .. } => question.clone(),
         Mode::ConfirmDeleteAll { count, typed, .. } => {
-            format!("type {count} or \"yes\" to delete {count} entries: {typed}")
+            format!(
+                "type {count} or \"yes\" to delete {}: {typed}",
+                entries_count(*count)
+            )
         }
         Mode::ActionPicker { .. } => "select an action".into(),
         Mode::Registers { .. } => "select a register".into(),
@@ -3529,7 +3577,8 @@ fn draw_input_or_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
 /// Single-line, mode- and focus-aware key hints. It is deliberately *not* the full keymap —
 /// that outgrew one line and now lives behind `?`. Hints are ordered most- to least-important
-/// so a narrow terminal clips only what the user can most afford to lose.
+/// (the last one, the way out, aside); on a narrow terminal [`fit_hint`] drops what the user
+/// can most afford to lose, in [`hint_drop_order`] where a mode has one.
 fn footer_hint(app: &App) -> String {
     match &app.mode {
         Mode::Normal | Mode::PendingZ if app.focus == Pane::Detail => {
@@ -3540,8 +3589,7 @@ fn footer_hint(app: &App) -> String {
             if active_filter_summary(&app.filter, db::now(), &app.tab().categories).is_some() {
                 s.push_str(" · Esc clear");
             }
-            // Fits 80 columns exactly without `Esc clear`; with it, the tail clips — which is
-            // why the list is ordered by how much the user would miss it.
+            // Wider than 80 columns: `hint_drop_order` says what goes first.
             s.push_str(" · Enter copy · / search · f filter · d/D delete · Tab detail · q quit");
             s
         }
@@ -3577,9 +3625,61 @@ fn footer_hint(app: &App) -> String {
     }
 }
 
+/// Which list-pane hints a narrow terminal loses first. `/ search` and `f filter` are
+/// conventional keys a user tries anyway; `Tab detail` is the only way to learn the detail
+/// pane exists, so it goes last. Modes not listed drop from the end of the middle.
+fn hint_drop_order(app: &App) -> &'static [&'static str] {
+    match &app.mode {
+        Mode::Normal | Mode::PendingZ if app.focus == Pane::List => &[
+            "/ search",
+            "f filter",
+            "[ ] tabs",
+            "Esc clear",
+            "d/D delete",
+            "Enter copy",
+            "Tab detail",
+        ],
+        _ => &[],
+    }
+}
+
+/// Fits a ` · `-separated hint line into `width` columns. The first hint (`? help`, or the
+/// mode's main key) and the last (`q quit`, `Esc cancel`: the way out) always stay. Hints
+/// in between go one at a time until the rest fits: those named in `drop_order` first, in
+/// that order, then from the end of the middle, least important first. Only a width too
+/// narrow for the first and last clips.
+fn fit_hint(hint: &str, width: u16, drop_order: &[&str]) -> String {
+    const SEP: &str = " · ";
+    let width = usize::from(width);
+    let fits = |s: &str| Span::raw(s).width() <= width;
+    if fits(hint) {
+        return hint.to_string();
+    }
+    let mut parts: Vec<&str> = hint.split(SEP).collect();
+    let mut order = drop_order.iter();
+    while parts.len() > 2 {
+        let middle = 1..parts.len() - 1;
+        let victim = order
+            .by_ref()
+            .find_map(|d| middle.clone().find(|&i| parts[i] == *d))
+            .unwrap_or(parts.len() - 2);
+        parts.remove(victim);
+        let s = parts.join(SEP);
+        if fits(&s) {
+            return s;
+        }
+    }
+    parts.join(SEP)
+}
+
 fn draw_help(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(
-        Paragraph::new(footer_hint(app)).style(Style::default().fg(app.theme.subtext)),
+        Paragraph::new(fit_hint(
+            &footer_hint(app),
+            area.width,
+            hint_drop_order(app),
+        ))
+        .style(Style::default().fg(app.theme.subtext)),
         area,
     );
 }
@@ -3641,8 +3741,8 @@ fn is_markdown(e: &Entry) -> bool {
 /// mean re-parsing hundreds of KB of text on every selection change.
 const PREVIEW_MAX_BYTES: usize = 200_000;
 
-/// Truncates `s` to at most `max_bytes` (at a char boundary). Returns the possibly-truncated
-/// slice and whether truncation happened.
+/// Truncates `s` to at most `max_bytes`, ending on the last whole line that fits (see
+/// [`whole_lines`]). Returns the possibly-truncated slice and whether truncation happened.
 fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
     if s.len() <= max_bytes {
         return (s, false);
@@ -3651,7 +3751,16 @@ fn truncate_for_preview(s: &str, max_bytes: usize) -> (&str, bool) {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    (&s[..end], true)
+    (whole_lines(&s[..end]), true)
+}
+
+/// A cut-off preview ends on its last full line, not mid-word: everything after the last
+/// newline goes. Text with no newline at all (one huge line) is kept as it is.
+fn whole_lines(s: &str) -> &str {
+    match s.rfind('\n') {
+        Some(i) => &s[..=i],
+        None => s,
+    }
 }
 
 /// Reads the head of a file for the preview: at most `cap` bytes of text, whether it was
@@ -3685,10 +3794,12 @@ fn read_file_head(path: &std::path::Path, cap: usize) -> std::io::Result<(String
     Ok((text, truncated, total))
 }
 
-fn truncated_notice(total_bytes: usize) -> Line<'static> {
+/// The line under a cut-off preview: how much of how much is on screen.
+fn truncated_notice(shown_bytes: usize, total_bytes: usize) -> Line<'static> {
     Line::styled(
         format!(
-            "… preview truncated ({} total)",
+            "… first {} of {}",
+            humanize_bytes(shown_bytes),
             humanize_bytes(total_bytes)
         ),
         Style::default().add_modifier(Modifier::ITALIC),
@@ -3739,6 +3850,23 @@ fn truncate(s: &str, max: usize) -> String {
             s.chars().take(max.saturating_sub(1)).collect::<String>()
         )
     }
+}
+
+/// `1 entry`, `0 entries`, `2 entries`: a count of entries as the status line and list
+/// title say it.
+fn entries_count(n: usize) -> String {
+    if n == 1 {
+        "1 entry".to_string()
+    } else {
+        format!("{n} entries")
+    }
+}
+
+/// The bulk-delete confirm: `delete 1 selected entry?`, `delete 3 selected entries?` — the
+/// wording the Quickshell confirm uses.
+fn bulk_delete_label(n: usize) -> String {
+    let noun = if n == 1 { "entry" } else { "entries" };
+    format!("delete {n} selected {noun}?")
 }
 
 fn fmt_ts(ts: i64) -> String {
@@ -4478,7 +4606,17 @@ mod tests {
     }
 
     /// `bottom` scrolls the detail pane to its end, where a truncation notice sits.
-    fn preview_screen_at(mut e: Entry, w: u16, h: u16, bottom: bool) -> String {
+    fn preview_screen_at(e: Entry, w: u16, h: u16, bottom: bool) -> String {
+        preview_screen_with(e, w, h, |app| {
+            if bottom {
+                // `draw_detail` clamps this to the real bottom.
+                app.detail_scroll = u16::MAX;
+            }
+        })
+    }
+
+    /// [`preview_screen`] with `setup` run on the app just before the draw.
+    fn preview_screen_with(mut e: Entry, w: u16, h: u16, setup: impl FnOnce(&mut App)) -> String {
         // Ages render relative to now; pin them so captures are stable.
         let t = db::now() - 3600;
         (e.created_at, e.modified_at, e.last_used_at) = (t, t, t);
@@ -4488,11 +4626,188 @@ mod tests {
         app.entries = vec![e];
         app.rebuild_rows();
         app.ensure_preview();
-        if bottom {
-            // `draw_detail` clamps this to the real bottom.
-            app.detail_scroll = u16::MAX;
-        }
+        setup(&mut app);
         screen(w, h, |f| draw(f, &mut app))
+    }
+
+    /// A plain-text clip a little over the preview cap. Fixture text only.
+    fn plain_clip_over_the_cap() -> Entry {
+        let line = "the quick brown fox jumps over the lazy dog\n";
+        let content = line.repeat(PREVIEW_MAX_BYTES / line.len() + 10);
+        Entry {
+            id: 8,
+            kind: "text".into(),
+            category: "text".into(),
+            preview: "the quick brown fox".into(),
+            content: Some(content),
+            source: "wayland".into(),
+            pin_mode: "none".into(),
+            app_class: "org.example.Notes".into(),
+            window_title: "notes — draft".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn field_pairs_pack_and_wrap_between_pairs() {
+        let groups = [
+            vec![("id", "7".to_string()), ("kind", "text".to_string())],
+            vec![
+                ("created", "1h ago".to_string()),
+                ("modified", "1h ago".to_string()),
+            ],
+        ];
+        let text = |w| -> Vec<String> {
+            field_lines(&groups, w)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            text(40),
+            ["id: 7  kind: text", "created: 1h ago  modified: 1h ago"]
+        );
+        assert_eq!(
+            text(20),
+            ["id: 7  kind: text", "created: 1h ago", "modified: 1h ago"]
+        );
+    }
+
+    #[test]
+    fn narrow_hint_bar_drops_the_middle_and_keeps_help_and_quit() {
+        let hint = "? help · a one · b two · c three · q quit";
+        assert_eq!(fit_hint(hint, 80, &[]), hint);
+        assert_eq!(fit_hint(hint, 33, &[]), "? help · a one · b two · q quit");
+        assert_eq!(fit_hint(hint, 20, &[]), "? help · q quit");
+        // Too narrow for even the two: left for the paragraph to clip.
+        assert_eq!(fit_hint(hint, 5, &[]), "? help · q quit");
+        // A drop order goes first; a name not in the line is skipped; then the end.
+        let order = ["a one", "missing", "? help"];
+        assert_eq!(
+            fit_hint(hint, 33, &order),
+            "? help · b two · c three · q quit"
+        );
+        assert_eq!(fit_hint(hint, 25, &order), "? help · b two · q quit");
+    }
+
+    /// At 80 columns the list bar keeps `Tab detail` (the only hint that the detail pane
+    /// exists), `Enter copy` and `d/D delete`, and gives up `/ search` and `f filter` first.
+    #[test]
+    fn list_hint_bar_at_80_columns_keeps_tab_detail() {
+        for filtered in [false, true] {
+            let s = preview_screen_with(three_line_clip(), 80, 24, |app| {
+                if filtered {
+                    app.filter.app = Some("firefox".into());
+                }
+            });
+            let bar = s.lines().last().unwrap();
+            assert!(bar.starts_with("? help · [ ] tabs"), "{bar}");
+            assert!(bar.ends_with(" · Tab detail · q quit"), "{bar}");
+            for kept in ["Enter copy", "d/D delete"] {
+                assert!(bar.contains(kept), "{kept}: {bar}");
+            }
+            // Only as much goes as needs to: `f filter` fits until `Esc clear` joins.
+            assert!(!bar.contains("/ search"), "{bar}");
+            assert_eq!(bar.contains("f filter"), !filtered, "{bar}");
+            assert_eq!(bar.contains("Esc clear"), filtered, "{bar}");
+        }
+    }
+
+    /// An entry with no source and no pin mode shows neither label; with them, both show.
+    #[test]
+    fn empty_metadata_fields_are_hidden() {
+        let s = preview_screen(three_line_clip(), 160, 48);
+        assert!(!s.contains("source:"), "{s}");
+        assert!(!s.contains("pin:"), "{s}");
+        let mut e = three_line_clip();
+        (e.source, e.pin_mode) = ("wayland".into(), "none".into());
+        let s = preview_screen(e, 160, 48);
+        assert!(s.contains("source: wayland  pin: none"), "{s}");
+
+        let groups = [vec![("a", String::new()), ("b", " ".to_string())]];
+        assert!(field_lines(&groups, 80).is_empty());
+    }
+
+    /// At 80 columns the detail pane is ~31 wide: every pair still reads on one row.
+    #[test]
+    fn detail_metadata_pairs_stay_whole_at_80_columns() {
+        let s = preview_screen(three_line_clip(), 80, 24);
+        for pair in ["category: text", "modified: 1h ago", "used: 1h ago (x0)"] {
+            assert!(s.lines().any(|l| l.contains(pair)), "{pair} split:\n{s}");
+        }
+    }
+
+    #[test]
+    fn one_entry_is_singular() {
+        assert_eq!(entries_count(0), "0 entries");
+        assert_eq!(entries_count(1), "1 entry");
+        assert_eq!(entries_count(2), "2 entries");
+        assert_eq!(bulk_delete_label(1), "delete 1 selected entry?");
+        assert_eq!(bulk_delete_label(2), "delete 2 selected entries?");
+        let s = preview_screen(three_line_clip(), 80, 24);
+        assert!(s.contains("│ 1 entry (flat) "), "{s}");
+    }
+
+    /// Prints every screen the detail-pane review looks at; run with `--nocapture` for the
+    /// MR's captures. Assertions live in the per-behaviour tests.
+    #[test]
+    fn detail_pane_captures() {
+        let file_body = "12:00:01 worker-3 processed batch 42 of the nightly import\n"
+            .repeat(PREVIEW_MAX_BYTES / 59 + 50);
+        let file = scratch("capture", file_body.as_bytes());
+        let file_entry = Entry {
+            id: 9,
+            kind: "text".into(),
+            category: "file-path".into(),
+            preview: "/srv/example/nightly-import.log".into(),
+            content: Some(file.to_string_lossy().into_owned()),
+            source: "wayland".into(),
+            pin_mode: "none".into(),
+            ..Default::default()
+        };
+        let mut filtered = three_line_clip();
+        filtered.source = "wayland".into();
+        filtered.pin_mode = "none".into();
+        for (w, h) in [(80, 24), (160, 48)] {
+            let caps = [
+                ("plain 3-line clip", preview_screen(filtered.clone(), w, h)),
+                (
+                    "plain clip over the cap, top",
+                    preview_screen(plain_clip_over_the_cap(), w, h),
+                ),
+                (
+                    "plain clip over the cap, bottom",
+                    preview_screen_at(plain_clip_over_the_cap(), w, h, true),
+                ),
+                (
+                    "file over the cap, top",
+                    preview_screen(file_entry.clone(), w, h),
+                ),
+                (
+                    "file over the cap, bottom",
+                    preview_screen_at(file_entry.clone(), w, h, true),
+                ),
+                (
+                    "empty source and pin",
+                    preview_screen(three_line_clip(), w, h),
+                ),
+                (
+                    "hint bar, list focus, filter active",
+                    preview_screen_with(filtered.clone(), w, h, |app| {
+                        app.filter.app = Some("firefox".into());
+                    }),
+                ),
+                (
+                    "hint bar, detail focus",
+                    preview_screen_with(filtered.clone(), w, h, |app| {
+                        app.focus = Pane::Detail;
+                    }),
+                ),
+            ];
+            for (label, s) in caps {
+                println!("=== {label} — {w}x{h}\n{s}\n");
+            }
+        }
     }
 
     /// A text file a little over the preview cap, as a copied `file-path` entry.
@@ -4516,14 +4831,36 @@ mod tests {
             content: Some(path.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let size = humanize_bytes(body.len());
+        // The head ends on the last whole line under the cap.
+        let shown = PREVIEW_MAX_BYTES / line.len() * line.len();
+        let notice = format!(
+            "… first {} of {}",
+            humanize_bytes(shown),
+            humanize_bytes(body.len())
+        );
         for (w, h) in [(80, 24), (160, 48)] {
             let s = preview_screen_at(e.clone(), w, h, true);
             println!("--- file {w}x{h}\n{s}");
-            assert!(s.contains("… preview truncated ("), "{s}");
-            assert!(s.contains(&size), "{size} missing:\n{s}");
-            assert!(s.contains("nightly import"), "{s}");
+            let detail = detail_text(&s);
+            assert!(detail.contains(&notice), "{notice} missing:\n{s}");
+            assert!(
+                detail.ends_with(&format!("nightly import {notice}")),
+                "not cut at a line end:\n{s}"
+            );
         }
+    }
+
+    /// The detail pane's text, rows joined and runs of spaces collapsed, so a check can
+    /// span a line the pane wrapped.
+    fn detail_text(screen: &str) -> String {
+        screen
+            .lines()
+            .filter_map(|l| l.strip_suffix('│')?.rsplit('│').next())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// A file holding `body`, removed when the guard drops — on a failed assertion too.
@@ -4612,20 +4949,42 @@ mod tests {
             content: Some(content.clone()),
             ..Default::default()
         };
-        let (_, truncated) = truncate_for_preview(&content, PREVIEW_MAX_BYTES);
+        let (shown, truncated) = truncate_for_preview(&content, PREVIEW_MAX_BYTES);
         assert!(truncated);
+        assert!(shown.ends_with(line), "cut mid-line");
+        assert_eq!(shown.len(), PREVIEW_MAX_BYTES / line.len() * line.len());
         let mut app = App::new(
             &Config::default(),
             ImagePreview::with_picker(ratatui_image::picker::Picker::halfblocks()),
         );
-        app.entries = vec![e];
+        app.entries = vec![e.clone()];
         app.rebuild_rows();
         app.ensure_preview();
         let Some((_, PreviewCache::Plain(lines))) = &app.preview else {
             panic!("not a plain preview");
         };
         let last = lines.last().unwrap().to_string();
-        assert_eq!(last, truncated_notice(content.len()).to_string());
+        assert_eq!(
+            last,
+            truncated_notice(shown.len(), content.len()).to_string()
+        );
+        assert_eq!(last, "… first 195.3KB of 195.7KB");
+        assert_eq!(lines[lines.len() - 2].to_string(), line.trim_end());
+
+        let notice = format!("{} {last}", line.trim_end());
+        for (w, h) in [(80, 24), (160, 48)] {
+            let s = preview_screen_at(e.clone(), w, h, true);
+            assert!(detail_text(&s).ends_with(&notice), "{s}");
+        }
+    }
+
+    /// One huge line has no line end to cut back to: it is cut at the cap.
+    #[test]
+    fn a_preview_with_no_newline_is_cut_at_the_cap() {
+        let content = "x".repeat(50);
+        assert_eq!(truncate_for_preview(&content, 20), (&content[..20], true));
+        assert_eq!(whole_lines("ab\ncd"), "ab\n");
+        assert_eq!(whole_lines("abcd"), "abcd");
     }
 
     /// The panic hook is process-wide but the terminal belongs to the TUI thread: a worker
