@@ -838,6 +838,8 @@ pub fn run() -> Result<()> {
             if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
                 return relaunch_in_terminal(&config, &["tui"]);
             }
+            // Log lines would draw over the interface; they're printed once it has exited.
+            let _logs = crate::logging::hold();
             crate::tui::run(&conn, &config)?
         }
     }
