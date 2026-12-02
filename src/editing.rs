@@ -97,11 +97,16 @@ mod tests {
         )
     }
 
-    fn marker(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "clipborg-edit-test-{tag}-{}.marker",
-            std::process::id()
-        ))
+    /// Where the editor records its scratch path, inside a directory removed when the
+    /// guard drops — on a failed assertion too. The marker itself is not pre-created, so
+    /// an editor that never ran still fails `scratch_path`.
+    fn marker(tag: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("clipborg-edit-test-{tag}-"))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("marker");
+        (dir, path)
     }
 
     fn scratch_path(marker: &std::path::Path) -> std::path::PathBuf {
@@ -112,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_failed_editor_still_removes_the_scratch_file() {
-        let m = marker("fail");
+        let (_guard, m) = marker("fail");
         let err = edit_with(&recording_editor(&m, "exit 1"), "secret").unwrap_err();
         assert!(err.to_string().contains("editor exited"), "{err:#}");
         let scratch = scratch_path(&m);
@@ -123,7 +128,7 @@ mod tests {
     fn an_unreadable_result_still_removes_the_scratch_file() {
         // The editor exits 0 but swaps the file for a link to a directory, so the read-back
         // fails (EISDIR) — even as root, which `chmod 000` would not stop.
-        let m = marker("unreadable");
+        let (_guard, m) = marker("unreadable");
         let editor = recording_editor(&m, "rm -f \"$1\"; ln -s / \"$1\"");
         assert!(edit_with(&editor, "secret").is_err());
         let scratch = scratch_path(&m);
@@ -132,7 +137,7 @@ mod tests {
 
     #[test]
     fn a_successful_edit_returns_the_content_and_removes_the_scratch_file() {
-        let m = marker("ok");
+        let (_guard, m) = marker("ok");
         let editor = recording_editor(&m, "printf edited > \"$1\"");
         assert_eq!(edit_with(&editor, "secret").unwrap(), "edited");
         let scratch = scratch_path(&m);

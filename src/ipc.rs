@@ -196,17 +196,22 @@ pub fn serve(listener: UnixListener, db_path: &Path, config: &Config, subs: Subs
 /// buffer until the daemon runs out of memory.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+/// The ceiling of [`max_request_bytes`]. Every connection gets its own thread and buffer,
+/// so a cap that follows an enormous `max_text_bytes` is no cap at all.
+const REQUEST_BYTES_CEILING: usize = 64 * 1024 * 1024;
+
 /// The longest request line the daemon reads. Requests are small JSON objects except
 /// `insert`, which carries one clip of up to `max_text_bytes`. JSON escaping can grow that
 /// up to six times (`\u001f` for one control byte), so the cap follows the setting rather
-/// than refusing a clip the daemon would store.
+/// than refusing a clip the daemon would store — between [`MAX_REQUEST_BYTES`] and
+/// [`REQUEST_BYTES_CEILING`].
 fn max_request_bytes(config: &Config) -> usize {
     config
         .storage
         .max_text_bytes
         .saturating_mul(6)
         .saturating_add(64 * 1024)
-        .max(MAX_REQUEST_BYTES)
+        .clamp(MAX_REQUEST_BYTES, REQUEST_BYTES_CEILING)
 }
 
 enum Request {
@@ -1215,6 +1220,18 @@ mod tests {
             "{}",
             big_req.len()
         );
+    }
+
+    /// A huge `max_text_bytes` must not let one request line grow without bound.
+    #[test]
+    fn the_request_cap_has_a_ceiling() {
+        let mut config = Config::default();
+        config.storage.max_text_bytes = usize::MAX;
+        assert_eq!(max_request_bytes(&config), REQUEST_BYTES_CEILING);
+        config.storage.max_text_bytes = 1024 * 1024 * 1024;
+        assert_eq!(max_request_bytes(&config), REQUEST_BYTES_CEILING);
+        // the default is far below it
+        assert!(max_request_bytes(&Config::default()) < REQUEST_BYTES_CEILING);
     }
 
     /// An endless line gets an error reply and the connection is closed, instead of the

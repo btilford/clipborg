@@ -2199,6 +2199,9 @@ fn poll_llm_stream(
                         *inserted = outcome.entry_id;
                         *copied = outcome.copied;
                     }
+                    if let Some(why) = outcome.blocked {
+                        app.status = format!("llm: not stored or copied — blocked ({why})");
+                    }
                 }
                 Err(e) => app.status = format!("llm result failed: {e:#}"),
             }
@@ -4495,8 +4498,13 @@ mod tests {
     /// A text file a little over the preview cap, as a copied `file-path` entry.
     #[test]
     fn file_preview_over_the_cap_shows_the_head_and_the_real_size() {
-        let path =
-            std::env::temp_dir().join(format!("clipborg-preview-test-{}.log", std::process::id()));
+        // removed on drop, so a failing assertion doesn't leave it behind
+        let path = tempfile::Builder::new()
+            .prefix("clipborg-preview-test-")
+            .suffix(".log")
+            .tempfile()
+            .unwrap()
+            .into_temp_path();
         let line = "12:00:01 worker-3 processed batch 42 of the nightly import\n";
         let body = line.repeat(PREVIEW_MAX_BYTES / line.len() + 50);
         std::fs::write(&path, &body).unwrap();
@@ -4516,14 +4524,16 @@ mod tests {
             assert!(s.contains(&size), "{size} missing:\n{s}");
             assert!(s.contains("nightly import"), "{s}");
         }
-        let _ = std::fs::remove_file(&path);
     }
 
-    fn scratch(tag: &str, body: &[u8]) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "clipborg-head-test-{tag}-{}.txt",
-            std::process::id()
-        ));
+    /// A file holding `body`, removed when the guard drops — on a failed assertion too.
+    fn scratch(tag: &str, body: &[u8]) -> tempfile::TempPath {
+        let path = tempfile::Builder::new()
+            .prefix(&format!("clipborg-head-test-{tag}-"))
+            .suffix(".txt")
+            .tempfile()
+            .unwrap()
+            .into_temp_path();
         std::fs::write(&path, body).unwrap();
         path
     }
@@ -4532,14 +4542,12 @@ mod tests {
     fn file_head_reads_at_most_the_cap_and_reports_the_real_size() {
         let path = scratch("big", &b"0123456789".repeat(10));
         let (text, truncated, total) = read_file_head(&path, 25).unwrap();
-        let _ = std::fs::remove_file(&path);
         assert_eq!(text, "0123456789012345678901234");
         assert!(truncated);
         assert_eq!(total, 100);
 
         let path = scratch("small", b"short\nfile\n");
         let (text, truncated, total) = read_file_head(&path, 25).unwrap();
-        let _ = std::fs::remove_file(&path);
         assert_eq!(
             (text.as_str(), truncated, total),
             ("short\nfile\n", false, 11)
@@ -4551,7 +4559,6 @@ mod tests {
     fn file_head_cut_mid_char_drops_the_partial_char() {
         let path = scratch("mid", "ab€€€".as_bytes());
         let (text, truncated, total) = read_file_head(&path, 4).unwrap();
-        let _ = std::fs::remove_file(&path);
         assert_eq!((text.as_str(), truncated, total), ("ab", true, 11));
     }
 
@@ -4560,7 +4567,6 @@ mod tests {
     fn file_head_of_a_binary_file_is_an_error() {
         let path = scratch("bin", &[0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x00, 0x80]);
         let err = read_file_head(&path, 1000).unwrap_err();
-        let _ = std::fs::remove_file(&path);
         assert_eq!(err.to_string(), "stream did not contain valid UTF-8");
     }
 

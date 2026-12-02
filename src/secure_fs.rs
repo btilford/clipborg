@@ -48,7 +48,9 @@ pub fn create_dir_private(path: &Path) -> Result<()> {
 /// library, `/tmp/clip.db` a directory we may not even be able to chmod. Those are left as
 /// they are, with a warning if other users can read them.
 pub fn ensure_data_dir(path: &Path, default_root: Option<&Path>) -> Result<bool> {
-    let is_default = default_root.is_some_and(|root| path.starts_with(root));
+    // Lexically normalised first: `<root>/../..` starts with `<root>` component by
+    // component, and names a directory clipborg doesn't own.
+    let is_default = default_root.is_some_and(|root| normalise(path).starts_with(normalise(root)));
     if is_default || !path.exists() {
         create_dir_private(path)?;
         return Ok(true);
@@ -66,6 +68,29 @@ pub fn ensure_data_dir(path: &Path, default_root: Option<&Path>) -> Result<bool>
         );
     }
     Ok(false)
+}
+
+/// Resolve `.` and `..` by text alone. Not `canonicalize`: that needs the path to exist
+/// (the data dir often doesn't yet) and follows symlinks, which would make a link from
+/// inside the data dir to `~/Pictures` count as clipborg's own. A `..` at the root stays
+/// at the root; a leading `..` in a relative path is kept.
+fn normalise(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Set `path` to `0700` if it exists. Missing path is not an error — callers use this to
@@ -207,6 +232,36 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(ensure_data_dir(&dir, Some(&root)).unwrap());
         assert_eq!(mode_of(&dir), DIR_MODE);
+    }
+
+    /// `<data_dir>/../..` starts with the data dir as text, and names a directory above it.
+    #[test]
+    fn a_path_climbing_out_of_the_default_root_is_not_default() {
+        let base = scratch();
+        let outside = base.join("x");
+        let root = outside.join("y/default");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!ensure_data_dir(&root.join("../.."), Some(&root)).unwrap());
+        assert_eq!(mode_of(&outside), 0o755);
+        // a `..` that stays inside still counts
+        assert!(ensure_data_dir(&root.join("images/../db"), Some(&root)).unwrap());
+    }
+
+    #[test]
+    fn normalise_resolves_dots_lexically() {
+        assert_eq!(
+            normalise(Path::new("/a/./b/../c/")),
+            std::path::PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            normalise(Path::new("/a/../../b")),
+            std::path::PathBuf::from("/b")
+        );
+        assert_eq!(
+            normalise(Path::new("a/../../b")),
+            std::path::PathBuf::from("../b")
+        );
     }
 
     /// `image_dir = "~/Pictures"` or `db_path = "~/clip.db"`: the directory is the user's,

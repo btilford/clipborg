@@ -54,10 +54,23 @@ impl<K: PartialEq> Focus<K> {
             self.title.clone_from(&info.title);
             self.active = Some(id);
         } else if self.active.as_ref() == Some(&id) {
-            self.active = None;
-            self.app.clear();
-            self.title.clear();
+            self.clear();
         }
+    }
+
+    /// A toplevel was closed. If it was the tracked one, clear attribution for the same
+    /// reason as deactivation: focus may now be on a launcher that is not a toplevel, and
+    /// whatever is copied there must not be filed under a window that no longer exists.
+    pub fn close(&mut self, id: &K) {
+        if self.active.as_ref() == Some(id) {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+        self.app.clear();
+        self.title.clear();
     }
 }
 
@@ -129,8 +142,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
                 }
             }
             Event::Closed => {
-                // if the active window closed, keep last-known attribution;
-                // the next activation will overwrite it
+                state.focus.close(&id);
                 state.toplevels.remove(&id);
                 handle.destroy();
             }
@@ -184,5 +196,23 @@ mod tests {
         focus.commit(1, &window("foot", "a", true));
         focus.commit(1, &window("foot", "b", true));
         assert_eq!(focus.title, "b");
+    }
+
+    #[test]
+    fn closing_the_tracked_window_clears_attribution() {
+        // a closed window cannot be where the next copy comes from; a launcher may be
+        let mut focus = Focus::default();
+        focus.commit(1, &window("foot", "~", true));
+        focus.close(&1);
+        assert_eq!((focus.app.as_str(), focus.title.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn closing_another_window_leaves_attribution_alone() {
+        let mut focus = Focus::default();
+        focus.commit(1, &window("foot", "~", false));
+        focus.commit(2, &window("firefox", "page", true));
+        focus.close(&1);
+        assert_eq!(focus.app, "firefox");
     }
 }

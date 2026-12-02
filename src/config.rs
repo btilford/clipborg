@@ -1404,23 +1404,6 @@ mod tests {
     /// Write the given layers to a scratch dir and load them. `files` are (name, contents);
     /// a `None` body means "this layer doesn't exist", which is a case the loader must
     /// tolerate on either side.
-    #[test]
-    fn a_zero_poll_interval_is_raised_to_the_minimum() {
-        let cfg =
-            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 0\n"))]).unwrap();
-        assert_eq!(cfg.capture.poll_interval_ms, Capture::MIN_POLL_INTERVAL_MS);
-    }
-
-    #[test]
-    fn a_poll_interval_at_or_above_the_minimum_is_kept() {
-        let cfg =
-            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 50\n"))]).unwrap();
-        assert_eq!(cfg.capture.poll_interval_ms, 50);
-        let cfg =
-            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 400\n"))]).unwrap();
-        assert_eq!(cfg.capture.poll_interval_ms, 400);
-    }
-
     fn load_files(files: &[(&str, Option<&str>)]) -> Result<Config> {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
@@ -1446,6 +1429,23 @@ mod tests {
         let loaded = Config::load_layered(&paths);
         std::fs::remove_dir_all(&dir).ok();
         loaded
+    }
+
+    #[test]
+    fn a_zero_poll_interval_is_raised_to_the_minimum() {
+        let cfg =
+            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 0\n"))]).unwrap();
+        assert_eq!(cfg.capture.poll_interval_ms, Capture::MIN_POLL_INTERVAL_MS);
+    }
+
+    #[test]
+    fn a_poll_interval_at_or_above_the_minimum_is_kept() {
+        let cfg =
+            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 50\n"))]).unwrap();
+        assert_eq!(cfg.capture.poll_interval_ms, 50);
+        let cfg =
+            load_files(&[("config.toml", Some("[capture]\npoll_interval_ms = 400\n"))]).unwrap();
+        assert_eq!(cfg.capture.poll_interval_ms, 400);
     }
 
     fn layered(base: &str, local: &str) -> Result<Config> {
