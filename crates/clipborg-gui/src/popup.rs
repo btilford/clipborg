@@ -365,7 +365,7 @@ impl Popup {
         cx: &mut Context<Self>,
     ) -> Self {
         let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(hint(&Model::new(), false)));
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint(&Model::new(), false).0));
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _window, cx| {
             if let InputEvent::Change = ev {
                 this.schedule_query(Duration::from_millis(60), cx);
@@ -1824,9 +1824,7 @@ impl Popup {
         });
         // Its own connection, off the main thread (as every request here): a slow host holds
         // up only this.
-        let task = cx
-            .background_executor()
-            .spawn(async move { call::<FetchResp>(&req) });
+        let task = cx.background_executor().spawn(async move { fetch(&req) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -1952,9 +1950,7 @@ impl Popup {
             urls: Vec::new(),
             viewport: None,
         });
-        let task = cx
-            .background_executor()
-            .spawn(async move { call::<FetchResp>(&req) });
+        let task = cx.background_executor().spawn(async move { fetch(&req) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -2410,7 +2406,7 @@ impl Popup {
     }
 
     fn refresh_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = hint(&self.model, self.model.bulk.is_some());
+        let text: SharedString = hint(&self.model, self.model.bulk.is_some()).0.into();
         self.input
             .update(cx, |s, cx| s.set_placeholder(text, window, cx));
     }
@@ -2556,16 +2552,76 @@ pub(super) fn call<T: DeserializeOwned>(req: &Request) -> anyhow::Result<T> {
     c.call(req)
 }
 
-/// The search field's placeholder doubles as the key hint, as in QML.
-fn hint(model: &Model, bulk: bool) -> SharedString {
+/// A `fetch`, which may legitimately run far past [`call`]'s 5 s: a yt-dlp download is
+/// allowed `media_timeout_secs` (default 120), a page screenshot `screenshot_timeout_secs`.
+/// With 5 s the read timed out first and every slow fetch failed as "Resource temporarily
+/// unavailable (os error 11)". The daemon keeps those limits private and enforces them
+/// itself, answering with an error when one runs out, so this waits out the longest value
+/// the config validation accepts plus a margin: a backstop for a daemon that never answers.
+fn fetch(req: &Request) -> anyhow::Result<FetchResp> {
+    let mut c = Client::connect()?;
+    c.set_timeout(Some(fetch_wait(req)))?;
+    c.call(req)
+}
+
+fn fetch_wait(req: &Request) -> Duration {
+    // the upper bounds in `src/config.rs`'s `[remote]` validation
+    const MEDIA_MAX_SECS: u64 = 1800;
+    const PAGE_OR_IMAGE_MAX_SECS: u64 = 120;
+    let secs = match req {
+        Request::Fetch(f) if f.kind == FetchKind::Media => MEDIA_MAX_SECS,
+        _ => PAGE_OR_IMAGE_MAX_SECS,
+    };
+    Duration::from_secs(secs + 10)
+}
+
+/// The footer's left side: which pane has focus, the player state, the mode's keys, then the
+/// pane's own navigation. Ordered so a narrow footer, which truncates at the right, drops the
+/// navigation keys (also listed in `:help`) before the actions.
+fn footer_line(focus: Focus, media: Option<&str>, keys: &str) -> String {
+    let (pane, nav) = match focus {
+        Focus::Filter => ("filter", ": command (empty search)  ·  Tab: list"),
+        Focus::List => (
+            "list",
+            "j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  : command  ·  Tab: preview",
+        ),
+        Focus::Preview => ("preview", "j/k ^d/^u g/G  ·  : command  ·  Tab: filter"),
+    };
+    let mut parts = vec![pane];
+    parts.extend(media);
+    parts.push(keys);
+    parts.push(nav);
+    parts.join("  ·  ")
+}
+
+/// The mode's name, for the search field's placeholder, and its keys, for the footer.
+///
+/// The keys used to be the placeholder too, as in QML. A placeholder is gone as soon as one
+/// character is typed, and the popup opens into the search field, so the keys were hidden
+/// whenever a search was active, and cut at the field's width otherwise (Alt+P pin was never
+/// visible). The footer is always there. Keys are in priority order: the footer truncates
+/// at its right end, so the least used ones go first.
+fn hint(model: &Model, bulk: bool) -> (&'static str, &'static str) {
     if bulk {
-        "Bulk delete  ·  Space toggle  ·  a all  ·  A none  ·  Enter delete  ·  Esc leave".into()
+        (
+            "Bulk delete",
+            "Space toggle  ·  a all  ·  A none  ·  Enter delete  ·  Esc leave",
+        )
     } else if model.tab().registers {
-        "Live nvim registers  ·  Enter copies  ·  Alt+[ / Alt+] switch tab".into()
+        (
+            "Live nvim registers",
+            "Enter copies  ·  Alt+[ / Alt+] switch tab",
+        )
     } else if model.tree_mode {
-        "Clipboard (tree)  ·  Alt+H/L fold  ·  Alt+R/M all  ·  Ctrl+T flat  ·  Ctrl+Shift+X bulk delete".into()
+        (
+            "Clipboard (tree)",
+            "Alt+H/L fold  ·  Alt+R/M all  ·  Ctrl+T flat  ·  Ctrl+Shift+X bulk delete",
+        )
     } else {
-        "Search  ·  Enter copies  ·  Tab list/preview  ·  Alt+[ ] tabs  ·  Ctrl+A actions  ·  Ctrl+L llm  ·  Ctrl+D delete  ·  Ctrl+T tree  ·  Alt+P pin  ·  Ctrl+, settings".into()
+        (
+            "Search",
+            "Enter copies  ·  Alt+P pin  ·  Ctrl+A actions  ·  Ctrl+L llm  ·  Ctrl+D delete  ·  Alt+[ ] tabs  ·  Ctrl+T tree  ·  Ctrl+, settings",
+        )
     }
 }
 
@@ -2800,27 +2856,28 @@ impl Render for Popup {
                 .gap(px(12.))
                 .text_size(px(hint_size(t.font_size)))
                 .text_color(sub)
-                .child(div().flex_none().child(format!(
-                    "{}{}",
-                    match self.focus {
-                        Focus::Filter => "filter  ·  : command (empty search)  ·  Tab: list",
-                        Focus::List => {
-                            "list  ·  j/k gg/G ^u PgUp/PgDn  ·  / filter  ·  : command  ·  Tab: preview"
-                        }
-                        Focus::Preview => "preview  ·  j/k ^d/^u g/G  ·  : command  ·  Tab: filter",
-                    },
-                    // visible from any pane, and for audio-only clips (no video surface);
-                    // left out while a status message is up, so it never squeezes that out
-                    self.media_entry()
-                        .filter(|_| self.status.is_none())
-                        .and_then(|e| self.player.state_for(e.id))
-                        .map(PlayState::hint)
-                        .filter(|h| !h.is_empty())
-                        .map_or(String::new(), |h| format!("  ·  {h}")),
-                )))
+                .child(
+                    div().flex_1().min_w_0().truncate().child(footer_line(
+                        self.focus,
+                        // visible from any pane, and for audio-only clips (no video surface);
+                        // left out while a status message is up, so it never squeezes that out
+                        self.media_entry()
+                            .filter(|_| self.status.is_none())
+                            .and_then(|e| self.player.state_for(e.id))
+                            .map(PlayState::hint)
+                            .filter(|h| !h.is_empty()),
+                        hint(&self.model, self.model.bulk.is_some()).1,
+                    )),
+                )
+                // the message wins over the keys, but never takes more than half the line
                 .children(self.status.clone().map(|s| {
                     let c = if is_error(&s) { hsla(t.urgent) } else { fg };
-                    div().min_w_0().truncate().text_color(c).child(s)
+                    div()
+                        .flex_none()
+                        .max_w(relative(0.5))
+                        .truncate()
+                        .text_color(c)
+                        .child(s)
                 }))
         };
 
@@ -3881,7 +3938,14 @@ fn clip_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that brings in gpui's own `test` macro.
-    use super::{ListGate, ListPhase, failure_marks_down, failure_status, list_gate};
+    use super::{
+        ListGate, ListPhase, failure_marks_down, failure_status, fetch_wait, footer_line, hint,
+        list_gate,
+    };
+    use crate::keymap::Focus;
+    use crate::model::Model;
+    use clipborg_ipc::{FetchKind, FetchReq, Request};
+    use std::time::Duration;
 
     /// Nothing answered, nothing shown, nothing failed: each test sets what it is about.
     const FRESH: ListPhase = ListPhase {
@@ -3973,5 +4037,61 @@ mod tests {
         // a request with no sequence (an action, a get) still does
         assert!(failure_marks_down(true, None, 4));
         assert!(!failure_marks_down(false, None, 4));
+    }
+
+    /// The keys live in the footer, which a search never hides. The default mode's keys
+    /// must include the ones the old placeholder cut off (`Alt+P pin` was never visible).
+    #[test]
+    fn the_footer_carries_every_key_the_placeholder_used_to() {
+        let (title, keys) = hint(&Model::new(), false);
+        assert_eq!(title, "Search");
+        for k in [
+            "Enter copies",
+            "Alt+P pin",
+            "Ctrl+A actions",
+            "Ctrl+L llm",
+            "Ctrl+D delete",
+            "Ctrl+T tree",
+            "Ctrl+, settings",
+        ] {
+            assert!(keys.contains(k), "{k} missing from {keys:?}");
+        }
+        let line = footer_line(Focus::Filter, None, keys);
+        assert!(
+            line.starts_with("filter  ·  Enter copies  ·  Alt+P pin"),
+            "{line}"
+        );
+        // the pane's own navigation comes last, so a narrow footer cuts it first
+        assert!(line.ends_with("Tab: list"), "{line}");
+    }
+
+    #[test]
+    fn the_player_state_sits_right_after_the_pane() {
+        let line = footer_line(
+            Focus::Preview,
+            Some("▶ playing · Ctrl+Space pause"),
+            "Enter copies",
+        );
+        assert!(
+            line.starts_with("preview  ·  ▶ playing · Ctrl+Space pause  ·  Enter copies"),
+            "{line}"
+        );
+    }
+
+    /// The 5 s that every other request gets is what made slow media fetches fail with
+    /// "Resource temporarily unavailable (os error 11)".
+    #[test]
+    fn fetches_outwait_the_daemons_own_limits() {
+        let req = |kind| {
+            Request::Fetch(FetchReq {
+                id: Some(1),
+                kind,
+                urls: Vec::new(),
+                viewport: None,
+            })
+        };
+        assert!(fetch_wait(&req(FetchKind::Media)) > Duration::from_secs(1800));
+        assert!(fetch_wait(&req(FetchKind::PageThumb)) > Duration::from_secs(120));
+        assert!(fetch_wait(&req(FetchKind::Image)) > Duration::from_secs(120));
     }
 }
