@@ -1039,7 +1039,10 @@ PanelWindow {
     // socket: request/response channel, one in-flight request at a time, FIFO queue of
     // "what kind of request is this" correlates responses (they arrive in request order).
     // eventsSocket: subscribes once, gets a push line on every daemon db change -> requery.
-    property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/clipborg.sock"
+    // The daemon's rule on Linux (clipborg_ipc::socket_path): $XDG_RUNTIME_DIR, else the data
+    // dir ($XDG_DATA_HOME, else ~/.local/share) — both the user's own. Never the shared /tmp:
+    // QML can't check who owns the listener there, and the daemon doesn't bind there either.
+    property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || Quickshell.env("XDG_DATA_HOME") || (Quickshell.env("HOME") + "/.local/share")) + "/clipborg.sock"
     // NB: named clipData, NOT `data` — `data` is Item's built-in default property (children +
     // resources). Shadowing it with a plain var corrupts the window's content tree so the layer
     // surface never gains keyboard activation (Window.active stays false), which silently killed

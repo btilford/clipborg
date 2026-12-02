@@ -7,10 +7,12 @@ license = "MIT"
 # No `repository` key: see the root Cargo.toml for why.
 
 # Deliberately small. Both the daemon and the GUI link this, so anything added here
-# lands in both binaries — keep it to serde and the socket path.
+# lands in both binaries — keep it to serde and the socket path (libc: the socket
+# owner check, `socket::peer_uid`; both binaries already link it).
 [dependencies]
 anyhow = "1.0.103"
 dirs = "6.0.0"
+libc = "0.2"
 # `remote::image_spans`: the one definition of which image URLs a clip holds, shared by the
 # daemon (what it fetches) and the GUI (what it swaps for the cached file). Both binaries
 # already link regex, so this adds nothing to either.

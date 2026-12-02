@@ -5,8 +5,10 @@
 //! query and avoid polling for new captures.
 //!
 //! The socket is mode 0600 and every connection's peer uid is checked against the
-//! daemon's own: only the user who runs the daemon can talk to it, even when there is no
-//! private `$XDG_RUNTIME_DIR` and the socket sits in the shared temp dir.
+//! daemon's own: only the user who runs the daemon can talk to it. The reverse holds too
+//! (`clipborg_ipc::socket`): clients refuse a listener of another uid, the startup probe
+//! won't mistake another user's listener for "already running", and without any runtime
+//! dir the socket sits in a private `<temp>/clipborg-<uid>/`, never the shared temp dir.
 //!
 //! Each request opens its own short-lived `rusqlite::Connection` (WAL +
 //! busy_timeout already make concurrent opens safe — this mirrors how the
@@ -17,6 +19,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +27,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tracing::{debug, warn};
 
 // Request shapes live in `clipborg-ipc` so clients serialize exactly what this decodes.
+use clipborg_ipc::socket::{ForeignSocket, is_trusted, peer_uid};
 use clipborg_ipc::{
     DeleteReq, EntryReq, FetchReq, InsertReq, ListReq, LlmReq, MetaEditReq, MetaRefetchReq,
     MetaRefetchResp, MetaRefetchResult,
@@ -67,12 +71,6 @@ impl Default for Subscribers {
     }
 }
 
-/// Shared with every client through `clipborg-ipc`, so the daemon and a front-end can't
-/// disagree about where the socket is.
-pub fn socket_path() -> PathBuf {
-    clipborg_ipc::socket_path()
-}
-
 /// Another daemon answers on the socket. The caller must not start a second capture loop.
 #[derive(Debug)]
 pub struct AlreadyRunning(pub PathBuf);
@@ -89,77 +87,86 @@ impl std::fmt::Display for AlreadyRunning {
 
 impl std::error::Error for AlreadyRunning {}
 
-/// Claim the socket at [`socket_path`]. See [`bind_at`].
+/// Claim the socket at [`clipborg_ipc::socket_path`] — the one definition of where it is,
+/// shared with every client. Without a runtime dir its directory is the
+/// per-user `<temp>/clipborg-<uid>/`, created here and verified (ours, 0700, not a
+/// symlink) — anything else is an error naming the path. See [`bind_at`].
 pub fn bind() -> Result<UnixListener> {
-    bind_at(&socket_path())
+    let dir = clipborg_ipc::socket::ensure_socket_dir().map_err(UnsafeSocketDir)?;
+    bind_at(&dir.join("clipborg.sock"))
 }
 
-/// Bind the ipc socket at `path`. If a daemon already answers there this fails with
-/// [`AlreadyRunning`] and leaves its socket alone; only a socket nobody answers on (a
-/// crashed daemon's) is removed first.
+/// The per-user fallback socket directory exists but isn't ours, isn't 0700, or is a
+/// symlink (or couldn't be created). The message names the path.
+#[derive(Debug)]
+pub struct UnsafeSocketDir(pub std::io::Error);
+
+impl std::fmt::Display for UnsafeSocketDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for UnsafeSocketDir {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Bind failures the daemon must stop on rather than run on without its socket: another
+/// daemon of ours already answers ([`AlreadyRunning`]), another user holds the socket
+/// ([`ForeignSocket`]), or its directory is unsafe ([`UnsafeSocketDir`]). In the last two a
+/// daemon running on would leave every client facing someone else's socket.
+pub fn refuses_start(e: &anyhow::Error) -> bool {
+    e.is::<AlreadyRunning>() || e.is::<ForeignSocket>() || e.is::<UnsafeSocketDir>()
+}
+
+/// Bind the ipc socket at `path`. If our own daemon already answers there this fails with
+/// [`AlreadyRunning`]; if another user's listener answers, or the socket file is another
+/// user's, it fails with [`ForeignSocket`]. Either way the socket is left alone; only our
+/// own socket nobody answers on (a crashed daemon's) is removed first.
 ///
 /// Two daemons started in the same instant can both see no answer; the check only rules out
 /// the case that matters in practice, a second start while one is running.
 pub fn bind_at(path: &Path) -> Result<UnixListener> {
-    if UnixStream::connect(path).is_ok() {
+    bind_as(path, clipborg_ipc::socket::our_uid())
+}
+
+/// [`bind_at`], as uid `us` — lets a test stand in for another user's socket.
+fn bind_as(path: &Path, us: u32) -> Result<UnixListener> {
+    if let Ok(probe) = UnixStream::connect(path) {
+        clipborg_ipc::socket::check_peer(&probe, path, us)?;
         return Err(AlreadyRunning(path.to_path_buf()).into());
     }
-    let _ = std::fs::remove_file(path); // a stale socket from a crashed daemon
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.uid() != us => {
+            return Err(ForeignSocket {
+                path: path.to_path_buf(),
+                uid: meta.uid(),
+            }
+            .into());
+        }
+        // a stale socket from a crashed daemon
+        Ok(_) => std::fs::remove_file(path)
+            .with_context(|| format!("removing stale ipc socket {}", path.display()))?,
+        Err(_) => {}
+    }
     let listener = UnixListener::bind(path)
         .with_context(|| format!("binding ipc socket at {}", path.display()))?;
-    // Not left to the umask or to `$XDG_RUNTIME_DIR` being 0700: without a runtime dir the
-    // socket lives in the shared temp dir. `serve` also checks every peer's uid, which covers
-    // the instant between bind and chmod.
+    // Not left to the umask or to the directory being 0700: `XDG_RUNTIME_DIR` is whatever
+    // the environment says, and on macOS the socket sits beside the data. `serve` also checks
+    // every peer's uid, which covers the instant between bind and chmod.
     crate::secure_fs::tighten_file(path)?;
     debug!(path = %path.display(), "ipc socket listening");
     Ok(listener)
 }
 
-/// The uid of the process at the other end of `stream`.
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are live, correctly sized out-parameters for SO_PEERCRED.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(cred.uid)
-}
-
-/// The uid of the process at the other end of `stream`.
-#[cfg(target_os = "macos")]
-fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
-    use std::os::fd::AsRawFd;
-    let (mut uid, mut gid) = (0, 0);
-    // SAFETY: `uid` and `gid` are live out-parameters.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(uid)
-}
-
 /// Only this daemon's own user may talk to it: the socket serves the whole clipboard
 /// history and runs actions.
 fn peer_is_us(stream: &UnixStream) -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let us = unsafe { libc::geteuid() };
+    let us = clipborg_ipc::socket::our_uid();
     match peer_uid(stream) {
-        Ok(uid) if uid == us => true,
+        Ok(uid) if is_trusted(uid, us) => true,
         Ok(uid) => {
             warn!(uid, "ipc: refused a connection from another user");
             false
@@ -1247,6 +1254,49 @@ mod tests {
 
         let _listener = bind_at(&sock).unwrap();
         assert!(UnixStream::connect(&sock).is_ok());
+    }
+
+    /// Another user's listener on our socket path (simulated: we bind as a uid that isn't
+    /// the listener's). Before the owner check this read as "already running"; now it is its
+    /// own error, fatal to the daemon, and the other socket is left alone.
+    #[test]
+    fn another_users_listener_is_not_already_running() {
+        let scratch = ScratchDb::new("foreign-bind");
+        let sock = scratch.0.join("clipborg.sock");
+        let theirs = bind_at(&sock).unwrap();
+        let not_us = clipborg_ipc::socket::our_uid().wrapping_add(1);
+
+        let err = bind_as(&sock, not_us).unwrap_err();
+        assert!(err.is::<ForeignSocket>(), "{err:#}");
+        assert!(!err.is::<AlreadyRunning>());
+        assert!(refuses_start(&err));
+        assert!(format!("{err}").contains("not you; refusing"), "{err}");
+        let _client = UnixStream::connect(&sock).unwrap();
+        assert!(theirs.accept().is_ok(), "their socket is untouched");
+    }
+
+    /// A dead socket file of another user's isn't ours to reclaim.
+    #[test]
+    fn another_users_stale_socket_is_not_removed() {
+        let scratch = ScratchDb::new("foreign-stale");
+        let sock = scratch.0.join("clipborg.sock");
+        drop(UnixListener::bind(&sock).unwrap());
+        let not_us = clipborg_ipc::socket::our_uid().wrapping_add(1);
+
+        let err = bind_as(&sock, not_us).unwrap_err();
+        assert!(err.is::<ForeignSocket>(), "{err:#}");
+        assert!(sock.exists());
+    }
+
+    #[test]
+    fn an_ordinary_bind_failure_does_not_stop_the_daemon() {
+        let err = bind_at(Path::new("/nonexistent/dir/clipborg.sock")).unwrap_err();
+        assert!(!refuses_start(&err), "{err:#}");
+        let unsafe_dir = anyhow::Error::new(UnsafeSocketDir(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "x",
+        )));
+        assert!(refuses_start(&unsafe_dir));
     }
 
     /// The GUI's "all" tab sends `category: ""`. Listing with it shows everything; a bulk

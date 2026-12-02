@@ -88,7 +88,7 @@ bind = SUPER, V, exec, qs ipc call clipboard toggle
 |---|---|---|
 | `shown` | `false` | Host-driven visibility. The dialog never hides itself. |
 | `closeRequested()` | — | Signal: Escape, click-away, or an action that dismisses. |
-| `socketPath` | `$XDG_RUNTIME_DIR/clipborg.sock` | clipborg IPC socket. |
+| `socketPath` | `$XDG_RUNTIME_DIR/clipborg.sock` | clipborg IPC socket. Without `XDG_RUNTIME_DIR`, `$XDG_DATA_HOME` (else `~/.local/share`) — the daemon's own rule on Linux. Never the shared `/tmp`: QML can't check who owns the listener, so the dialog only looks in directories that are yours. Every systemd/elogind session sets `XDG_RUNTIME_DIR`. |
 | `targetScreen` | `null` (default screen) | Which monitor to appear on. |
 | `theme` | bundled `Theme` | Design tokens — see below. |
 | `boxEffect` | `null` | Component filled into the dialog frame. |
