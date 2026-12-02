@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=clipborg
+Name=clipborg GUI
 GenericName=Clipboard History
 Comment=Summon the clipborg clipboard-history popup
 # A toggle: running it again closes the open popup.

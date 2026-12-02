@@ -38,7 +38,7 @@ assets/icons/install.sh claude-line-s2-bold --color '#ff6600'
 Each run replaces the previous one under `$XDG_DATA_HOME/icons/hicolor/` and installs two
 launcher entries, both `Icon=clipborg`:
 
-- `clipborg-gui.desktop`, "clipborg": the GPUI popup. Named after the GUI's Wayland app id, so
+- `clipborg-gui.desktop`, "clipborg GUI": the GPUI popup. Named after the GUI's Wayland app id, so
   docks and task switchers match the window to it.
 - `clipborg.desktop`, "clipborg TUI": `clipborg tui`, `Terminal=true`. A launcher that ignores
   `Terminal=true` (QuickShell's `DesktopEntry.execute()` does) still works: `clipborg tui`
