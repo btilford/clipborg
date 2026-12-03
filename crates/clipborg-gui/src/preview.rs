@@ -444,7 +444,10 @@ pub fn local_media(e: &Entry) -> Option<String> {
             .find(|l| !l.is_empty() && !l.starts_with('#'))?,
         _ => return None,
     };
-    let path = if t.len() > 7 && t[..7].eq_ignore_ascii_case("file://") {
+    let path = if t.len() > 7
+        && t.get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
         let rest = &t[7..];
         percent_decode(rest.strip_prefix("localhost").unwrap_or(rest))?
     } else {
@@ -1219,6 +1222,8 @@ mod tests {
             local_media(&e("files", "file:///home/u/b.txt\nfile:///home/u/a.mp4")),
             None
         );
+        // byte 7 inside a multi-byte char must not panic
+        assert_eq!(local_media(&e("text", "Checki─ macOS")), None);
 
         use clipborg_ipc::{FetchItem, FetchResp, RemoteMode::*};
         let r = |path: Option<&str>, stream: Option<&str>, refused: Option<&str>| FetchResp {
