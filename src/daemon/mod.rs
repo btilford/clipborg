@@ -64,7 +64,14 @@ pub fn run(config: &Config) -> Result<()> {
         std::thread::spawn(move || llm.refresh_discovered());
     }
 
-    info!(db = %db_path.display(), "clipborg daemon started");
+    // The config path too: which file was read depends on the environment (`CLIPBORG_CONFIG`,
+    // `XDG_CONFIG_HOME`, and on macOS the `~/.config` fallback), and defaults are silent.
+    let config_path = match crate::config::base_path() {
+        Ok(p) if p.exists() => p.display().to_string(),
+        Ok(p) => format!("{} (not found: defaults)", p.display()),
+        Err(e) => format!("({e})"),
+    };
+    info!(db = %db_path.display(), config = %config_path, "clipborg daemon started");
 
     loop {
         let selection = watcher.next_selection()?;
@@ -190,7 +197,11 @@ fn capture(
             return Ok(());
         }
         if text.len() > config.storage.max_text_bytes {
-            debug!(len = text.len(), "skipping: exceeds max_text_bytes");
+            warn!(
+                len = text.len(),
+                limit = config.storage.max_text_bytes,
+                "skipping: text exceeds max_text_bytes"
+            );
             return Ok(());
         }
         // Before the user's own list, not after: someone whose `content_regex` already

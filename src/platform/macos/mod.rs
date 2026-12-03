@@ -66,10 +66,33 @@ pub struct MacWatcher {
     pasteboard: Retained<NSPasteboard>,
     last_change: isize,
     interval: Duration,
+    limits: ReadLimits,
+}
+
+/// The largest clip [`MacSelection::read`] hands on, by kind: `[storage] max_text_bytes` and
+/// `max_image_bytes`. The Wayland reader stops its pipe at the same limits.
+#[derive(Debug, Clone, Copy)]
+struct ReadLimits {
+    max_text_bytes: usize,
+    max_image_bytes: usize,
+}
+
+impl ReadLimits {
+    fn for_mime(self, mime: &str) -> usize {
+        if mime.starts_with("image/") {
+            self.max_image_bytes
+        } else {
+            self.max_text_bytes
+        }
+    }
 }
 
 impl MacWatcher {
-    pub fn new(poll_interval_ms: u64) -> Result<Self> {
+    pub fn new(
+        poll_interval_ms: u64,
+        max_text_bytes: usize,
+        max_image_bytes: usize,
+    ) -> Result<Self> {
         let pasteboard = NSPasteboard::generalPasteboard();
         Ok(Self {
             // Start from *now*: whatever is already on the pasteboard at daemon start was copied
@@ -78,6 +101,10 @@ impl MacWatcher {
             last_change: pasteboard.changeCount(),
             pasteboard,
             interval: Duration::from_millis(poll_interval_ms),
+            limits: ReadLimits {
+                max_text_bytes,
+                max_image_bytes,
+            },
         })
     }
 }
@@ -90,7 +117,11 @@ impl ClipboardWatcher for MacWatcher {
             let change = self.pasteboard.changeCount();
             if change != self.last_change {
                 self.last_change = change;
-                return Ok(MacSelection::snapshot(&self.pasteboard, change));
+                return Ok(MacSelection::snapshot(
+                    &self.pasteboard,
+                    change,
+                    self.limits,
+                ));
             }
             std::thread::sleep(self.interval);
         }
@@ -110,10 +141,11 @@ pub struct MacSelection {
     hints: Hints,
     app: String,
     title: String,
+    limits: ReadLimits,
 }
 
 impl MacSelection {
-    fn snapshot(pasteboard: &Retained<NSPasteboard>, change: isize) -> Self {
+    fn snapshot(pasteboard: &Retained<NSPasteboard>, change: isize, limits: ReadLimits) -> Self {
         // The type list is metadata, not content. This is the read that must *not* prompt, and it
         // has not yet been confirmed on hardware that it doesn't (macOS 15.4+ privacy alert).
         let types: Vec<String> = pasteboard
@@ -170,6 +202,7 @@ impl MacSelection {
                 .map(|a| a.processIdentifier())
                 .and_then(titles::focused_window_title)
                 .unwrap_or_default(),
+            limits,
         }
     }
 }
@@ -209,12 +242,27 @@ impl Selection for MacSelection {
 
         // The access the OS may prompt for. Everything skipped upstream — a password, a blocked
         // app, a disabled kind — never reaches this line.
-        let ty = NSString::from_str(uti);
-        let data = self
-            .pasteboard
-            .dataForType(&ty)
-            .map(|d| d.to_vec())
-            .unwrap_or_default();
+        //
+        // `NSPasteboard` has no way to ask a type's size without reading it, so the limit is
+        // checked on the `NSData` before it is copied into Rust: an oversized clip costs one
+        // transient copy instead of three, and isn't decoded at all. The pool releases that
+        // `NSData` now; this thread never returns to a run loop that would drain it.
+        let limit = self.limits.for_mime(mime);
+        let data = objc2::rc::autoreleasepool(|_| {
+            let ty = NSString::from_str(uti);
+            match self.pasteboard.dataForType(&ty) {
+                Some(d) if d.len() > limit => Err(d.len()),
+                Some(d) => Ok(d.to_vec()),
+                None => Ok(Vec::new()),
+            }
+        });
+        let data = match data {
+            Ok(data) => data,
+            // The Wayland reader's wording, so the log reads the same on both.
+            Err(len) => {
+                bail!("dropping {mime} clip: larger than the {limit}-byte limit ({len} bytes)")
+            }
+        };
 
         // And again after. The check above only proves the pasteboard hadn't moved *before* the
         // read; a write landing between it and `dataForType` would hand back the new owner's

@@ -699,9 +699,10 @@ pub fn run() -> Result<()> {
                     config.llm.effective_copy(p),
                 )?;
                 if let Some(why) = outcome.blocked {
-                    // The rule's name only: the matched text is what must not leak.
-                    eprintln!("llm: output not stored or copied — blocked by the filter ({why})");
-                    return Ok(());
+                    // The rule's name only: the matched text is what must not leak. An error,
+                    // not a note: the run produced nothing usable, and a script chaining on
+                    // `clipborg llm` must not take the clipboard as the result.
+                    bail!("llm output not stored or copied — blocked by the filter ({why})");
                 }
                 match outcome.entry_id {
                     Some(id) => eprintln!(
@@ -838,6 +839,8 @@ pub fn run() -> Result<()> {
             if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
                 return relaunch_in_terminal(&config, &["tui"]);
             }
+            // Log lines would draw over the interface; they're printed once it has exited.
+            let _logs = crate::logging::hold();
             crate::tui::run(&conn, &config)?
         }
     }

@@ -956,13 +956,47 @@ pub(crate) fn data_dir() -> Result<PathBuf> {
 /// `$CLIPBORG_CONFIG`, else the platform default (which honors `XDG_CONFIG_HOME` even on macOS —
 /// see `platform::config_dir`). The local layer is always `config.local.toml` beside whatever
 /// this resolves to.
+///
+/// On macOS without `XDG_CONFIG_HOME`, a config that exists only at `~/.config/clipborg/` is
+/// used: see [`macos_dotconfig_fallback`].
 pub(crate) fn base_path() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("CLIPBORG_CONFIG") {
         return Ok(PathBuf::from(p));
     }
-    Ok(crate::platform::config_dir()
+    let primary = crate::platform::config_dir()
         .context("no config dir")?
-        .join("clipborg/config.toml"))
+        .join("clipborg/config.toml");
+    #[cfg(target_os = "macos")]
+    let primary = macos_dotconfig_fallback(
+        primary,
+        std::env::var_os("XDG_CONFIG_HOME").is_some_and(|v| !v.is_empty()),
+        dirs::home_dir().map(|h| h.join(".config/clipborg/config.toml")),
+    );
+    Ok(primary)
+}
+
+/// The directory relative paths in the config (a prompt's `file`) resolve against: the one the
+/// base config file is in.
+pub(crate) fn base_dir() -> Result<PathBuf> {
+    let base = base_path()?;
+    Ok(base
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(".")))
+}
+
+/// A shell that exports `XDG_CONFIG_HOME=~/.config` finds the config there, and
+/// `platform::config_dir` honors it. But anything launched outside a login shell (Finder,
+/// Spotlight, a launchd agent) has no `XDG_*` and would look in `~/Library/Application Support`
+/// instead, silently running on defaults while the real config sits in `~/.config`. So when the
+/// variable is unset and only the dotfile location has a config, use that one. A config in the
+/// platform location always wins, and so does an explicit `XDG_CONFIG_HOME`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_dotconfig_fallback(primary: PathBuf, xdg_set: bool, dot: Option<PathBuf>) -> PathBuf {
+    match dot {
+        Some(dot) if !xdg_set && !primary.exists() && dot.exists() => dot,
+        _ => primary,
+    }
 }
 
 /// Deep-merge `over` onto `under`. Three rules, in full:
@@ -1325,6 +1359,35 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../examples/config.toml");
+
+    /// The macOS `~/.config` fallback: only when `XDG_CONFIG_HOME` is unset, the platform file
+    /// is missing, and the dotfile exists.
+    #[test]
+    fn macos_dotconfig_fallback_only_fills_a_gap() {
+        let dir =
+            std::env::temp_dir().join(format!("clipborg-cfg-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("platform.toml");
+        let dot = dir.join("dot.toml");
+        let pick = |xdg_set| macos_dotconfig_fallback(primary.clone(), xdg_set, Some(dot.clone()));
+
+        // neither exists: the platform path, so `init` and the "not found" log name it
+        assert_eq!(pick(false), primary);
+        std::fs::write(&dot, "").unwrap();
+        // only the dotfile exists: use it
+        assert_eq!(pick(false), dot);
+        // an explicit XDG_CONFIG_HOME is never second-guessed
+        assert_eq!(pick(true), primary);
+        // both exist: the platform location wins
+        std::fs::write(&primary, "").unwrap();
+        assert_eq!(pick(false), primary);
+        assert_eq!(
+            macos_dotconfig_fallback(primary.clone(), false, None),
+            primary
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The shipped example must still parse. `deny_unknown_fields` makes this catch the
     /// example going stale: a renamed or deleted key fails here rather than silently

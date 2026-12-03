@@ -77,6 +77,13 @@ fn claim_at(path: &Path, us: u32) -> Result<Launch> {
     }
     let listener =
         UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    // 0600 like the daemon's `clipborg.sock`, not whatever the umask gives (0755 on macOS):
+    // the directory is private, but the socket shouldn't lean on that alone.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restricting {}", path.display()))?;
+    }
     Ok(Launch::Primary(Instance {
         listener,
         path: path.to_path_buf(),
@@ -102,6 +109,11 @@ mod tests {
         let Launch::Primary(first) = claim_at(&sock, our_uid()).unwrap() else {
             panic!("first launch must be primary");
         };
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
         assert!(matches!(
             claim_at(&sock, our_uid()).unwrap(),
             Launch::Toggled

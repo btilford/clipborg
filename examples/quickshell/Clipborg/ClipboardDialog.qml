@@ -1547,7 +1547,9 @@ PanelWindow {
             return "";
         // Same text as the GPUI popup's `PlayState::hint`: nothing while it loads (Space was
         // pressed, it hasn't started), "ended" once it has run out, as Space replays it.
-        if (p.loading)
+        // A file that can't be opened says so in the preview ("⚠ Could not open file");
+        // "⏸ paused · Ctrl+Space play" under it would offer to play what can't play.
+        if (p.loading || p.error)
             return "";
         if (p.playing)
             return "▶ playing · Ctrl+Space pause";

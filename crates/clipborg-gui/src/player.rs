@@ -127,7 +127,11 @@ impl Player {
     /// the beginning (the first Space, or a replay); a resume mid-clip counts as playing at
     /// once, so the hint doesn't blink on every unpause.
     pub fn state(&self) -> PlayState {
-        if self.ended {
+        // checked first: a player that failed to open sits in neither Playing nor a pending
+        // Playing, and would otherwise read as "paused", offering to play what can't
+        if self.error.is_some() {
+            PlayState::Failed
+        } else if self.ended {
             PlayState::Ended
         } else if self.playbin.current_state() == gst::State::Playing {
             PlayState::Playing
@@ -303,6 +307,31 @@ mod tests {
         p.toggle();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!p.playing());
+        drop(p);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A file that can't be decoded is Failed, not Paused: the status line must not offer
+    /// "⏸ paused · Ctrl+Space play" for it.
+    #[test]
+    fn an_undecodable_file_is_failed_not_paused() {
+        gst::init().unwrap();
+        let dir = std::env::temp_dir().join(format!("clipborg-player-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("broken.mp4");
+        std::fs::write(&file, b"\0\0\0\x20ftypisom-then-nothing-playable").unwrap();
+        let Ok(mut p) = Player::open(&format!("file://{}", file.display())) else {
+            // refusing at open is fine too: there's no player to call paused
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while p.error().is_none() && std::time::Instant::now() < deadline {
+            p.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(p.error().is_some(), "a garbage file must report an error");
+        assert_eq!(p.state(), PlayState::Failed);
+        assert_eq!(p.state().hint(), "");
         drop(p);
         std::fs::remove_dir_all(dir).ok();
     }

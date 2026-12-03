@@ -622,10 +622,57 @@ pub fn can_open_app_confirm(overlay: Overlay, closing: bool) -> bool {
     overlay == Overlay::None && !closing
 }
 
+/// Key names in shown text, in the platform's own spelling: on macOS `Ctrl+` is `⌃`, `Alt+`
+/// is `⌥` (Option) and `Shift+` is `⇧`, so `Ctrl+Shift+X` reads `⌃⇧X`. Labels only: the
+/// bindings stay on the same keys (Control, Option), because the matching above is on the
+/// modifier flags and the base key, not on what the key types (`⌥P` types `π`).
+///
+/// Hint strings are written once, in the Linux spelling, and pass through here at render
+/// time; elsewhere this is the identity.
+pub fn platform_keys(text: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") {
+        mac_keys(text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn mac_keys(text: &str) -> std::borrow::Cow<'_, str> {
+    if !(text.contains("Ctrl+") || text.contains("Alt+") || text.contains("Shift+")) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.replace("Ctrl+", "⌃")
+            .replace("Alt+", "⌥")
+            .replace("Shift+", "⇧"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Cmd::*;
+
+    #[test]
+    fn mac_key_names() {
+        assert_eq!(mac_keys("Ctrl+Shift+X bulk delete"), "⌃⇧X bulk delete");
+        assert_eq!(
+            mac_keys("Alt+P pin  ·  Ctrl+A actions"),
+            "⌥P pin  ·  ⌃A actions"
+        );
+        assert_eq!(mac_keys("Alt+[ / Alt+] switch tab"), "⌥[ / ⌥] switch tab");
+        assert_eq!(mac_keys("Settings  (Ctrl+,)"), "Settings  (⌃,)");
+        assert_eq!(
+            mac_keys("▶ playing · Ctrl+Space pause"),
+            "▶ playing · ⌃Space pause"
+        );
+        // vim-style keys and plain text are left alone
+        assert_eq!(
+            mac_keys("j/k ^d/^u g/G  ·  Esc leave"),
+            "j/k ^d/^u g/G  ·  Esc leave"
+        );
+        assert!(matches!(mac_keys("plain"), std::borrow::Cow::Borrowed(_)));
+    }
 
     fn st(focus: Focus) -> State {
         State {

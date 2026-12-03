@@ -59,15 +59,30 @@ pub fn ensure_data_dir(path: &Path, default_root: Option<&Path>) -> Result<bool>
         .with_context(|| format!("stat {}", path.display()))?
         .permissions()
         .mode();
-    if mode & 0o077 != 0 {
+    if let Some(exposure) = exposure(mode) {
         tracing::warn!(
             dir = %path.display(),
             mode = format!("{:o}", mode & 0o777),
-            "clipboard data directory is readable by other users; clipborg leaves the modes \
+            "clipboard data directory {exposure}; clipborg leaves the modes \
              of a directory it did not create alone — chmod it 700 or point clipborg elsewhere"
         );
     }
     Ok(false)
+}
+
+/// What a directory's group/other bits let other users do with it, worst first, or `None`
+/// when they can do nothing. "Readable" was said for all of them, but a 710 `$HOME` only lets
+/// the group pass through to names it already knows; it can't list anything.
+fn exposure(mode: u32) -> Option<&'static str> {
+    if mode & 0o022 != 0 {
+        Some("is writable by other users")
+    } else if mode & 0o044 != 0 {
+        Some("can be listed by other users")
+    } else if mode & 0o011 != 0 {
+        Some("can be entered by other users (not listed: they need a file's name)")
+    } else {
+        None
+    }
 }
 
 /// Resolve `.` and `..` by text alone. Not `canonicalize`: that needs the path to exist
@@ -183,6 +198,18 @@ pub fn create_new_private(path: &Path) -> Result<fs::File> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn exposure_names_what_others_can_do() {
+        assert_eq!(exposure(0o700), None);
+        assert_eq!(
+            exposure(0o710),
+            Some("can be entered by other users (not listed: they need a file's name)")
+        );
+        assert_eq!(exposure(0o750), Some("can be listed by other users"));
+        assert_eq!(exposure(0o755), Some("can be listed by other users"));
+        assert_eq!(exposure(0o775), Some("is writable by other users"));
+    }
 
     fn scratch() -> std::path::PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);

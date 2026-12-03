@@ -575,9 +575,21 @@ function isMediaPath(p) {
 // extension alone: QML does not read the file, so the player (not clipborg) validates what
 // it is actually handed.
 function localMedia(e) {
-    if (!e || (e.category !== "file-path" && e.category !== "text"))
+    if (!e)
         return "";
-    var t = String(e.content || "").trim();
+    var t;
+    if (e.category === "file-path" || e.category === "text") {
+        t = String(e.content || "").trim();
+    } else if (e.category === "files") {
+        // a file manager's copy: a uri-list; its first file, as "Open first file" uses
+        t = String(e.content || "").split("\n").map(function (l) {
+            return l.trim();
+        }).filter(function (l) {
+            return l !== "" && l[0] !== "#";
+        })[0] || "";
+    } else {
+        return "";
+    }
     if (/^file:\/\//i.test(t))
         t = decodeURIComponent(t.replace(/^file:\/\/(localhost)?/i, ""));
     return t[0] === "/" && t.indexOf("\n") < 0 && isMediaPath(t) ? t : "";

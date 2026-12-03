@@ -431,13 +431,19 @@ pub fn is_media_path(p: &str) -> bool {
         .is_some_and(|(_, ext)| MEDIA_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// A copied path to a local media file (an absolute path or a `file://` URI). Same rule as
-/// the QML dialog's `localMedia` (`preview.js`).
+/// A copied path to a local media file (an absolute path or a `file://` URI), or a file
+/// manager's copy of one (a `files` uri-list: its first file, as "Open first file" uses).
+/// Same rule as the QML dialog's `localMedia` (`preview.js`).
 pub fn local_media(e: &Entry) -> Option<String> {
-    if e.category != "file-path" && e.category != "text" {
-        return None;
-    }
-    let t = e.content.as_deref()?.trim();
+    let content = e.content.as_deref()?;
+    let t = match e.category.as_str() {
+        "file-path" | "text" => content.trim(),
+        "files" => content
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))?,
+        _ => return None,
+    };
     let path = if t.len() > 7 && t[..7].eq_ignore_ascii_case("file://") {
         let rest = &t[7..];
         percent_decode(rest.strip_prefix("localhost").unwrap_or(rest))?
@@ -1200,6 +1206,19 @@ mod tests {
         assert_eq!(local_media(&e("file-path", "/home/u/a.txt")), None);
         assert_eq!(local_media(&e("url", "https://h/a.mp4")), None);
         assert_eq!(local_media(&e("file-path", "relative/a.mp4")), None);
+        // a file manager's copy (uri-list): the first file, comments skipped
+        assert_eq!(
+            local_media(&e(
+                "files",
+                "# copied\r\nfile:///home/u/My%20Clip.webm\r\nfile:///home/u/b.txt\r\n"
+            ))
+            .as_deref(),
+            Some("/home/u/My Clip.webm")
+        );
+        assert_eq!(
+            local_media(&e("files", "file:///home/u/b.txt\nfile:///home/u/a.mp4")),
+            None
+        );
 
         use clipborg_ipc::{FetchItem, FetchResp, RemoteMode::*};
         let r = |path: Option<&str>, stream: Option<&str>, refused: Option<&str>| FetchResp {

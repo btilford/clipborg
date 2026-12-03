@@ -12,6 +12,7 @@ mod init;
 mod insert;
 mod ipc;
 mod llm;
+mod logging;
 mod metaedit;
 mod platform;
 mod registers;
@@ -29,7 +30,7 @@ fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "clipborg=info".into()),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(|| logging::Writer)
         .init();
     cli::run()
 }

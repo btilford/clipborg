@@ -128,7 +128,11 @@ pub fn watcher(config: &Config) -> Result<wayland::WaylandWatcher> {
 pub fn watcher(config: &Config) -> Result<macos::MacWatcher> {
     macos::warn_if_denied();
     macos::warn_if_titles_unavailable();
-    macos::MacWatcher::new(config.capture.poll_interval_ms)
+    macos::MacWatcher::new(
+        config.capture.poll_interval_ms,
+        config.storage.max_text_bytes,
+        config.storage.max_image_bytes,
+    )
 }
 
 /// The command that hands a file or URL to whatever the desktop thinks should open it.
@@ -143,6 +147,19 @@ pub const fn open_command() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "xdg-open"
+    }
+}
+
+/// The builtin "Reveal in file manager" argv. macOS can select the file itself in Finder
+/// (`open -R`); `xdg-open` has no such option, so Linux opens the folder it is in.
+pub fn reveal_template() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        vec!["open".into(), "-R".into(), "{path}".into()]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![open_command().into(), "{dir}".into()]
     }
 }
 
@@ -165,14 +182,6 @@ pub fn config_dir() -> Option<PathBuf> {
 
 pub fn data_dir() -> Option<PathBuf> {
     xdg_or("XDG_DATA_HOME", dirs::data_dir())
-}
-
-/// Where the IPC socket lives. macOS has no runtime dir, so it lands beside the data.
-pub fn runtime_dir() -> Option<PathBuf> {
-    xdg_or(
-        "XDG_RUNTIME_DIR",
-        dirs::runtime_dir().or_else(dirs::data_dir),
-    )
 }
 
 /// Directories that may contain a running Neovim's RPC socket (`nvim.<pid>.0`).
@@ -209,7 +218,7 @@ pub fn nvim_socket_dirs() -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        runtime_dir()
+        clipborg_ipc::runtime_dir()
             .or_else(|| Some(PathBuf::from(format!("/run/user/{}", current_uid()))))
             .into_iter()
             .collect()

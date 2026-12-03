@@ -17,6 +17,9 @@ pub enum PlayState {
     Paused,
     /// Ran to the end; Space starts it over.
     Ended,
+    /// It could not be opened or decoded. The preview says why; the status line offers
+    /// nothing to play.
+    Failed,
 }
 
 impl PlayState {
@@ -24,7 +27,7 @@ impl PlayState {
     /// `mediaStateHint`.
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Loading => "",
+            Self::Loading | Self::Failed => "",
             Self::Playing => "▶ playing · Ctrl+Space pause",
             Self::Paused => "⏸ paused · Ctrl+Space play",
             Self::Ended => "■ ended · Ctrl+Space replay",
@@ -343,6 +346,7 @@ mod tests {
         assert_eq!(PlayState::Playing.hint(), "▶ playing · Ctrl+Space pause");
         assert_eq!(PlayState::Paused.hint(), "⏸ paused · Ctrl+Space play");
         assert_eq!(PlayState::Ended.hint(), "■ ended · Ctrl+Space replay");
+        assert_eq!(PlayState::Failed.hint(), "");
     }
 
     /// The QuickShell dialog builds the same hint in QML; keep the two in step.
