@@ -239,14 +239,15 @@ private-content:
 #
 # CARGO_HOME is reset to the host's: the global `$CI_PROJECT_DIR/.cargo` exists for
 # GitLab's cache, which a persistent shell runner doesn't need (its builds dir and
-# target/ survive between jobs).
+# target/ survive between jobs). It is exported in the script, not set under
+# `variables:`, because GitLab expands variables itself and has no $HOME: there it
+# becomes `/.cargo`, on a read-only root.
 .macos:
   tags: [macos, arm64]
   cache: []
-  variables:
-    CARGO_HOME: "$HOME/.cargo"
   before_script:
-    - export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+    - export CARGO_HOME="$HOME/.cargo"
+    - export PATH="$CARGO_HOME/bin:/opt/homebrew/bin:$PATH"
     - sw_vers && uname -m
     - rustc --version && cargo --version
     # the decode test panics under CI (`CI` is set) if these are missing
