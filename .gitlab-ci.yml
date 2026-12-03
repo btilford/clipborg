@@ -225,3 +225,53 @@ private-content:
   cache: []
   script:
     - perl scripts/check-private-strings.pl
+
+# ── macOS ────────────────────────────────────────────────────────────────────────────
+# A real Mac: a project runner on the maintainer's own machine (shell executor, tags
+# `macos` + `arm64`). This is the interim home of the macOS build. Once the GitHub
+# mirror exists, the macOS jobs in .github/workflows/ci.yml take over (free hosted
+# Macs, two OS versions) and these move there or go away.
+#
+# The shell executor runs on the host, not in a container: no $RUST_IMAGE, and the
+# toolchain is whatever rustup has installed on that Mac. Jobs run as the maintainer's
+# user, in their GUI session, so only branches and MRs from people with push access
+# may ever reach this runner. Keep it a PROJECT runner; never make it shared.
+#
+# CARGO_HOME is reset to the host's: the global `$CI_PROJECT_DIR/.cargo` exists for
+# GitLab's cache, which a persistent shell runner doesn't need (its builds dir and
+# target/ survive between jobs). It is exported in the script, not set under
+# `variables:`, because GitLab expands variables itself and has no $HOME: there it
+# becomes `/.cargo`, on a read-only root.
+.macos:
+  tags: [macos, arm64]
+  cache: []
+  before_script:
+    - export CARGO_HOME="$HOME/.cargo"
+    - export PATH="$CARGO_HOME/bin:/opt/homebrew/bin:$PATH"
+    - sw_vers && uname -m
+    - rustc --version && cargo --version
+    # the decode test panics under CI (`CI` is set) if these are missing
+    - gst-inspect-1.0 vp8enc webmmux vp8dec > /dev/null
+
+macos:test:
+  extends: .macos
+  stage: test
+  script:
+    - cargo build --workspace --locked
+    - cargo test --workspace --locked
+    - cargo check -p clipborg-gui --no-default-features --locked
+
+# Copies a marker string onto the REAL pasteboard of the runner's GUI session. On the
+# maintainer's own Mac that replaces whatever they last copied, and their own clipborg
+# daemon records the marker too. So it never runs by itself: press play when the
+# capture path changed. (On a hosted GitHub Mac it runs every time; see ci.yml.)
+macos:smoke:
+  extends: .macos
+  stage: test
+  needs: ["macos:test"]
+  rules:
+    - when: manual
+      allow_failure: true
+  script:
+    - cargo build --locked -p clipborg
+    - ./scripts/smoke-macos.sh
