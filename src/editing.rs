@@ -46,13 +46,14 @@ impl Drop for ScratchFile {
 fn new_scratch_file(contents: &str) -> Result<ScratchFile> {
     use std::io::Write;
 
+    // A process-wide counter, not a per-call attempt number: names restarting at 0 let a
+    // second edit in this process take the name an earlier one just removed, so anything
+    // still holding the old path (the tests, run in parallel) sees the new file there.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir();
-    for attempt in 0..64 {
-        let path = dir.join(format!(
-            "clipborg-edit-{}-{}.txt",
-            std::process::id(),
-            attempt
-        ));
+    for _ in 0..64 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("clipborg-edit-{}-{n}.txt", std::process::id()));
         match crate::secure_fs::create_new_private(&path) {
             Ok(mut f) => {
                 let file = ScratchFile(path);
