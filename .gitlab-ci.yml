@@ -246,6 +246,11 @@ private-content:
   tags: [macos, arm64]
   cache: []
   before_script:
+    # The job shell is a login shell, so the host's mise activation runs and a global
+    # `rust = …` pin there exports RUSTUP_TOOLCHAIN into the job. Name the toolchain
+    # here instead: the macOS-only GPUI platform crate needs a newer rustc than the
+    # Linux image pins, and CI must not change with the maintainer's shell setup.
+    - export RUSTUP_TOOLCHAIN=stable
     - export CARGO_HOME="$HOME/.cargo"
     - export PATH="$CARGO_HOME/bin:/opt/homebrew/bin:$PATH"
     - sw_vers && uname -m
