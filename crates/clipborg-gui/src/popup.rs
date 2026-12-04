@@ -2086,7 +2086,10 @@ impl Popup {
             query_empty: self.input.read(cx).value().is_empty(),
             media: self.media_entry().is_some(),
         };
-        let Some(cmd) = keymap::map(&key, &state) else {
+        // macOS: Command also counts as Alt for the popup's own shortcuts (see
+        // `map_with_command`); GPUI calls Command `platform`.
+        let command = cfg!(target_os = "macos") && ks.modifiers.platform;
+        let Some(cmd) = keymap::map_with_command(&key, command, &state) else {
             self.pending_g = false;
             return false;
         };

@@ -493,6 +493,12 @@ filter → list → preview, and `/` (or `i` in the list) returns to the filter.
 now has the same three panes (there, keyboard focus stays on its search field and the panes
 are logical, because of its exclusive keyboard grab).
 
+**macOS.** Every Alt binding below also answers to Command, so it stays on the key beside
+Ctrl whether that key sends Option or Command (it sends Command on a Mac keyboard, and on
+any keyboard where Option and Command are swapped in System Settings). Command only counts
+as Alt for the popup's own shortcuts, so Cmd+V, Cmd+C and Cmd+A still reach the search
+field. The hints spell Alt as `⌘`.
+
 | QML binding | Meaning | Ported | Notes |
 |---|---|---|---|
 | ↓ / Ctrl-N | next row | ✅ | filter + list focus |
