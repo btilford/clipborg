@@ -46,7 +46,15 @@ cleanup_tap_only() { brew untap --force "$tap" >/dev/null 2>&1 || true; }
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1
 export HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_ASK=1
 
-tarball="$work/clipborg-$(git -C "$root" rev-parse --short HEAD).tar.gz"
+# Named after the crate version, like a release tarball: Homebrew takes the formula's version
+# from this name, and the test checks `clipborg --version` against it. A commit hash here
+# (clipborg-22a83c9) parsed as version "9".
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
+[ -n "$version" ] || {
+    echo "no version in Cargo.toml" >&2
+    exit 1
+}
+tarball="$work/clipborg-$version.tar.gz"
 git -C "$root" archive --format=tar.gz --prefix=clipborg/ -o "$tarball" HEAD
 sum=$(shasum -a 256 "$tarball" | cut -d' ' -f1)
 
