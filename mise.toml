@@ -3,6 +3,7 @@
 # secret scan, so CI and a dev box run the same versions.
 #
 #   mise install        install the tools below
+#   mise run install    cargo install clipborg + clipborg-gui, then restart them
 #   mise run hooks      install the hk git hooks into this clone (fallback only)
 #   mise run lint:secrets   scan TRACKED content for secrets, same as CI
 
@@ -16,6 +17,49 @@
 # hk matches the schema hk.pkl amends (2.8.0). Bump each together with its counterpart.
 betterleaks = "1.8.1"
 hk = "2.8.0" # git hooks; replaced lefthook 2026-08-24
+
+[tasks.install]
+description = "Install clipborg (daemon/CLI/TUI) AND clipborg-gui from this checkout, then restart"
+# Two `cargo install`s, because `--path .` installs only the root package: the popup is
+# its own crate, and skipping it leaves the old popup on PATH with whatever it was missing.
+# Sequential, not `depends`: mise runs dependencies in parallel and both builds would just
+# queue on the same target-dir lock.
+run = [
+  { task = "install:daemon" },
+  { task = "install:gui" },
+  { task = "restart" },
+]
+
+[tasks."install:daemon"]
+description = "cargo install the clipborg binary (daemon, CLI, TUI)"
+run = "cargo install --locked --path ."
+
+[tasks."install:gui"]
+description = "cargo install the clipborg-gui popup"
+# Needs the GUI system libraries the README's Install section lists.
+run = "cargo install --locked --path crates/clipborg-gui"
+
+[tasks.restart]
+description = "Restart the daemon and close any running popup so both pick up a new build"
+# A process keeps executing the binary it started from, so a fresh install changes
+# nothing until each one restarts.
+#   daemon: the systemd user unit when it is active; otherwise scripts/restart-daemon.sh,
+#           which needs a Wayland session (and says so). No daemon running → left alone.
+#   popup:  started on demand, so closing it is enough; the next open runs the new build.
+run = '''
+set -eu
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet clipborg.service; then
+  systemctl --user restart clipborg.service
+  echo "restarted clipborg.service"
+elif pgrep -u "$(id -u)" -f '(^|/)clipborg daemon$' >/dev/null; then
+  ./scripts/restart-daemon.sh
+else
+  echo "no clipborg daemon running; nothing to restart"
+fi
+if pkill -u "$(id -u)" -x clipborg-gui; then
+  echo "closed running clipborg-gui; the next open uses the new build"
+fi
+'''
 
 [tasks.hooks]
 description = "Install git hooks (hk) into this clone"
