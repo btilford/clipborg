@@ -83,6 +83,17 @@ cargo install --locked --path .
 `--locked` builds against the committed `Cargo.lock`, the dependency set CI tested, instead
 of resolving newer versions at install time.
 
+That installs the daemon/CLI/TUI only. The popup is a separate crate:
+
+```sh
+cargo install --locked --path crates/clipborg-gui
+```
+
+With [mise](https://mise.jdx.dev), `mise run install` does both, then restarts the
+daemon (systemd unit, or `scripts/restart-daemon.sh`) and closes any open popup, so an
+update actually takes effect. `install:daemon`, `install:gui` and `restart` run the
+steps one at a time.
+
 If you work inside tmux, the title the compositor reports is tmux's
 `set-titles-string`, so all clips share one title unless it names the session —
 see [examples/tmux.conf](examples/tmux.conf).
