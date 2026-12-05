@@ -65,8 +65,8 @@ without it, entries are stored without app/title attribution.
 
 Prerequisites:
 
-- Rust 1.85 or newer (the crate is edition 2024). CI builds on 1.97; no older toolchain is
-  tested, so `Cargo.toml` declares no `rust-version` yet.
+- Rust 1.98 or newer (`rust-version` in `Cargo.toml`). CI builds Linux on exactly 1.98 and
+  macOS on stable; 1.97 and older fail to build the macOS popup.
 - A C toolchain (`cc`) and `pkg-config`: SQLite (bundled), blake3, onig (via syntect) and
   ring (via ureq's TLS) compile C in their build scripts.
 - For the `clipborg-gui` popup in the same workspace, the development packages for
@@ -665,17 +665,8 @@ everything you need:
 
 ## Contributing
 
-```sh
-cargo build
-cargo test                      # no external services, no real clipboard, ~1s
-cargo clippy --all-targets
-mise install && mise run hooks  # betterleaks + the pre-commit hook
-```
-
-The macOS backend is developed on Linux — `./scripts/check-macos.sh` typechecks it without
-an Apple SDK, which proves it compiles and nothing more. Commits follow
-[Conventional Commits](https://www.conventionalcommits.org/); a new config key needs a line
-in `examples/config.toml` or a test fails the build.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and pull requests, and
+[SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
 ## License
 
