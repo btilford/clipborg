@@ -234,6 +234,28 @@ pub enum Cmd {
 }
 
 /// `None` = not ours: let the focused widget (the filter input) have the key.
+/// [`map`], with macOS Command standing in for Alt.
+///
+/// The popup's Alt shortcuts (tabs, pin, tree, …) are on the key beside Ctrl, which on Linux
+/// sends Alt. On a Mac that key is often Command: macOS keyboards put it there, and remapping
+/// Option and Command (System Settings → Modifier Keys) is common for keyboards built around
+/// the Linux layout. So with `command` held, the key is tried as its Alt combination first,
+/// and that wins only when it is one of the popup's own shortcuts. Anything else falls back
+/// to the key without Alt — exactly what it did before — so Cmd+V, Cmd+C and Cmd+A still
+/// reach the search field. Option keeps working as Alt too.
+pub fn map_with_command(k: &Key, command: bool, s: &State) -> Option<Cmd> {
+    if command && !k.alt && !k.ctrl {
+        let as_alt = Key {
+            alt: true,
+            ..k.clone()
+        };
+        if let Some(c) = map(&as_alt, s).filter(|c| *c != Cmd::Swallow) {
+            return Some(c);
+        }
+    }
+    map(k, s)
+}
+
 pub fn map(k: &Key, s: &State) -> Option<Cmd> {
     use Cmd::*;
 
@@ -623,8 +645,8 @@ pub fn can_open_app_confirm(overlay: Overlay, closing: bool) -> bool {
 }
 
 /// Key names in shown text, in the platform's own spelling: on macOS `Ctrl+` is `⌃`, `Alt+`
-/// is `⌥` (Option) and `Shift+` is `⇧`, so `Ctrl+Shift+X` reads `⌃⇧X`. Labels only: the
-/// bindings stay on the same keys (Control, Option), because the matching above is on the
+/// is `⌘` (Command, which [`map_with_command`] accepts for Alt; Option still works) and
+/// `Shift+` is `⇧`, so `Ctrl+Shift+X` reads `⌃⇧X`. Labels only: the matching above is on the
 /// modifier flags and the base key, not on what the key types (`⌥P` types `π`).
 ///
 /// Hint strings are written once, in the Linux spelling, and pass through here at render
@@ -643,7 +665,7 @@ fn mac_keys(text: &str) -> std::borrow::Cow<'_, str> {
     }
     std::borrow::Cow::Owned(
         text.replace("Ctrl+", "⌃")
-            .replace("Alt+", "⌥")
+            .replace("Alt+", "⌘")
             .replace("Shift+", "⇧"),
     )
 }
@@ -658,9 +680,9 @@ mod tests {
         assert_eq!(mac_keys("Ctrl+Shift+X bulk delete"), "⌃⇧X bulk delete");
         assert_eq!(
             mac_keys("Alt+P pin  ·  Ctrl+A actions"),
-            "⌥P pin  ·  ⌃A actions"
+            "⌘P pin  ·  ⌃A actions"
         );
-        assert_eq!(mac_keys("Alt+[ / Alt+] switch tab"), "⌥[ / ⌥] switch tab");
+        assert_eq!(mac_keys("Alt+[ / Alt+] switch tab"), "⌘[ / ⌘] switch tab");
         assert_eq!(mac_keys("Settings  (Ctrl+,)"), "Settings  (⌃,)");
         assert_eq!(
             mac_keys("▶ playing · Ctrl+Space pause"),
@@ -672,6 +694,43 @@ mod tests {
             "j/k ^d/^u g/G  ·  Esc leave"
         );
         assert!(matches!(mac_keys("plain"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn command_stands_in_for_alt_only_on_popup_shortcuts() {
+        let s = State::default();
+        let cmd = |name: &str| Key {
+            key: name.into(),
+            text: Some(name.into()),
+            ..Default::default()
+        };
+        // the Alt shortcuts answer to Command
+        assert_eq!(map_with_command(&cmd("]"), true, &s), Some(TabNext));
+        assert_eq!(map_with_command(&cmd("["), true, &s), Some(TabPrev));
+        assert_eq!(map_with_command(&cmd("3"), true, &s), Some(TabGoto(2)));
+        assert_eq!(
+            map_with_command(&cmd("p"), true, &s),
+            map(&Key::parse("alt-p"), &s)
+        );
+        // Cmd+V / Cmd+C are not popup shortcuts: they map as before, with no Alt added
+        for k in ["v", "c", "a", "x", "z"] {
+            assert_eq!(
+                map_with_command(&cmd(k), true, &s),
+                map(&cmd(k), &s),
+                "cmd-{k}"
+            );
+        }
+        // without Command nothing changes
+        assert_eq!(map_with_command(&cmd("]"), false, &s), map(&cmd("]"), &s));
+        // Ctrl and Option combinations are left alone
+        assert_eq!(
+            map_with_command(&Key::parse("ctrl-l"), true, &s),
+            Some(OpenLlm)
+        );
+        assert_eq!(
+            map_with_command(&Key::parse("alt-]"), true, &s),
+            Some(TabNext)
+        );
     }
 
     fn st(focus: Focus) -> State {
