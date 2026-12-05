@@ -281,3 +281,24 @@ macos:smoke:
   script:
     - cargo build --locked -p clipborg
     - ./scripts/smoke-macos.sh
+
+# The Homebrew formula, installed from this commit through a throwaway local tap, then
+# `brew test` and `brew audit --strict` (packaging/homebrew/check-formula.sh). A cold
+# release build of the whole GPUI tree, so it runs only when something it depends on
+# changed, on tags, and by hand otherwise.
+brew:formula:
+  extends: .macos
+  stage: build
+  needs: ["macos:test"]
+  rules:
+    - if: $CI_COMMIT_TAG
+    - changes:
+        - packaging/homebrew/**/*
+        - Cargo.toml
+        - Cargo.lock
+        - crates/*/Cargo.toml
+        - .gitlab-ci.yml
+    - when: manual
+      allow_failure: true
+  script:
+    - ./packaging/homebrew/check-formula.sh
