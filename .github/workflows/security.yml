@@ -41,7 +41,10 @@ jobs:
       # org-owned repo needed GITLEAKS_LICENSE).
       - name: betterleaks git
         run: |
+          # The checkout belongs to the runner user, the container runs as root: without
+          # safe.directory git refuses the repo and betterleaks scans nothing.
           docker run --rm -v "$PWD:/repo" -w /repo \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
             ghcr.io/betterleaks/betterleaks@sha256:8b9d12db5e11ca798029da44923503de5d8cfff6992cffaaa6722fbeb9fc7797 \
             git . -c .betterleaks.toml --no-banner --redact
 

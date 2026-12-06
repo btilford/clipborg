@@ -19,7 +19,13 @@ targets = [
 # writes down rather than a warning that scrolls past.
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+  # Both arrive only through syntect 5.3.0 (TUI highlighter, and gpui-component's
+  # "syntect" feature in the GUI). Unmaintained, not vulnerable. Ignored 2026-12-05 until
+  # syntect is replaced by a maintained highlighter; remove these with it.
+  { id = "RUSTSEC-2025-0141", reason = "bincode 1.x via syntect; unmaintained, no known vulnerability" },
+  { id = "RUSTSEC-2024-0320", reason = "yaml-rust via syntect; unmaintained, no known vulnerability" },
+]
 
 [licenses]
 version = 2

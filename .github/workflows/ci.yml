@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+            libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools
       # the decode test panics under CI (`CI` is set) if these are missing; fail here first
       - run: gst-inspect-1.0 vp8enc webmmux vp8dec
       - run: cargo test
@@ -68,10 +68,11 @@ jobs:
       fail-fast: false
       matrix:
         # 15 is where pasteboard privacy exists (accessBehavior, the alert, "Paste from Other
-        # Apps"); 14 is where it doesn't. Running both is how we find out whether the backend
-        # degrades on an older OS instead of dying on an unrecognized selector — which is exactly
-        # the bug the respondsToSelector guard in warn_if_denied exists to prevent.
-        os: [macos-15, macos-14]
+        # Apps"). macos-14 used to run here too, to prove the backend degrades on an OS without
+        # it instead of dying on an unrecognized selector (the respondsToSelector guard in
+        # warn_if_denied). GitHub no longer offers a hosted macos-14 runner ("The configuration
+        # 'macos-14-arm64-us-xl' is not supported", 2026-12), so that path is untested in CI.
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     # The runner default is 6 h, which one hung step would burn in full (macOS minutes are the
     # scarce ones). 30, not less: a cold cache builds the whole GPUI tree.
