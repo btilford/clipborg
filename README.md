@@ -3,9 +3,9 @@
 
 # clipborg
 
-Clipboard history daemon + CLI + TUI for Wayland, with source-app attribution,
-categorization, SQLite storage, and full-text search. A macOS backend exists but has
-never run on a Mac — see [Platform support](#platform-support). Built as a
+Clipboard history daemon + CLI + TUI for Wayland and macOS, with source-app attribution,
+categorization, SQLite storage, and full-text search — see
+[Platform support](#platform-support). Built as a
 [clipse](https://github.com/savedra1/clipse)/[cliphist](https://github.com/sentriz/cliphist)
 replacement with richer metadata and management tooling.
 
@@ -73,7 +73,7 @@ clipborg tui                      # browse it
 | Platform | State |
 |---|---|
 | Linux / Wayland (wlroots: Hyprland, sway, river, …) | Supported. This is where clipborg is developed and used daily. |
-| macOS | **Compiles, never verified on a Mac.** The NSPasteboard backend is written and typechecked from Linux (`scripts/check-macos.sh`), which proves it builds and nothing more — no macOS code has ever executed. Treat it as unreleased. |
+| macOS | Supported. The NSPasteboard backend is built and tested on a real Mac runner in CI (macOS 15), including a capture smoke test. The GPUI popup is Linux-verified first; see its README. |
 | X11, Windows | Not implemented. |
 
 Wayland needs a compositor with `wlr-data-control`. Foreign-toplevel support is optional —
@@ -627,6 +627,8 @@ Ready-to-use setups live in [`examples/`](examples/):
 
 ## nvim integration
 
+<img src="docs/paperclip.png" align="left" width="220" alt="Paper clip">
+
 Add to your nvim config (requires nvim ≥ 0.10 for `vim.system`):
 
 ```lua
@@ -667,28 +669,14 @@ yank through the Wayland clipboard, both captures merge into a single entry —
 the nvim fields (filetype, file path, line range) win, since they're strictly
 more informative.
 
-## Migrating from cliphist/clipse
-
-<img src="docs/paperclip.png" align="left" width="220" alt="Paper clip">
-
-clipborg is designed to run alongside cliphist/clipse during validation —
-none of them interfere with each other since they all read the same Wayland
-clipboard independently. Once you're satisfied clipborg is capturing
-everything you need:
-
-1. Remove the cliphist watcher and clipse autostart entries from your
-   compositor's autostart config.
-2. Rebind whatever key opened clipse to open `clipborg tui` instead.
-3. Delete cliphist's database when you no longer want it. There is no importer: clipborg
-   cannot backfill its history from cliphist or clipse, so history starts from the day the
-   daemon first ran.
-
 <br clear="left">
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and pull requests, and
-[SECURITY.md](SECURITY.md) to report a vulnerability privately.
+Open an issue before a large change. Pull requests: keep them small, include a test, and add
+any new config key to `examples/config.toml`. See [AGENTS.md](AGENTS.md) for build commands and
+the gates every commit passes. Report a vulnerability privately, as described in
+[SECURITY.md](SECURITY.md).
 
 ## License
 

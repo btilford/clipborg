@@ -1,17 +1,6 @@
-# CI, and specifically: the macOS half of clipborg has never run on a Mac.
-#
-# clipborg is developed on Linux. The macOS backend is written and typechecked here
-# (scripts/check-macos.sh, which uses zig to cross-compile the C deps), but a typecheck is not a
-# test — it does not link, and nothing macOS-specific executes. These runners are the cheapest
-# real Macs available, and they are GUI sessions, not bare shells: `pbcopy` works, so the daemon
-# can be watched actually capturing a clip.
-#
-# The canonical repo is GitLab; this file exists because GitHub is where the free macOS runners
-# are. Mirror, don't migrate.
-#
-# DORMANT: there is no GitHub mirror yet, and there won't be until clipborg is ready to be
-# published there. Until then this file runs nowhere and the macOS backend is defended only by
-# scripts/check-macos.sh, which proves it compiles and nothing more.
+# CI. Linux is built and tested here; macOS runs on a real Mac runner (a GUI session, so
+# `pbcopy` works and scripts/smoke-macos.sh can watch the daemon capture a clip).
+# scripts/check-macos.sh additionally typechecks the macOS backend from Linux.
 #
 # Every `uses:` is pinned to a 40-hex commit SHA with the version in a trailing comment. A tag
 # is a moving pointer the upstream owner can repoint at any commit; a SHA is the artifact this

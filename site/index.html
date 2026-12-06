@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>clipborg: clipboard history for Wayland</title>
-<meta name="description" content="Clipboard history daemon, CLI and TUI for Wayland with source-app attribution, categorization, SQLite storage and full-text search.">
+<title>clipborg: clipboard history for Wayland and macOS</title>
+<meta name="description" content="Clipboard history daemon, CLI and TUI for Wayland and macOS with source-app attribution, categorization, SQLite storage and full-text search.">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="stylesheet" href="assets/style.css">
 </head>
@@ -21,7 +21,7 @@
 <header class="hero">
   <img src="assets/clipborg.png" alt="Clipborg" width="300" height="315">
   <h1>Clipboard history that knows where a clip came from</h1>
-  <p class="tagline">A daemon, CLI, TUI and popup for Wayland. Every clip is stored in SQLite with the app and window it was copied from, a category, and full-text search.</p>
+  <p class="tagline">A daemon, CLI, TUI and popup for Wayland and macOS. Every clip is stored in SQLite with the app and window it was copied from, a category, and full-text search.</p>
   <p>A replacement for <a href="https://github.com/savedra1/clipse">clipse</a> and
   <a href="https://github.com/sentriz/cliphist">cliphist</a> with richer metadata and real management tooling.</p>
   <div class="cta">
@@ -32,7 +32,7 @@
 
 <div class="note">
   <p><b>Early software.</b> Version 0.0.1, no release yet. Linux on a wlroots Wayland compositor is
-  what is developed and used daily. The macOS backend compiles but has never run on a Mac.</p>
+  what is developed and used daily; macOS is built and tested on a real Mac in CI.</p>
 </div>
 
 <h2>What you get</h2>
@@ -76,8 +76,7 @@ clipborg tui             <span class="c"># browse it interactively</span></code>
   <li><a href="install.html">Install</a>: build from source, run it under systemd.</li>
   <li><a href="usage.html">Usage</a>: the commands, the config files, integrations.</li>
   <li><a href="@REPO@/releases">Changes</a>: release notes on GitHub (none yet).</li>
-  <li><a href="@REPO@/blob/master/CONTRIBUTING.md">Contributing</a> and
-  <a href="@REPO@/blob/master/SECURITY.md">reporting a vulnerability</a>.</li>
+  <li><a href="@REPO@/blob/master/SECURITY.md">Reporting a vulnerability</a>.</li>
 </ul>
 </main>
 

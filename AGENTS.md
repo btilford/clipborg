@@ -9,9 +9,9 @@ tracker, triage). If it exists, read `docs/agents/AGENTS.md` and follow it; it i
 ## What this repo is
 
 clipborg is a clipboard-history daemon, CLI, TUI and popup. It watches the Wayland clipboard
-(`zwlr_data_control_manager_v1`), records which app each clip came from, categorizes it, and
-stores it in SQLite with FTS5 search. A macOS backend (NSPasteboard) is written and
-typechecked but has never been run on a Mac.
+(`zwlr_data_control_manager_v1`) and the macOS clipboard (NSPasteboard) as equals, records
+which app each clip came from, categorizes it, and stores it in SQLite with FTS5 search. Both
+backends are built and tested in CI, macOS on a real Mac runner.
 
 Version is **0.0.1** everywhere until the first real release. Do not bump it.
 
@@ -127,7 +127,8 @@ scripts/stage-site.sh && python3 -m http.server -d _site 8000
 
 ## What not to do
 
-- Do not claim macOS works. It compiles; nothing has run on a Mac.
+- Do not treat macOS as second-class: a change to shared code must keep both backends
+  building and their tests passing.
 - Do not add telemetry, update checks or any network call that is not opt-in under
   `[remote]` or an LLM provider the user configured.
 - Do not log clip content. Log rule ids and ids, never values.
