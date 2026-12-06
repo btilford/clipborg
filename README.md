@@ -1,4 +1,7 @@
 <!-- Logo slot: when docs/logo.svg exists, put it here, above the title. -->
+> **Pre-release (0.0.1).** clipborg is under construction: expect rough edges and changes
+> between commits. There is no tagged release yet.
+
 <img src="docs/clipborg.png" align="right" width="300" alt="Clipborg">
 
 # clipborg
@@ -6,7 +9,7 @@
 Clipboard history for Wayland and macOS: a daemon, CLI, TUI and popup. Every clip is stored
 in SQLite with the app and window it came from, a category, and full-text search.
 
-Version 0.0.1, no release yet. Docs: <https://btilford.github.io/clipborg/>
+Docs: <https://btilford.github.io/clipborg/>
 
 ## Quick start
 
