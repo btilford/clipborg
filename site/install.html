@@ -19,26 +19,24 @@
 
 <main class="wrap">
 <h1 style="margin-top:2rem">Install</h1>
-<p>There are no packaged releases yet. clipborg builds from a clone with Cargo.</p>
+<p>Build from a clone with Cargo.</p>
 
 <h2 id="platforms">Platforms</h2>
 <table>
   <tr><th>Platform</th><th>State</th></tr>
-  <tr><td>Linux, Wayland (Hyprland, sway, river, any compositor with <code>wlr-data-control</code>)</td><td>Supported. Developed and used daily.</td></tr>
-  <tr><td>macOS</td><td>Supported. Built and tested on a real Mac runner in CI (macOS 15).</td></tr>
-  <tr><td>X11, Windows</td><td>Not implemented.</td></tr>
+  <tr><td>Linux, Wayland (Hyprland, sway, river, any compositor with <code>wlr-data-control</code>)</td><td>Supported</td></tr>
+  <tr><td>macOS</td><td>Supported</td></tr>
+  <tr><td>X11, Windows</td><td>Not implemented</td></tr>
 </table>
-<p>Foreground-window attribution needs <code>zwlr_foreign_toplevel_management_v1</code>. Without
-it, entries are stored without app and title.</p>
 
 <h2 id="prerequisites">Prerequisites</h2>
 <ul>
   <li>Rust 1.98 or newer.</li>
-  <li>A C toolchain and <code>pkg-config</code>. SQLite is bundled, but a few dependencies compile C.</li>
+  <li>A C toolchain and <code>pkg-config</code>.</li>
   <li>For the popup only (<code>clipborg-gui</code>): development packages for fontconfig, freetype,
-  xkbcommon, wayland, xcb and GStreamer. The exact Debian package names are in the
+  xkbcommon, wayland, xcb and GStreamer. Debian package names are in the
   <a href="@REPO@/blob/master/.github/workflows/ci.yml">CI workflow</a>.
-  The daemon, CLI and TUI do not need them.</li>
+  </li>
 </ul>
 
 <h2 id="build">Build and install</h2>
@@ -46,27 +44,24 @@ it, entries are stored without app and title.</p>
 cd clipborg
 cargo install --locked --path .                      <span class="c"># daemon, CLI, TUI</span>
 cargo install --locked --path crates/clipborg-gui    <span class="c"># optional popup</span></code></pre>
-<p><code>--locked</code> builds against the committed <code>Cargo.lock</code>, the set CI tested.
-With <a href="https://mise.jdx.dev">mise</a>, <code>mise run install</code> does both and restarts the daemon.</p>
+<p>With <a href="https://mise.jdx.dev">mise</a>, <code>mise run install</code> does both and restarts the daemon.</p>
 
 <h2 id="systemd">Run the daemon under systemd</h2>
-<p>A user unit ships in <code>packaging/linux/clipborg.service</code>. It survives logout and restarts on failure.</p>
+<p>Linux user unit, <code>packaging/linux/clipborg.service</code>:</p>
 <pre><code>mkdir -p ~/.config/systemd/user
 cp packaging/linux/clipborg.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now clipborg.service</code></pre>
-<div class="note"><p>The unit is wanted by <code>graphical-session.target</code>, and not every session reaches it.
-Plain Hyprland or sway started from a TTY usually does not, so the daemon would silently not start at the next login.
-The <a href="@REPO@#run-it-under-systemd-recommended">README</a> lists the two fixes.</p></div>
+<p>If <code>systemctl --user is-active graphical-session.target</code> says <code>inactive</code> in your session,
+start the unit from your compositor's autostart instead (sway: <code>exec systemctl --user start clipborg.service</code>;
+Hyprland: <code>exec-once = systemctl --user start clipborg.service</code>).</p>
+<p><b>macOS:</b> run <code>clipborg daemon</code> at login. Window titles need the Accessibility permission.</p>
 
 <h2 id="config">Configuration</h2>
-<p>No config file is needed. <code>clipborg init</code> detects agent CLIs and API keys on your machine and writes a starter
-<code>~/.config/clipborg/config.toml</code>; <a href="@REPO@/blob/master/examples/config.toml">examples/config.toml</a>
-documents every key. The daemon reads its config once at startup, so restart it after a change.</p>
+<p>No config file is needed. <code>clipborg init</code> writes a starter <code>~/.config/clipborg/config.toml</code>; <a href="@REPO@/blob/master/examples/config.toml">examples/config.toml</a> lists every key. Restart the daemon after a change.</p>
 
-<h2 id="tmux">Inside tmux</h2>
-<p>The window title the compositor reports is tmux's <code>set-titles-string</code>, so every clip shares one title unless it names the session.
-See <a href="@REPO@/blob/master/examples/tmux.conf">examples/tmux.conf</a>.</p>
+<h2 id="tmux">tmux</h2>
+<p>See <a href="@REPO@/blob/master/examples/tmux.conf">examples/tmux.conf</a> for per-session window titles.</p>
 </main>
 
 <footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>

@@ -75,11 +75,9 @@ MSRV is Rust 1.98 (`rust-version` in `Cargo.toml`); macOS needs it.
 
 ## Images
 
-Every committed image stays in every clone's history forever, so images are an allowlist:
-`assets/icons/**`, `docs/clipborg.png`, `docs/paperclip.png`, and `site/assets/**`.
-`scripts/check-images.sh` fails otherwise and runs in CI. No screenshots of a real
-clipboard, ever: a clipboard history is private data. To add an image, add it to the
-allowlist in that script and say why in the PR.
+Images are an allowlist: `assets/icons/**`, `docs/clipborg.png`, `docs/paperclip.png`, and
+`site/assets/**`. `scripts/check-images.sh` enforces it in CI. Never commit a screenshot of
+a real clipboard. To add an image, add it to the allowlist in that script.
 
 ## Gates: read before your first commit
 

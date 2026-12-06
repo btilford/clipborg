@@ -20,63 +20,43 @@
 <main class="wrap">
 <header class="hero">
   <img src="assets/clipborg.png" alt="Clipborg" width="300" height="315">
-  <h1>Clipboard history that knows where a clip came from</h1>
-  <p class="tagline">A daemon, CLI, TUI and popup for Wayland and macOS. Every clip is stored in SQLite with the app and window it was copied from, a category, and full-text search.</p>
-  <p>A replacement for <a href="https://github.com/savedra1/clipse">clipse</a> and
-  <a href="https://github.com/sentriz/cliphist">cliphist</a> with richer metadata and real management tooling.</p>
+  <h1>Clipboard history for Wayland and macOS</h1>
+  <p class="tagline">A daemon, CLI, TUI and popup. Every clip is stored in SQLite with the app and window it came from, a category, and full-text search.</p>
+  <p>Version 0.0.1, no release yet.</p>
   <div class="cta">
     <a class="btn btn-primary" href="install.html">Install</a>
     <a class="btn btn-ghost" href="usage.html">Usage</a>
   </div>
 </header>
 
-<div class="note">
-  <p><b>Early software.</b> Version 0.0.1, no release yet. Linux on a wlroots Wayland compositor is
-  what is developed and used daily; macOS is built and tested on a real Mac in CI.</p>
-</div>
+<h2>Features</h2>
+<ul>
+  <li>Source app and window title on every entry.</li>
+  <li>Categories: URL, color, email, file path, code, text. FTS5 search.</li>
+  <li>Pin, title, note and tag entries. Delete or prune by filter.</li>
+  <li>Actions: open, edit, curl, save, tmux, your own. Run a clip through an LLM prompt.</li>
+  <li>Credentials and password-manager clips are not stored.</li>
+</ul>
 
-<h2>What you get</h2>
-<div class="grid">
-  <div class="card"><h3>Source attribution</h3>
-    <p>Each entry records the app class and window title it was copied from, on any wlroots compositor: Hyprland, sway, river.</p></div>
-  <div class="card"><h3>Search and categories</h3>
-    <p>URL, color, email, file path, code or text, detected on capture. SQLite with FTS5 search over content, app, title, paths, notes and tags.</p></div>
-  <div class="card"><h3>Credentials never land</h3>
-    <p>Password-manager offers are never read. A clip that is literally a token, from about 225 known shapes, is dropped before it is stored.</p></div>
-  <div class="card"><h3>Yours to annotate</h3>
-    <p>Add a title, note, category override and tags to any entry. Annotated and pinned entries survive pruning.</p></div>
-  <div class="card"><h3>Actions and prompts</h3>
-    <p>Open in a browser, edit the file, curl it, run your own actions, or pipe a clip through a prompt to a local model, a hosted API or an agent CLI.</p></div>
-  <div class="card"><h3>Private by default</h3>
-    <p>Plain SQLite on disk with owner-only permissions. Nothing touches the network unless you opt in or run an LLM prompt.</p></div>
-</div>
-
-<h2>Thirty seconds</h2>
-<pre><code><span class="c"># after installing</span>
-clipborg init            <span class="c"># write a starter config (optional)</span>
-clipborg daemon &amp;        <span class="c"># start capturing</span>
-
-clipborg list -q needle  <span class="c"># search history</span>
-clipborg tui             <span class="c"># browse it interactively</span></code></pre>
-<p>Run the daemon from systemd so it survives logout: see <a href="install.html#systemd">Install</a>.</p>
+<h2>Quick start</h2>
+<pre><code>cargo install --locked --path .   <span class="c"># from a clone</span>
+clipborg init                     <span class="c"># optional: starter config</span>
+clipborg daemon &amp;                 <span class="c"># start capturing</span>
+clipborg list -q needle           <span class="c"># search</span>
+clipborg tui                      <span class="c"># browse</span></code></pre>
 
 <div class="aside">
   <img src="assets/paperclip.png" alt="Paper clip" width="200" height="316">
-  <h2>Where the clip goes</h2>
-  <p>A clipboard manager is a record of everything you copied, so clipborg is careful about it.
-  The database is a plain file readable only by you, previews fetch nothing from the network
-  unless you opt in, and every LLM prompt is labelled <code>local</code>, <code>remote</code>
-  or <code>harness</code> before it runs. A clip that looks like a credential asks first.</p>
-  <p>The full list of what is stored, where, and what leaves the machine is in the
-  <a href="@REPO@#privacy-and-data-at-rest">privacy section</a> of the README.</p>
+  <h2>Data</h2>
+  <p>The database is <code>~/.local/share/clipborg/db.sqlite3</code>, unencrypted and readable only by you.
+  Nothing leaves the machine unless you enable a <code>[remote]</code> feature or run an LLM prompt.</p>
 </div>
 
-<h2>Read on</h2>
 <ul>
-  <li><a href="install.html">Install</a>: build from source, run it under systemd.</li>
-  <li><a href="usage.html">Usage</a>: the commands, the config files, integrations.</li>
-  <li><a href="@REPO@/releases">Changes</a>: release notes on GitHub (none yet).</li>
-  <li><a href="@REPO@/blob/master/SECURITY.md">Reporting a vulnerability</a>.</li>
+  <li><a href="install.html">Install</a></li>
+  <li><a href="usage.html">Usage</a></li>
+  <li><a href="@REPO@/releases">Releases</a></li>
+  <li><a href="@REPO@/blob/master/SECURITY.md">Report a vulnerability</a></li>
 </ul>
 </main>
 
