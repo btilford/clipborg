@@ -49,13 +49,18 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # Same package list as .gitlab-ci.yml's .rust before_script; keep the two in step.
+      # gpui (clipborg-gui) needs fontconfig/freetype/xkbcommon/wayland/xcb to build.
       # clipborg-gui's media player (the default `media` feature) links GStreamer; the vp8
       # encoder and webm muxer are for its decode test.
-      - name: GStreamer
+      - name: System libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libx11-xcb-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools
       # the decode test panics under CI (`CI` is set) if these are missing; fail here first
       - run: gst-inspect-1.0 vp8enc webmmux vp8dec
       - run: cargo test
