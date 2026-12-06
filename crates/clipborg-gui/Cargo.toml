@@ -1,6 +1,6 @@
 [package]
 name = "clipborg-gui"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "Cross-platform GPUI popup for clipborg: a summon-on-hotkey clipboard picker that talks to the daemon over clipborg.sock."
 license = "MIT"
@@ -14,7 +14,7 @@ name = "clipborg-gui"
 path = "src/main.rs"
 
 [dependencies]
-clipborg-ipc = { path = "../clipborg-ipc", version = "0.1.0" }
+clipborg-ipc = { path = "../clipborg-ipc", version = "0.0.1" }
 anyhow = "1.0.103"
 dirs = "6.0.0"
 libc = "0.2"

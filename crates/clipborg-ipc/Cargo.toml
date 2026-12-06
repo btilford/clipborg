@@ -1,6 +1,6 @@
 [package]
 name = "clipborg-ipc"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "Wire types for clipborg's daemon socket (clipborg.sock): requests, responses, the entry shape, and the theme tokens the `config` op serves."
 license = "MIT"

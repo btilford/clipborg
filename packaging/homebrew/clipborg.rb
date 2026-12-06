@@ -15,7 +15,7 @@
 class Clipborg < Formula
   desc "Clipboard history daemon, CLI, TUI and popup with source-app attribution"
   homepage "https://github.com/btilford/clipborg"
-  url "https://github.com/btilford/clipborg/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/btilford/clipborg/archive/refs/tags/v0.0.1.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
   head "https://github.com/btilford/clipborg.git", branch: "master"
