@@ -141,6 +141,13 @@ unencrypted and readable only by you. Nothing leaves the machine unless you enab
 
 <img src="docs/paperclip.png" align="left" width="220" alt="Paper clip">
 
+This adds one autocmd to your nvim config. On every yank into the unnamed, `+` or `*`
+register, it sends the yanked text to `clipborg insert`, along with the file path, filetype,
+line range and register. The entry is stored with source `nvim`, so you can search by where
+in your code it came from. Deletes and other registers are ignored. If your clipboard also
+captures the yank, the two merge into one entry that keeps the nvim details. clipborg never
+reads nvim's registers itself.
+
 Needs nvim 0.10 or newer. Add to your config:
 
 ```lua
