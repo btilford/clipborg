@@ -1,6 +1,6 @@
 [package]
 name = "clipborg"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "Clipboard history daemon, CLI and TUI for Wayland and macOS, with source-app attribution, categorization, SQLite storage and full-text search."
 license = "MIT"
@@ -23,7 +23,7 @@ members = [".", "crates/clipborg-ipc", "crates/clipborg-gui"]
 default-members = [".", "crates/clipborg-ipc", "crates/clipborg-gui"]
 
 [dependencies]
-clipborg-ipc = { path = "crates/clipborg-ipc", version = "0.1.0" }
+clipborg-ipc = { path = "crates/clipborg-ipc", version = "0.0.1" }
 anyhow = "1.0.103"
 blake3 = "1.8.5"
 clap = { version = "4.6.1", features = ["derive"] }
