@@ -45,3 +45,9 @@ CLAUDE.local.md
 # Python bytecode from scripts/.
 __pycache__/
 *.pyc
+
+# Staged site (scripts/stage-site.sh)
+/_site/
+
+# Maintainer-local agent workflow config; never committed
+/docs/agents/

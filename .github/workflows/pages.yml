@@ -1,0 +1,54 @@
+# The static site in site/, and the docs gates that go with it.
+#
+# `check` runs on every pull request and push to master and never deploys. `deploy` runs only
+# on master AND only when the repository variable PAGES_PUBLISH is 'true': publishing a Pages
+# site from a private repository still makes it publicly reachable, so going live is a
+# deliberate act (set the variable, enable Pages with source "GitHub Actions"), not a side
+# effect of merging.
+#
+# Every `uses:` is pinned to a 40-hex commit SHA with the version in a trailing comment.
+name: pages
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-images.sh
+      - run: scripts/stage-site.sh
+      - run: scripts/check-site.sh
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request' && vars.PAGES_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only this job gets the Pages write permissions.
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

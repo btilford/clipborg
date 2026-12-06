@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>clipborg: clipboard history for Wayland and macOS</title>
+<meta name="description" content="Clipboard history daemon, CLI and TUI for Wayland and macOS with source-app attribution, categorization, SQLite storage and full-text search.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="./"><img src="assets/favicon.png" alt="" width="28" height="28">clipborg</a>
+  <a href="./" aria-current="page">Home</a>
+  <a href="install.html">Install</a>
+  <a href="usage.html">Usage</a>
+  <a href="@REPO@">GitHub</a>
+</div></nav>
+
+<main class="wrap">
+<header class="hero">
+  <img src="assets/clipborg.png" alt="Clipborg" width="300" height="315">
+  <h1>Clipboard history for Wayland and macOS</h1>
+  <p class="tagline">A daemon, CLI, TUI and popup. Every clip is stored in SQLite with the app and window it came from, a category, and full-text search.</p>
+  <p>Version 0.0.1, no release yet.</p>
+  <div class="cta">
+    <a class="btn btn-primary" href="install.html">Install</a>
+    <a class="btn btn-ghost" href="usage.html">Usage</a>
+  </div>
+</header>
+
+<h2>Features</h2>
+<ul>
+  <li>Source app and window title on every entry.</li>
+  <li>Categories: URL, color, email, file path, code, text. FTS5 search.</li>
+  <li>Pin, title, note and tag entries. Delete or prune by filter.</li>
+  <li>Actions: open, edit, curl, save, tmux, your own. Run a clip through an LLM prompt.</li>
+  <li>Credentials and password-manager clips are not stored.</li>
+</ul>
+
+<h2>Quick start</h2>
+<pre><code>cargo install --locked --path .   <span class="c"># from a clone</span>
+clipborg init                     <span class="c"># optional: starter config</span>
+clipborg daemon &amp;                 <span class="c"># start capturing</span>
+clipborg list -q needle           <span class="c"># search</span>
+clipborg tui                      <span class="c"># browse</span></code></pre>
+
+<div class="aside">
+  <img src="assets/paperclip.png" alt="Paper clip" width="200" height="316">
+  <h2>Data</h2>
+  <p>The database is <code>~/.local/share/clipborg/db.sqlite3</code>, unencrypted and readable only by you.
+  Nothing leaves the machine unless you enable a <code>[remote]</code> feature or run an LLM prompt.</p>
+</div>
+
+<ul>
+  <li><a href="install.html">Install</a></li>
+  <li><a href="usage.html">Usage</a></li>
+  <li><a href="@REPO@/releases">Releases</a></li>
+  <li><a href="@REPO@/blob/master/SECURITY.md">Report a vulnerability</a></li>
+</ul>
+</main>
+
+<footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>
+</body>
+</html>

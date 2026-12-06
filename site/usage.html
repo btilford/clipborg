@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Using clipborg</title>
+<meta name="description" content="The clipborg commands, config files and integrations at a glance.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="./"><img src="assets/favicon.png" alt="" width="28" height="28">clipborg</a>
+  <a href="./">Home</a>
+  <a href="install.html">Install</a>
+  <a href="usage.html" aria-current="page">Usage</a>
+  <a href="@REPO@">GitHub</a>
+</div></nav>
+
+<main class="wrap">
+<h1 style="margin-top:2rem">Usage</h1>
+<p><a href="@REPO@#usage">README</a> has the full list;
+<code>clipborg &lt;command&gt; --help</code> has every flag.</p>
+
+<h2 id="commands">Commands</h2>
+<table>
+  <tr><th>Command</th><th>What it does</th></tr>
+  <tr><td><code>daemon</code></td><td>Run the capture daemon in the foreground</td></tr>
+  <tr><td><code>list</code></td><td>List entries, newest first; filter by query, app, category, kind, tag, pin mode</td></tr>
+  <tr><td><code>get</code> / <code>copy</code></td><td>Print an entry, or put it back on the clipboard</td></tr>
+  <tr><td><code>edit</code></td><td>Edit a text entry in <code>$EDITOR</code></td></tr>
+  <tr><td><code>pin</code> / <code>unpin</code></td><td>Keep an entry forever, for a session, or for a while</td></tr>
+  <tr><td><code>meta</code>, <code>tag</code></td><td>Your own title, note, category override and tags</td></tr>
+  <tr><td><code>delete</code>, <code>prune</code></td><td>Remove entries by filter, or apply the retention caps now</td></tr>
+  <tr><td><code>actions</code>, <code>act</code></td><td>List and run per-entry actions: open, edit, curl, tmux, save, and your own</td></tr>
+  <tr><td><code>llm</code></td><td>Run a prompt file against an entry through a harness or API provider</td></tr>
+  <tr><td><code>insert</code></td><td>Add an entry from stdin, used by editor hooks</td></tr>
+  <tr><td><code>tui</code></td><td>Interactive browser, press <kbd>?</kbd> for the key list</td></tr>
+  <tr><td><code>init</code></td><td>Detect harnesses and keys, write a starter config</td></tr>
+</table>
+
+<h2 id="examples">A few examples</h2>
+<pre><code>clipborg list --category url --limit 20
+clipborg list -q needle --json
+clipborg pin 42 --until 24h
+clipborg meta set 42 title='Release notes' note='read before Friday'
+clipborg tag add 42 work to-read
+clipborg delete --older-than 30d --yes
+clipborg llm 42 -p summarize --stdout</code></pre>
+
+<h2 id="config">Config</h2>
+<p>Two optional files. <code>~/.config/clipborg/config.toml</code> is the base.
+<code>config.local.toml</code> beside it layers machine-local overrides, such as API keys, over it. Tables merge key by key,
+and arrays of tables (<code>[[actions]]</code>, <code>[[llm.prompts]]</code>, <code>[[llm.harnesses]]</code>) merge by <code>id</code>.
+Strings may use <code>${VAR}</code> and <code>${VAR:-default}</code>.</p>
+<p>Full detail: the README's <a href="@REPO@#config">Config</a> section and
+<a href="@REPO@/blob/master/examples/config.toml">examples/config.toml</a>.</p>
+
+<h2 id="integrations">Integrations</h2>
+<ul>
+  <li><b>tmux popup:</b> <code>bind-key v display-popup -E -w 80% -h 75% "clipborg tui"</code></li>
+  <li><b>Quickshell dialog:</b> a QML module over the daemon's socket, in <code>examples/quickshell/</code>.</li>
+  <li><b>GPUI popup:</b> <code>clipborg-gui</code>, a keyboard-driven floating picker. Prototype.</li>
+  <li><b>Neovim:</b> a <code>TextYankPost</code> hook that calls <code>clipborg insert</code> with file, filetype and line range.
+  <a href="@REPO@#nvim-integration">Snippet in the README.</a></li>
+</ul>
+</main>
+
+<footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>
+</body>
+</html>
