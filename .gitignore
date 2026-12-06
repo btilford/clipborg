@@ -48,3 +48,6 @@ __pycache__/
 
 # Staged site (scripts/stage-site.sh)
 /_site/
+
+# Maintainer-local agent workflow config; never committed
+/docs/agents/

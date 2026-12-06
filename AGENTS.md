@@ -3,6 +3,9 @@
 Guidance for coding agents working in this repo. `CLAUDE.md` points here; keep this file the
 single source so every harness reads the same rules.
 
+Maintainers may have a git-excluded `docs/agents/` folder with local workflow config (issue
+tracker, triage). If it exists, read `docs/agents/AGENTS.md` and follow it; it is never committed.
+
 ## What this repo is
 
 clipborg is a clipboard-history daemon, CLI, TUI and popup. It watches the Wayland clipboard
