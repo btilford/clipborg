@@ -30,8 +30,18 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same PR makes the running one pointless; cancel it rather than pay
+# for it (macOS minutes bill at 10x on a private repo). master runs always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  # brew's self-update and post-install cleanup are most of its runtime on a fresh runner.
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
 jobs:
   linux:
@@ -49,6 +59,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Only master writes the cache; PRs restore master's. Per-PR caches can't be shared
+          # between PRs and would evict master's from the 10 GB repo quota.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # Same package list as .gitlab-ci.yml's .rust before_script; keep the two in step.
       # gpui (clipborg-gui) needs fontconfig/freetype/xkbcommon/wayland/xcb to build.
       # clipborg-gui's media player (the default `media` feature) links GStreamer; the vp8
@@ -88,6 +102,10 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Only master writes the cache; PRs restore master's. Per-PR caches can't be shared
+          # between PRs and would evict master's from the 10 GB repo quota.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: What are we actually on
         run: |
