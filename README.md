@@ -22,44 +22,22 @@ clipborg tui                      # browse it
 
 ## Install
 
-| Platform | Status |
-|---|---|
-| Linux, Wayland with `wlr-data-control` (Hyprland, sway, river, …) | Supported |
-| macOS | Supported |
-| X11, Windows | Not implemented |
+| Platform | Status | Guide |
+|---|---|---|
+| Linux, Wayland with `wlr-data-control` (Hyprland, sway, river, …) | Supported | [examples/linux](examples/linux/README.md) |
+| macOS | Supported | [examples/macos](examples/macos/README.md) |
+| X11, Windows | Not implemented | |
 
-Prerequisites: Rust 1.98 or newer, a C toolchain and `pkg-config`. The popup
-(`clipborg-gui`) also needs development packages for fontconfig, freetype, xkbcommon,
-wayland, xcb and GStreamer; the Debian names are in the "System libraries" step of
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Needs Rust 1.98 or newer and a C toolchain. From a clone:
 
 ```sh
 cargo install --locked --path .                      # daemon, CLI, TUI
 cargo install --locked --path crates/clipborg-gui    # optional popup
 ```
 
-With [mise](https://mise.jdx.dev), `mise run install` does both and restarts the daemon.
-
-**Linux, systemd user unit** (recommended):
-
-```sh
-mkdir -p ~/.config/systemd/user
-cp packaging/linux/clipborg.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now clipborg.service
-```
-
-The unit needs `WAYLAND_DISPLAY` in the systemd user environment and starts with
-`graphical-session.target`. If `systemctl --user is-active graphical-session.target` says
-`inactive` in your session, start the unit from your compositor's autostart instead
-(sway: `exec systemctl --user start clipborg.service`; Hyprland:
-`exec-once = systemctl --user start clipborg.service`). Restart after a config change with
-`systemctl --user restart clipborg.service`, or run `scripts/restart-daemon.sh` inside your
-Wayland session.
-
-**macOS:** run `clipborg daemon` at login. Window titles need the Accessibility permission.
-
-Inside tmux, see [examples/tmux.conf](examples/tmux.conf) for per-session window titles.
+The guides cover the popup's extra packages and running the daemon at login (a systemd user
+unit on Linux, a LaunchAgent on macOS). With [mise](https://mise.jdx.dev), `mise run install`
+builds both and restarts the daemon.
 
 ## Usage
 
