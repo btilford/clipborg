@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install clipborg</title>
+<meta name="description" content="Build clipborg from source and run the daemon under systemd.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="./"><img src="assets/favicon.png" alt="" width="28" height="28">clipborg</a>
+  <a href="./">Home</a>
+  <a href="install.html" aria-current="page">Install</a>
+  <a href="usage.html">Usage</a>
+  <a href="https://github.com/btilford/clipborg">GitHub</a>
+</div></nav>
+
+<main class="wrap">
+<h1 style="margin-top:2rem">Install</h1>
+<p>There are no packaged releases yet. clipborg builds from a clone with Cargo.</p>
+
+<h2 id="platforms">Platforms</h2>
+<table>
+  <tr><th>Platform</th><th>State</th></tr>
+  <tr><td>Linux, Wayland (Hyprland, sway, river, any compositor with <code>wlr-data-control</code>)</td><td>Supported. Developed and used daily.</td></tr>
+  <tr><td>macOS</td><td>Compiles, never run on a Mac. Treat it as unreleased.</td></tr>
+  <tr><td>X11, Windows</td><td>Not implemented.</td></tr>
+</table>
+<p>Foreground-window attribution needs <code>zwlr_foreign_toplevel_management_v1</code>. Without
+it, entries are stored without app and title.</p>
+
+<h2 id="prerequisites">Prerequisites</h2>
+<ul>
+  <li>Rust 1.98 or newer.</li>
+  <li>A C toolchain and <code>pkg-config</code>. SQLite is bundled, but a few dependencies compile C.</li>
+  <li>For the popup only (<code>clipborg-gui</code>): development packages for fontconfig, freetype,
+  xkbcommon, wayland, xcb and GStreamer. The exact Debian package names are in the
+  <a href="https://github.com/btilford/clipborg/blob/master/.github/workflows/ci.yml">CI workflow</a>.
+  The daemon, CLI and TUI do not need them.</li>
+</ul>
+
+<h2 id="build">Build and install</h2>
+<pre><code>git clone https://github.com/btilford/clipborg
+cd clipborg
+cargo install --locked --path .                      <span class="c"># daemon, CLI, TUI</span>
+cargo install --locked --path crates/clipborg-gui    <span class="c"># optional popup</span></code></pre>
+<p><code>--locked</code> builds against the committed <code>Cargo.lock</code>, the set CI tested.
+With <a href="https://mise.jdx.dev">mise</a>, <code>mise run install</code> does both and restarts the daemon.</p>
+
+<h2 id="systemd">Run the daemon under systemd</h2>
+<p>A user unit ships in <code>packaging/linux/clipborg.service</code>. It survives logout and restarts on failure.</p>
+<pre><code>mkdir -p ~/.config/systemd/user
+cp packaging/linux/clipborg.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now clipborg.service</code></pre>
+<div class="note"><p>The unit is wanted by <code>graphical-session.target</code>, and not every session reaches it.
+Plain Hyprland or sway started from a TTY usually does not, so the daemon would silently not start at the next login.
+The <a href="https://github.com/btilford/clipborg#run-it-under-systemd-recommended">README</a> lists the two fixes.</p></div>
+
+<h2 id="config">Configuration</h2>
+<p>No config file is needed. <code>clipborg init</code> detects agent CLIs and API keys on your machine and writes a starter
+<code>~/.config/clipborg/config.toml</code>; <a href="https://github.com/btilford/clipborg/blob/master/examples/config.toml">examples/config.toml</a>
+documents every key. The daemon reads its config once at startup, so restart it after a change.</p>
+
+<h2 id="tmux">Inside tmux</h2>
+<p>The window title the compositor reports is tmux's <code>set-titles-string</code>, so every clip shares one title unless it names the session.
+See <a href="https://github.com/btilford/clipborg/blob/master/examples/tmux.conf">examples/tmux.conf</a>.</p>
+</main>
+
+<footer><div class="wrap">MIT licensed. <a href="https://github.com/btilford/clipborg">Source on GitHub</a>.</div></footer>
+</body>
+</html>

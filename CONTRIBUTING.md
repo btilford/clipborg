@@ -36,6 +36,16 @@ proves the code compiles and nothing more; CI runs the real build and tests on a
   AI-assisted or AI-generated. Any of the three is fine; you are the author either way,
   and you should be able to explain every line in review.
 
+## Docs and the site
+
+The README is the reference; check every command and flag in it against
+`clipborg <command> --help`. `site/` is a short front door that links to the README instead of
+copying it. Preview it with `scripts/stage-site.sh && python3 -m http.server -d _site 8000`;
+CI runs `scripts/check-site.sh` and `scripts/check-images.sh`. Images are an allowlist (see the
+script), and never a screenshot of a real clipboard.
+
+Coding agents: [AGENTS.md](AGENTS.md) has the same rules in one place.
+
 ## No secrets, anywhere
 
 The pre-commit hook scans staged changes with betterleaks, and CI scans the whole history.

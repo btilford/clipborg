@@ -1,3 +1,6 @@
+<!-- Logo slot: when docs/logo.svg exists, put it here, above the title. -->
+<img src="docs/clipborg.png" align="right" width="300" alt="Clipborg">
+
 # clipborg
 
 Clipboard history daemon + CLI + TUI for Wayland, with source-app attribution,
@@ -5,6 +8,21 @@ categorization, SQLite storage, and full-text search. A macOS backend exists but
 never run on a Mac — see [Platform support](#platform-support). Built as a
 [clipse](https://github.com/savedra1/clipse)/[cliphist](https://github.com/sentriz/cliphist)
 replacement with richer metadata and management tooling.
+
+**Status: early, version 0.0.1, no release yet.** Docs and a short tour:
+<https://btilford.github.io/clipborg/>.
+
+## Quick start
+
+```sh
+cargo install --locked --path .   # from a clone; see Install for prerequisites
+clipborg init                     # optional: detect agent CLIs, write a starter config
+clipborg daemon &                 # start capturing (use the systemd unit for real)
+clipborg list -q needle           # search what you copied
+clipborg tui                      # browse it
+```
+
+<br clear="right">
 
 ## Features
 
@@ -70,8 +88,8 @@ Prerequisites:
 - A C toolchain (`cc`) and `pkg-config`: SQLite (bundled), blake3, onig (via syntect) and
   ring (via ureq's TLS) compile C in their build scripts.
 - For the `clipborg-gui` popup in the same workspace, the development packages for
-  fontconfig, freetype, xkbcommon, wayland, xcb and GStreamer. `.gitlab-ci.yml` (`.rust-sys`)
-  lists the exact Debian package names. `cargo install --path .` builds only the
+  fontconfig, freetype, xkbcommon, wayland, xcb and GStreamer. The "System libraries" step in
+  [`.github/workflows/ci.yml`](.github/workflows/ci.yml) lists the exact Debian package names. `cargo install --path .` builds only the
   daemon/CLI/TUI and does not need them.
 
 From a clone:
@@ -651,6 +669,8 @@ more informative.
 
 ## Migrating from cliphist/clipse
 
+<img src="docs/paperclip.png" align="left" width="220" alt="Paper clip">
+
 clipborg is designed to run alongside cliphist/clipse during validation —
 none of them interfere with each other since they all read the same Wayland
 clipboard independently. Once you're satisfied clipborg is capturing
@@ -662,6 +682,8 @@ everything you need:
 3. Delete cliphist's database when you no longer want it. There is no importer: clipborg
    cannot backfill its history from cliphist or clipse, so history starts from the day the
    daemon first ran.
+
+<br clear="left">
 
 ## Contributing
 
