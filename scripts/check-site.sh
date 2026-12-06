@@ -105,6 +105,10 @@ for page, p in parsed.items():
             if u.fragment not in ids[target]:
                 errors.append(f"{rel}: no #{u.fragment} in {target.relative_to(root)}")
 
+for page in pages:
+    if "@REPO@" in page.read_text(encoding="utf-8"):
+        errors.append(f"{page.relative_to(root)}: unreplaced @REPO@ placeholder")
+
 for css in root.rglob("*.css"):
     if re.search(r"url\(\s*['\"]?(?:https?:)?//|@import", css.read_text(encoding="utf-8")):
         errors.append(f"{css.relative_to(root)}: loads from another host")

@@ -14,12 +14,12 @@
   <a href="./">Home</a>
   <a href="install.html">Install</a>
   <a href="usage.html" aria-current="page">Usage</a>
-  <a href="https://github.com/btilford/clipborg">GitHub</a>
+  <a href="@REPO@">GitHub</a>
 </div></nav>
 
 <main class="wrap">
 <h1 style="margin-top:2rem">Usage</h1>
-<p>A short tour. The <a href="https://github.com/btilford/clipborg#usage">README</a> is the reference, and
+<p>A short tour. The <a href="@REPO@#usage">README</a> is the reference, and
 <code>clipborg &lt;command&gt; --help</code> has every flag.</p>
 
 <h2 id="commands">Commands</h2>
@@ -53,8 +53,8 @@ clipborg llm 42 -p summarize --stdout</code></pre>
 <code>config.local.toml</code> beside it layers machine-local overrides, such as API keys, over it. Tables merge key by key,
 and arrays of tables (<code>[[actions]]</code>, <code>[[llm.prompts]]</code>, <code>[[llm.harnesses]]</code>) merge by <code>id</code>.
 Strings may use <code>${VAR}</code> and <code>${VAR:-default}</code>.</p>
-<p>Full detail: the README's <a href="https://github.com/btilford/clipborg#config">Config</a> section and
-<a href="https://github.com/btilford/clipborg/blob/master/examples/config.toml">examples/config.toml</a>.</p>
+<p>Full detail: the README's <a href="@REPO@#config">Config</a> section and
+<a href="@REPO@/blob/master/examples/config.toml">examples/config.toml</a>.</p>
 
 <h2 id="integrations">Integrations</h2>
 <ul>
@@ -62,12 +62,12 @@ Strings may use <code>${VAR}</code> and <code>${VAR:-default}</code>.</p>
   <li><b>Quickshell dialog:</b> a QML module over the daemon's socket, in <code>examples/quickshell/</code>.</li>
   <li><b>GPUI popup:</b> <code>clipborg-gui</code>, a keyboard-driven floating picker. Prototype, verified on Linux only.</li>
   <li><b>Neovim:</b> a <code>TextYankPost</code> hook that calls <code>clipborg insert</code> with file, filetype and line range.
-  <a href="https://github.com/btilford/clipborg#nvim-integration">Snippet in the README.</a></li>
+  <a href="@REPO@#nvim-integration">Snippet in the README.</a></li>
 </ul>
 <p>Coming from cliphist or clipse? They can run alongside clipborg while you validate it. There is no importer, so history
 starts the day the daemon first runs.</p>
 </main>
 
-<footer><div class="wrap">MIT licensed. <a href="https://github.com/btilford/clipborg">Source on GitHub</a>.</div></footer>
+<footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>
 </body>
 </html>

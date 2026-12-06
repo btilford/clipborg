@@ -115,7 +115,8 @@ Rules:
 no analytics. `scripts/stage-site.sh` copies `site/` plus the allowed images into `_site/`
 (gitignored); `.github/workflows/pages.yml` builds and checks it on every PR and deploys it
 only on `master` and only when the repository variable `PAGES_PUBLISH` is `'true'`. Preview
-locally:
+locally (site pages write `@REPO@` for the repo URL; `stage-site.sh` fills it from
+`GITHUB_REPOSITORY`, so an owner move needs no site edits):
 
 ```sh
 scripts/stage-site.sh && python3 -m http.server -d _site 8000

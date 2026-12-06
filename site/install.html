@@ -14,7 +14,7 @@
   <a href="./">Home</a>
   <a href="install.html" aria-current="page">Install</a>
   <a href="usage.html">Usage</a>
-  <a href="https://github.com/btilford/clipborg">GitHub</a>
+  <a href="@REPO@">GitHub</a>
 </div></nav>
 
 <main class="wrap">
@@ -37,12 +37,12 @@ it, entries are stored without app and title.</p>
   <li>A C toolchain and <code>pkg-config</code>. SQLite is bundled, but a few dependencies compile C.</li>
   <li>For the popup only (<code>clipborg-gui</code>): development packages for fontconfig, freetype,
   xkbcommon, wayland, xcb and GStreamer. The exact Debian package names are in the
-  <a href="https://github.com/btilford/clipborg/blob/master/.github/workflows/ci.yml">CI workflow</a>.
+  <a href="@REPO@/blob/master/.github/workflows/ci.yml">CI workflow</a>.
   The daemon, CLI and TUI do not need them.</li>
 </ul>
 
 <h2 id="build">Build and install</h2>
-<pre><code>git clone https://github.com/btilford/clipborg
+<pre><code>git clone @REPO@
 cd clipborg
 cargo install --locked --path .                      <span class="c"># daemon, CLI, TUI</span>
 cargo install --locked --path crates/clipborg-gui    <span class="c"># optional popup</span></code></pre>
@@ -57,18 +57,18 @@ systemctl --user daemon-reload
 systemctl --user enable --now clipborg.service</code></pre>
 <div class="note"><p>The unit is wanted by <code>graphical-session.target</code>, and not every session reaches it.
 Plain Hyprland or sway started from a TTY usually does not, so the daemon would silently not start at the next login.
-The <a href="https://github.com/btilford/clipborg#run-it-under-systemd-recommended">README</a> lists the two fixes.</p></div>
+The <a href="@REPO@#run-it-under-systemd-recommended">README</a> lists the two fixes.</p></div>
 
 <h2 id="config">Configuration</h2>
 <p>No config file is needed. <code>clipborg init</code> detects agent CLIs and API keys on your machine and writes a starter
-<code>~/.config/clipborg/config.toml</code>; <a href="https://github.com/btilford/clipborg/blob/master/examples/config.toml">examples/config.toml</a>
+<code>~/.config/clipborg/config.toml</code>; <a href="@REPO@/blob/master/examples/config.toml">examples/config.toml</a>
 documents every key. The daemon reads its config once at startup, so restart it after a change.</p>
 
 <h2 id="tmux">Inside tmux</h2>
 <p>The window title the compositor reports is tmux's <code>set-titles-string</code>, so every clip shares one title unless it names the session.
-See <a href="https://github.com/btilford/clipborg/blob/master/examples/tmux.conf">examples/tmux.conf</a>.</p>
+See <a href="@REPO@/blob/master/examples/tmux.conf">examples/tmux.conf</a>.</p>
 </main>
 
-<footer><div class="wrap">MIT licensed. <a href="https://github.com/btilford/clipborg">Source on GitHub</a>.</div></footer>
+<footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>
 </body>
 </html>
