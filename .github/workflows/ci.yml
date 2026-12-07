@@ -115,3 +115,17 @@ jobs:
       # Follows examples/macos/README.md: install, load the LaunchAgent, capture a clip.
       - name: macOS install guide
         run: ./scripts/smoke-macos-install.sh
+
+      # The release .app bundles from packaging/macos/bundle.sh (no --install): a release build
+      # of the workspace, then the icon, Info.plist and ad-hoc signature for each bundle.
+      - name: App bundles
+        run: |
+          ./packaging/macos/bundle.sh
+          for app in target/clipborg.app target/clipborg-gui.app; do
+            plutil -lint "$app/Contents/Info.plist"
+            codesign -v --deep --strict "$app"
+            test -s "$app/Contents/Resources/clipborg.icns"
+            exe=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+            test -x "$app/Contents/MacOS/$exe"
+            echo "ok: $app ($exe)"
+          done
