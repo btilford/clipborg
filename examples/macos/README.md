@@ -20,6 +20,10 @@ sed "s|@HOME@|$HOME|g" examples/macos/clipborg.daemon.plist > ~/Library/LaunchAg
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist
 ```
 
+Only one daemon can run. If another clipborg daemon is already running (a different LaunchAgent or
+`brew services`), the new one exits with "a clipborg daemon is already running" and launchd keeps
+restarting it; stop the other one first.
+
 Stop it with `launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist`.
 The daemon's log is `~/Library/Logs/clipborg.log`. To try it first, run `clipborg daemon` in
 a terminal.

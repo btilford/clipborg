@@ -31,6 +31,7 @@ cargo install --locked --path crates/clipborg-gui    <span class="c"># optional 
 <p>Install the <a href="@REPO@/blob/master/examples/macos/clipborg.daemon.plist">LaunchAgent</a> from the repository:</p>
 <pre><code>sed "s|@HOME@|$HOME|g" examples/macos/clipborg.daemon.plist &gt; ~/Library/LaunchAgents/clipborg.daemon.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist</code></pre>
+<p>Only one daemon can run. If another clipborg daemon is already running (a different LaunchAgent or <code>brew services</code>), the new one exits with "a clipborg daemon is already running" and launchd keeps restarting it; stop the other one first.</p>
 <p>Stop it with <code>launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist</code>.
 The log is <code>~/Library/Logs/clipborg.log</code>. To try it first, run <code>clipborg daemon</code> in a terminal.</p>
 
