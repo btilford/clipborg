@@ -9,7 +9,7 @@
 Clipboard history for Wayland and macOS: a daemon, CLI, TUI and popup. Every clip is stored
 in SQLite with the app and window it came from, a category, and full-text search.
 
-Docs: <https://btilford.github.io/clipborg/> · [A history of clipborg](https://btilford.github.io/clipborg/history.html), a comic
+Docs: <https://btilford.github.io/clipborg/> · [A history of clipborg](https://btilford.github.io/clipborg/history.html)
 
 ## Quick start
 
