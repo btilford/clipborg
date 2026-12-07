@@ -517,6 +517,9 @@ check_pattern "US phone number" '(^|[^0-9A-Za-z.])(\+?1[-. ]?)?(\([2-9][0-9]{2}\
 #   - `users.noreply.*` and `no-reply@` — these EXIST to be published. GitHub's
 #     ID+user@users.noreply.github.com and GitLab's private commit email are the
 #     correct thing to commit, so flagging them would fight the fix.
+#   - GitHub's own bot addresses, exactly support@ and noreply@github.com: Dependabot
+#     commits carry `Signed-off-by: dependabot[bot] <support@github.com>`. Those two
+#     addresses only — any other github.com address is still flagged.
 #   - attribution lines — SPDX-FileCopyrightText, `Author:`, `Maintainer:`,
 #     `Copyright`. Three vendored files carry their upstream authors' addresses
 #     that way, and stripping them would remove attribution from someone else's
@@ -524,7 +527,7 @@ check_pattern "US phone number" '(^|[^0-9A-Za-z.])(\+?1[-. ]?)?(\([2-9][0-9]{2}\
 #     rather than those file paths means a new vendored file is covered too, while
 #     a bare address anywhere still fails.
 check_pattern "email address" '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
-  'users\.noreply\.|no-?reply@|@a\.hole|SPDX-FileCopyrightText|[Mm]aintainer[[:space:]]*:|[Aa]uthor[[:space:]]*:|Copyright'
+  'users\.noreply\.|no-?reply@|@a\.hole|(^|[^A-Za-z0-9._%+-])(support|noreply)@github\.com([^A-Za-z0-9.-]|$)|SPDX-FileCopyrightText|[Mm]aintainer[[:space:]]*:|[Aa]uthor[[:space:]]*:|Copyright'
 
 # ---------------------------------------------------------------------------
 # 3. Local patterns
