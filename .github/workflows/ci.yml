@@ -111,3 +111,7 @@ jobs:
 
       - name: Capture smoke test
         run: ./scripts/smoke-macos.sh
+
+      # Follows examples/macos/README.md: install, load the LaunchAgent, capture a clip.
+      - name: macOS install guide
+        run: ./scripts/smoke-macos-install.sh
