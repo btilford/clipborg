@@ -2,8 +2,8 @@
 # build" but "is it safe to publish and safe to depend on" — and because they must keep running
 # on a schedule after the last commit, which a push-triggered build does not.
 #
-# DORMANT until the GitHub mirror exists, same as ci.yml. `mise run lint:secrets` and the
-# hk pre-commit hook are what actually gate this repo today.
+# Complements ci.yml. `mise run lint:secrets` and the hk pre-commit hook run the same scans
+# locally.
 name: security
 
 on:

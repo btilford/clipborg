@@ -1,7 +1,7 @@
 # Homebrew formula for clipborg: the daemon/CLI/TUI and the clipborg-gui popup, built from source.
 #
 # This file is the source of truth. A release copies it into the tap repository with `url` and
-# `sha256` set to that release's tarball; CI (`brew:formula` in .gitlab-ci.yml) installs it from
+# `sha256` set to that release's tarball; CI (the `brew:formula` job) installs it from
 # the commit under test instead, by rewriting both to a `git archive` of HEAD. The values below
 # are what a release overwrites, so they only have to have the right shape.
 #

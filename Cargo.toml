@@ -7,12 +7,12 @@ license = "MIT"
 readme = "README.md"
 keywords = ["clipboard", "wayland", "tui", "clipboard-manager"]
 categories = ["command-line-utilities"]
-# The public GitHub mirror. The canonical remote is a private host and must never appear
-# here: this URL is published in `cargo metadata` output and on crates.io.
+# The primary repository (GitHub). This URL is published in `cargo metadata` output and on
+# crates.io.
 repository = "https://github.com/btilford/clipborg"
 homepage = "https://github.com/btilford/clipborg"
 # MSRV: the oldest Rust that builds the whole workspace on every platform. macOS sets it:
-# gpui's platform crate needs 1.98 (1.97.1 fails with E0658). GitLab CI's Linux image is
+# gpui's platform crate needs 1.98 (1.97.1 fails with E0658). CI's Linux image is
 # pinned to this version, so a dependency bump that needs newer fails there first.
 rust-version = "1.98"
 
