@@ -109,6 +109,21 @@ for page in pages:
     if "@REPO@" in page.read_text(encoding="utf-8"):
         errors.append(f"{page.relative_to(root)}: unreplaced @REPO@ placeholder")
 
+# The comic reader loads its pages from comic/pages.json: every named image must exist.
+import json
+pj = root / "comic" / "pages.json"
+if pj.is_file():
+    for entry in json.loads(pj.read_text(encoding="utf-8")):
+        if not (root / "comic" / entry["src"]).is_file():
+            errors.append(f"comic/pages.json: missing comic/{entry['src']}")
+
+# The mascot is "the paper clip"; never the office assistant's name.
+banned = "clip" + "py"
+for f in root.rglob("*"):
+    if f.is_file() and f.suffix in (".html", ".css", ".js", ".json"):
+        if banned in f.read_text(encoding="utf-8").lower():
+            errors.append(f"{f.relative_to(root)}: contains a banned name")
+
 for css in root.rglob("*.css"):
     if re.search(r"url\(\s*['\"]?(?:https?:)?//|@import", css.read_text(encoding="utf-8")):
         errors.append(f"{css.relative_to(root)}: loads from another host")

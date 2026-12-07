@@ -75,7 +75,7 @@ MSRV is Rust 1.98 (`rust-version` in `Cargo.toml`); macOS needs it.
 
 ## Images
 
-Images are an allowlist: `assets/icons/**`, `docs/clipborg.png`, `docs/paperclip.png`, and
+Images are an allowlist: `assets/icons/**`, `docs/clipborg.png`, `docs/paperclip.png`, the eleven comic pages `site/comic/act[12]-pNN.jpg`, and
 `site/assets/**`. `scripts/check-images.sh` enforces it in CI. Never commit a screenshot of
 a real clipboard. To add an image, add it to the allowlist in that script.
 
