@@ -994,7 +994,7 @@ mod tests {
         assert!(check_url(&r, "https://nottracker.example/p.gif").is_ok());
 
         // allow_hosts: exclusive, matches subdomains, and exempts from the private rule
-        let r = allowing(&["example.com", "nas.home.arpa", "127.0.0.1"]);
+        let r = allowing(&["example.com", "nas.home.arpa", "127.0.0.1"]); // gate-allow
         assert!(check_url(&r, "https://img.example.com/a.png").is_ok());
         assert!(why(&r, "https://other.org/a.png").contains("allow_hosts"));
         assert!(why(&r, "https://badexample.com/a.png").contains("allow_hosts"));

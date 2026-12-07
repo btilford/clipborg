@@ -234,15 +234,23 @@ fi
 #
 # EXTRA_EXCLUDE is per-pattern, so a narrow exemption cannot silently weaken the
 # other checks — the shared list below applies to everything and stays small.
+#
+# SCRUB_RE (optional, a sed -E regex with \1 = left boundary and \3 = right boundary)
+# removes exempt VALUES before matching, so the exemption is per-token: a line that
+# holds an exempt value and a real one still fails. Applied twice so two exempt values
+# separated by a single character both go (the first match consumes the boundary).
 SHARED_EXCL='example|placeholder|<[a-z-]+>|0\.0\.0\.0|127\.0\.0\.1|/(Users|home)/(me|user|username|you|youruser)/|SERIAL|MODEL|VENDOR|Vendor Inc|555[-. ]?01[0-9]{2}'
 
 check_pattern() {
   label="$1"
   pattern="$2"
   extra="${3:-}"
+  scrub="${4:-}"
+  src="$content"
+  [ -n "$scrub" ] && src=$(printf '%s' "$content" | sed -E "s/$scrub/\\1\\3/g; s/$scrub/\\1\\3/g")
   # A line carrying "gate-allow" is opted out, as for the token and IP checks: one
   # visible per-line marker, never a path exemption.
-  hits=$(printf '%s' "$content" | grep -nE "$pattern" | grep -vE "$SHARED_EXCL" | grep -v 'gate-allow')
+  hits=$(printf '%s' "$src" | grep -nE "$pattern" | grep -vE "$SHARED_EXCL" | grep -v 'gate-allow')
   [ -n "$extra" ] && hits=$(printf '%s' "$hits" | grep -vE "$extra")
   hits=$(printf '%s' "$hits" | head -5)
   if [ -n "$hits" ]; then
@@ -410,7 +418,7 @@ check_ip() {
   fi
 }
 
-# check_tokens LABEL TOKEN_RE EXEMPT_RE [NORMALISE]
+# check_tokens LABEL TOKEN_RE EXEMPT_RE [NORMALISE] [KEEP]
 #
 # For checks where the same shape is sometimes fine, so a line-level exclusion would
 # let a real hit hide next to an exempt one (the same reason check_ip extracts every
@@ -418,6 +426,16 @@ check_ip() {
 # trimmed to its alphanumeric core and tested against EXEMPT_RE; the line is reported
 # if ANY token is not exempt. NORMALISE=mac folds case and "-" to ":" first, so one
 # exemption list covers both MAC spellings.
+#
+# TOKEN_RE carries its own boundary characters, and a match consumes them, so two tokens
+# one character apart would share a boundary and the second would be skipped (an exempt
+# value hiding a real one). Before extraction every character outside [A-Za-z0-9] and
+# KEEP (the characters that occur inside a token) is doubled, so each token keeps a
+# boundary of its own.
+#
+# SHARED_EXCL is deliberately NOT applied: it drops whole lines on words like "example"
+# or a <tag>, and a path under examples/, which would blanket-skip these checks.
+# Exemptions here are per value (EXEMPT_RE) or the per-line gate-allow marker.
 #
 # Only the text is scanned, never the <path>: prefix — a file NAMED like a hostname is
 # not a disclosure of one. A line carrying the token "gate-allow" is opted out, the
@@ -427,9 +445,10 @@ check_tokens() {
   token_re="$2"
   exempt_re="$3"
   norm="${4:-}"
+  keep="${5:--}"
   : > "$ip_tmp"
 
-  printf '%s\n' "$content" | grep -niE "$token_re" | grep -vE "$SHARED_EXCL" | while IFS= read -r record; do
+  printf '%s\n' "$content" | grep -niE "$token_re" | while IFS= read -r record; do
     if [ "$mode" = "--all" ]; then
       text=$(printf '%s' "$record" | sed -E 's/^[0-9]+:[^: ]*:[0-9]+://')
     else
@@ -438,7 +457,7 @@ check_tokens() {
     case "$text" in *gate-allow*) continue ;; esac
 
     bad=0
-    for tok in $(printf '%s' "$text" | grep -oiE "$token_re"); do
+    for tok in $(printf '%s' "$text" | sed -E "s/([^A-Za-z0-9$keep])/\\1\\1/g" | grep -oiE "$token_re"); do
       tok=$(printf '%s' "$tok" | sed -E 's/^[^0-9A-Za-z]+//; s/[^0-9A-Za-z]+$//')
       [ "$norm" = "mac" ] && tok=$(printf '%s' "$tok" | tr 'A-Z-' 'a-z:')
       printf '%s' "$tok" | grep -qiE "^($exempt_re)$" && continue
@@ -476,20 +495,20 @@ check_ip "IPv6 address" "$IPV6_RE" "$IPV6_TOKEN"
 # number (a hypervisor, NAS or firewall name with a numeric suffix). Case-insensitive; the digit run is the shape that
 # separates a machine name from the product name ("Proxmox VE", "UDM Pro").
 check_tokens "infrastructure hostname" \
-  '(^|[^A-Za-z0-9])(pmx|pve|proxmox|truenas|nas|esxi|unraid|opnsense|pfsense|udm)-?[0-9]{1,3}([^A-Za-z0-9]|$)' \
-  '^$'
+  '(^|[^A-Za-z0-9])(pmx|pve|proxmox|truenas|nas|esxi|unraid|opnsense|pfsense|udm)(-[0-9]{1,3}|[0-9]{2,3})([^A-Za-z0-9]|$)' \
+  '^$' '' '-'
 
 # Internal DNS suffixes on a hostname-shaped left side. The right edge must not
 # continue into a name (foo.internal.rs is a file), and a few left-hand words are
 # language/prose ("self.internal", "docs.internal") rather than hosts.
 check_tokens "internal DNS name" \
-  '(^|[^A-Za-z0-9_-])[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*\.(lan|internal|home\.arpa|localdomain|intranet|corp)(\.?([^A-Za-z0-9_.-]|$))' \
-  '(self|this|cls|super|docs?|api|config|cfg|ctx|state|opts|options|args|data|obj|inner|node|spec|meta)\.(lan|internal|corp|intranet)|(host|gateway|kubernetes)\.(docker|containers)\.internal|(localhost|mac)\.localdomain'
+  '(^|[^A-Za-z0-9_-])[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*\.(lan|internal|home\.arpa|localdomain|intranet|corp)(\.?([^A-Za-z0-9_.(\[-]|$))' \
+  '([A-Za-z0-9-]+\.)*example\.(lan|internal|corp|intranet|localdomain)|(self|this|cls|super|docs?|api|config|cfg|ctx|state|opts|options|args|data|obj|inner|node|spec|meta)\.(lan|internal|corp|intranet)|(host|gateway|kubernetes)\.(docker|containers)\.internal|(localhost|mac)\.localdomain' '' '._-'
 
 # MAC addresses, colon or dash separated. Documentation/broadcast values exempt.
 check_tokens "MAC address" \
   '(^|[^0-9A-Fa-f:-])([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}([^0-9A-Fa-f:-]|$)' \
-  '00:00:00:00:00:00|aa:bb:cc:dd:ee:ff|01:23:45:67:89:ab|ff:ff:ff:ff:ff:ff|11:22:33:44:55:66|12:34:56:78:9a:bc' mac
+  '00:00:00:00:00:00|aa:bb:cc:dd:ee:ff|01:23:45:67:89:ab|ff:ff:ff:ff:ff:ff|11:22:33:44:55:66|12:34:56:78:9a:bc' mac ':-'
 
 check_pattern "absolute home path" '/home/[a-z][a-z0-9_-]+/|/Users/[a-z][a-z0-9_-]+/'
 check_pattern "hardware serial in a monitor descriptor" 'desc:[^"]*[A-Z0-9]{6,}'
@@ -527,7 +546,8 @@ check_pattern "US phone number" '(^|[^0-9A-Za-z.])(\+?1[-. ]?)?(\([2-9][0-9]{2}\
 #     rather than those file paths means a new vendored file is covered too, while
 #     a bare address anywhere still fails.
 check_pattern "email address" '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
-  'users\.noreply\.|no-?reply@|@a\.hole|(^|[^A-Za-z0-9._%+-])(support|noreply)@github\.com([^A-Za-z0-9.-]|$)|SPDX-FileCopyrightText|[Mm]aintainer[[:space:]]*:|[Aa]uthor[[:space:]]*:|Copyright'
+  'users\.noreply\.|no-?reply@|@a\.hole|SPDX-FileCopyrightText|[Mm]aintainer[[:space:]]*:|[Aa]uthor[[:space:]]*:|Copyright' \
+  '(^|[^A-Za-z0-9._%+-])(support|noreply)@github\.com([^A-Za-z0-9.-]|$)'
 
 # ---------------------------------------------------------------------------
 # 3. Local patterns
