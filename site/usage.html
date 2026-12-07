@@ -49,7 +49,7 @@ clipborg delete --older-than 30d --yes
 clipborg llm 42 -p summarize --stdout</code></pre>
 
 <h2 id="config">Config</h2>
-<p>Two optional files. <code>~/.config/clipborg/config.toml</code> is the base (on macOS, <code>~/Library/Application Support/clipborg/config.toml</code> unless <code>XDG_CONFIG_HOME</code> is set).
+<p>Two optional files. <code>~/.config/clipborg/config.toml</code> is the base (on macOS, <code>~/Library/Application Support/clipborg/config.toml</code> is used if it exists, else this one).
 <code>config.local.toml</code> beside it layers machine-local overrides, such as API keys, over it. Tables merge key by key,
 and arrays of tables (<code>[[actions]]</code>, <code>[[llm.prompts]]</code>, <code>[[llm.harnesses]]</code>) merge by <code>id</code>.
 Strings may use <code>${VAR}</code> and <code>${VAR:-default}</code>.</p>

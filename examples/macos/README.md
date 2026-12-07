@@ -26,10 +26,10 @@ a terminal.
 
 ## Config location
 
-A LaunchAgent does not see your shell's environment, so on macOS the config is read from
-`~/Library/Application Support/clipborg/config.toml` (and `config.local.toml` beside it), not
-`~/.config/clipborg/`. To use `~/.config`, add `XDG_CONFIG_HOME` under an
-`EnvironmentVariables` key in the plist. `clipborg init --print` shows what it would write.
+On macOS clipborg reads `~/Library/Application Support/clipborg/config.toml`. If `XDG_CONFIG_HOME`
+is not set and only `~/.config/clipborg/config.toml` exists, it uses that one, so a config kept
+in `~/.config` works from the LaunchAgent too. `config.local.toml` is read beside whichever
+file is used.
 
 ## Permissions
 
