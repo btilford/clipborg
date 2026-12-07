@@ -24,6 +24,13 @@ Stop it with `launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.d
 The daemon's log is `~/Library/Logs/clipborg.log`. To try it first, run `clipborg daemon` in
 a terminal.
 
+## Config location
+
+A LaunchAgent does not see your shell's environment, so on macOS the config is read from
+`~/Library/Application Support/clipborg/config.toml` (and `config.local.toml` beside it), not
+`~/.config/clipborg/`. To use `~/.config`, add `XDG_CONFIG_HOME` under an
+`EnvironmentVariables` key in the plist. `clipborg init --print` shows what it would write.
+
 ## Permissions
 
 - **Accessibility** (System Settings → Privacy & Security → Accessibility) gives each entry

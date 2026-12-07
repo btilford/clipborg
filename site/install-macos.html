@@ -34,6 +34,11 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist<
 <p>Stop it with <code>launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist</code>.
 The log is <code>~/Library/Logs/clipborg.log</code>. To try it first, run <code>clipborg daemon</code> in a terminal.</p>
 
+<h2 id="config">Config location</h2>
+<p>A LaunchAgent does not see your shell's environment, so the config is read from
+<code>~/Library/Application Support/clipborg/config.toml</code>, not <code>~/.config/clipborg/</code>.
+To use <code>~/.config</code>, add <code>XDG_CONFIG_HOME</code> under an <code>EnvironmentVariables</code> key in the plist.</p>
+
 <h2 id="permissions">Permissions</h2>
 <ul>
   <li><b>Accessibility</b> (System Settings → Privacy &amp; Security → Accessibility) adds each entry's window title. Without it, entries carry the app only.</li>

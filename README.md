@@ -83,7 +83,7 @@ Both files are optional:
 
 | File | Purpose |
 |---|---|
-| `~/.config/clipborg/config.toml` | Base config. `$CLIPBORG_CONFIG` overrides the path. |
+| `~/.config/clipborg/config.toml` | Base config. `$CLIPBORG_CONFIG` overrides the path. On macOS the default is `~/Library/Application Support/clipborg/config.toml` unless `XDG_CONFIG_HOME` is set. |
 | `~/.config/clipborg/config.local.toml` | Machine-local overrides (API keys, paths), merged over the base. |
 
 Tables merge key by key. `[[actions]]`, `[[llm.prompts]]` and `[[llm.harnesses]]` merge by
