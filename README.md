@@ -1,4 +1,7 @@
 <!-- Logo slot: when docs/logo.svg exists, put it here, above the title. -->
+> **Pre-release (0.0.1).** clipborg is under construction: expect rough edges and changes
+> between commits. There is no tagged release yet.
+
 <img src="docs/clipborg.png" align="right" width="300" alt="Clipborg">
 
 # clipborg
@@ -6,7 +9,7 @@
 Clipboard history for Wayland and macOS: a daemon, CLI, TUI and popup. Every clip is stored
 in SQLite with the app and window it came from, a category, and full-text search.
 
-Version 0.0.1, no release yet. Docs: <https://btilford.github.io/clipborg/>
+Docs: <https://btilford.github.io/clipborg/>
 
 ## Quick start
 
@@ -22,44 +25,22 @@ clipborg tui                      # browse it
 
 ## Install
 
-| Platform | Status |
-|---|---|
-| Linux, Wayland with `wlr-data-control` (Hyprland, sway, river, …) | Supported |
-| macOS | Supported |
-| X11, Windows | Not implemented |
+| Platform | Status | Guide |
+|---|---|---|
+| Linux, Wayland with `wlr-data-control` (Hyprland, sway, river, …) | Supported | [examples/linux](examples/linux/README.md) |
+| macOS | Supported | [examples/macos](examples/macos/README.md) |
+| X11, Windows | Not implemented | |
 
-Prerequisites: Rust 1.98 or newer, a C toolchain and `pkg-config`. The popup
-(`clipborg-gui`) also needs development packages for fontconfig, freetype, xkbcommon,
-wayland, xcb and GStreamer; the Debian names are in the "System libraries" step of
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Needs Rust 1.98 or newer and a C toolchain. From a clone:
 
 ```sh
 cargo install --locked --path .                      # daemon, CLI, TUI
 cargo install --locked --path crates/clipborg-gui    # optional popup
 ```
 
-With [mise](https://mise.jdx.dev), `mise run install` does both and restarts the daemon.
-
-**Linux, systemd user unit** (recommended):
-
-```sh
-mkdir -p ~/.config/systemd/user
-cp packaging/linux/clipborg.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now clipborg.service
-```
-
-The unit needs `WAYLAND_DISPLAY` in the systemd user environment and starts with
-`graphical-session.target`. If `systemctl --user is-active graphical-session.target` says
-`inactive` in your session, start the unit from your compositor's autostart instead
-(sway: `exec systemctl --user start clipborg.service`; Hyprland:
-`exec-once = systemctl --user start clipborg.service`). Restart after a config change with
-`systemctl --user restart clipborg.service`, or run `scripts/restart-daemon.sh` inside your
-Wayland session.
-
-**macOS:** run `clipborg daemon` at login. Window titles need the Accessibility permission.
-
-Inside tmux, see [examples/tmux.conf](examples/tmux.conf) for per-session window titles.
+The guides cover the popup's extra packages and running the daemon at login (a systemd user
+unit on Linux, a LaunchAgent on macOS). With [mise](https://mise.jdx.dev), `mise run install`
+builds both and restarts the daemon.
 
 ## Usage
 
@@ -102,7 +83,7 @@ Both files are optional:
 
 | File | Purpose |
 |---|---|
-| `~/.config/clipborg/config.toml` | Base config. `$CLIPBORG_CONFIG` overrides the path. |
+| `~/.config/clipborg/config.toml` | Base config. `$CLIPBORG_CONFIG` overrides the path. On macOS, `~/Library/Application Support/clipborg/config.toml` is used when it exists; with `XDG_CONFIG_HOME` unset, `~/.config/clipborg/config.toml` is used if that is the only one. |
 | `~/.config/clipborg/config.local.toml` | Machine-local overrides (API keys, paths), merged over the base. |
 
 Tables merge key by key. `[[actions]]`, `[[llm.prompts]]` and `[[llm.harnesses]]` merge by
@@ -140,6 +121,13 @@ unencrypted and readable only by you. Nothing leaves the machine unless you enab
 ## nvim integration
 
 <img src="docs/paperclip.png" align="left" width="220" alt="Paper clip">
+
+This adds one autocmd to your nvim config. On every yank into the unnamed, `+` or `*`
+register, it sends the yanked text to `clipborg insert`, along with the file path, filetype,
+line range and register. The entry is stored with source `nvim`, so you can search by where
+in your code it came from. Deletes and other registers are ignored. If your clipboard also
+captures the yank, the two merge into one entry that keeps the nvim details. clipborg never
+reads nvim's registers itself.
 
 Needs nvim 0.10 or newer. Add to your config:
 

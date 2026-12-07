@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Install clipborg</title>
-<meta name="description" content="Build clipborg from source and run the daemon under systemd.">
+<meta name="description" content="Build clipborg from source; guides for Linux and macOS.">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="stylesheet" href="assets/style.css">
 </head>
@@ -21,47 +21,23 @@
 <h1 style="margin-top:2rem">Install</h1>
 <p>Build from a clone with Cargo.</p>
 
-<h2 id="platforms">Platforms</h2>
+<h2 id="platforms">Pick your platform</h2>
 <table>
-  <tr><th>Platform</th><th>State</th></tr>
-  <tr><td>Linux, Wayland (Hyprland, sway, river, any compositor with <code>wlr-data-control</code>)</td><td>Supported</td></tr>
-  <tr><td>macOS</td><td>Supported</td></tr>
-  <tr><td>X11, Windows</td><td>Not implemented</td></tr>
+  <tr><th>Platform</th><th>State</th><th>Guide</th></tr>
+  <tr><td>Linux, Wayland (Hyprland, sway, river, any compositor with <code>wlr-data-control</code>)</td><td>Supported</td><td><a href="install-linux.html">Linux guide</a></td></tr>
+  <tr><td>macOS</td><td>Supported</td><td><a href="install-macos.html">macOS guide</a></td></tr>
+  <tr><td>X11, Windows</td><td>Not implemented</td><td></td></tr>
 </table>
 
-<h2 id="prerequisites">Prerequisites</h2>
-<ul>
-  <li>Rust 1.98 or newer.</li>
-  <li>A C toolchain and <code>pkg-config</code>.</li>
-  <li>For the popup only (<code>clipborg-gui</code>): development packages for fontconfig, freetype,
-  xkbcommon, wayland, xcb and GStreamer. Debian package names are in the
-  <a href="@REPO@/blob/master/.github/workflows/ci.yml">CI workflow</a>.
-  </li>
-</ul>
-
-<h2 id="build">Build and install</h2>
-<pre><code>git clone @REPO@
-cd clipborg
-cargo install --locked --path .                      <span class="c"># daemon, CLI, TUI</span>
+<h2 id="build">Build</h2>
+<p>Needs Rust 1.98 or newer and a C toolchain. From a clone of <a href="@REPO@">the repository</a>:</p>
+<pre><code>cargo install --locked --path .                      <span class="c"># daemon, CLI, TUI</span>
 cargo install --locked --path crates/clipborg-gui    <span class="c"># optional popup</span></code></pre>
-<p>With <a href="https://mise.jdx.dev">mise</a>, <code>mise run install</code> does both and restarts the daemon.</p>
-
-<h2 id="systemd">Run the daemon under systemd</h2>
-<p>Linux user unit, <code>packaging/linux/clipborg.service</code>:</p>
-<pre><code>mkdir -p ~/.config/systemd/user
-cp packaging/linux/clipborg.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now clipborg.service</code></pre>
-<p>If <code>systemctl --user is-active graphical-session.target</code> says <code>inactive</code> in your session,
-start the unit from your compositor's autostart instead (sway: <code>exec systemctl --user start clipborg.service</code>;
-Hyprland: <code>exec-once = systemctl --user start clipborg.service</code>).</p>
-<p><b>macOS:</b> run <code>clipborg daemon</code> at login. Window titles need the Accessibility permission.</p>
+<p>Then follow the guide for your platform to run the daemon at login.</p>
 
 <h2 id="config">Configuration</h2>
 <p>No config file is needed. <code>clipborg init</code> writes a starter <code>~/.config/clipborg/config.toml</code>; <a href="@REPO@/blob/master/examples/config.toml">examples/config.toml</a> lists every key. Restart the daemon after a change.</p>
 
-<h2 id="tmux">tmux</h2>
-<p>See <a href="@REPO@/blob/master/examples/tmux.conf">examples/tmux.conf</a> for per-session window titles.</p>
 </main>
 
 <footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>

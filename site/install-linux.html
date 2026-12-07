@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install clipborg on Linux</title>
+<meta name="description" content="Build clipborg and run the daemon on Linux with systemd.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="./"><img src="assets/favicon.png" alt="" width="28" height="28">clipborg</a>
+  <a href="./">Home</a>
+  <a href="install.html" aria-current="page">Install</a>
+  <a href="usage.html">Usage</a>
+  <a href="@REPO@">GitHub</a>
+</div></nav>
+
+<main class="wrap">
+<h1 style="margin-top:2rem">Install on Linux</h1>
+<p>Needs a Wayland compositor with <code>wlr-data-control</code> (Hyprland, sway, river, …).
+The same steps are in <a href="@REPO@/blob/master/examples/linux/README.md">examples/linux</a>.</p>
+
+<h2 id="build">Build</h2>
+<p>Rust 1.98 or newer, a C toolchain and <code>pkg-config</code>. The popup (<code>clipborg-gui</code>) also needs development
+packages for fontconfig, freetype, xkbcommon, wayland, xcb and GStreamer; Debian names are in the
+<a href="@REPO@/blob/master/.github/workflows/ci.yml">CI workflow</a>.</p>
+<pre><code>cargo install --locked --path .                      <span class="c"># daemon, CLI, TUI</span>
+cargo install --locked --path crates/clipborg-gui    <span class="c"># optional popup</span></code></pre>
+
+<h2 id="daemon">Run the daemon</h2>
+<pre><code>mkdir -p ~/.config/systemd/user
+cp packaging/linux/clipborg.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now clipborg.service</code></pre>
+<p>The unit needs <code>WAYLAND_DISPLAY</code> in the systemd user environment. If your compositor doesn't export it, add this to its config:</p>
+<pre><code>exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP</code></pre>
+<p>If <code>systemctl --user is-active graphical-session.target</code> says <code>inactive</code> in your session, start the unit from autostart instead:</p>
+<pre><code><span class="c"># sway</span>
+exec systemctl --user start clipborg.service
+<span class="c"># Hyprland</span>
+exec-once = systemctl --user start clipborg.service</code></pre>
+<p>Restart after a config change with <code>systemctl --user restart clipborg.service</code>.</p>
+
+<h2 id="try">Try it</h2>
+<pre><code>clipborg init     <span class="c"># optional: starter config</span>
+clipborg list
+clipborg tui</code></pre>
+<p>Bind <code>clipborg-gui</code> to a key in your compositor, or use the tmux popup in
+<a href="@REPO@/blob/master/examples/tmux.conf">examples/tmux.conf</a>.</p>
+<p><a href="install.html">&larr; Install</a> · <a href="usage.html">Usage</a></p>
+</main>
+
+<footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>
+</body>
+</html>

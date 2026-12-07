@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install clipborg on macOS</title>
+<meta name="description" content="Build clipborg and run the daemon on macOS with a LaunchAgent.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="./"><img src="assets/favicon.png" alt="" width="28" height="28">clipborg</a>
+  <a href="./">Home</a>
+  <a href="install.html" aria-current="page">Install</a>
+  <a href="usage.html">Usage</a>
+  <a href="@REPO@">GitHub</a>
+</div></nav>
+
+<main class="wrap">
+<h1 style="margin-top:2rem">Install on macOS</h1>
+<p>The same steps are in <a href="@REPO@/blob/master/examples/macos/README.md">examples/macos</a>.</p>
+
+<h2 id="build">Build</h2>
+<p>Xcode command line tools, Rust 1.98 or newer, and GStreamer for the popup.</p>
+<pre><code>brew install gstreamer gst-plugins-base gst-plugins-good pkgconf
+cargo install --locked --path .                      <span class="c"># daemon, CLI, TUI</span>
+cargo install --locked --path crates/clipborg-gui    <span class="c"># optional popup</span></code></pre>
+
+<h2 id="daemon">Run the daemon at login</h2>
+<p>Install the <a href="@REPO@/blob/master/examples/macos/clipborg.daemon.plist">LaunchAgent</a> from the repository:</p>
+<pre><code>sed "s|@HOME@|$HOME|g" examples/macos/clipborg.daemon.plist &gt; ~/Library/LaunchAgents/clipborg.daemon.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist</code></pre>
+<p>Only one daemon can run. If another clipborg daemon is already running (a different LaunchAgent or <code>brew services</code>), the new one exits with "a clipborg daemon is already running" and launchd keeps restarting it; stop the other one first.</p>
+<p>Stop it with <code>launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/clipborg.daemon.plist</code>.
+The log is <code>~/Library/Logs/clipborg.log</code>. To try it first, run <code>clipborg daemon</code> in a terminal.</p>
+
+<h2 id="config">Config location</h2>
+<p>clipborg reads <code>~/Library/Application Support/clipborg/config.toml</code>. If <code>XDG_CONFIG_HOME</code> is not set and only
+<code>~/.config/clipborg/config.toml</code> exists, it uses that one, so a config in <code>~/.config</code> works from the LaunchAgent too.
+<code>config.local.toml</code> is read beside whichever file is used.</p>
+
+<h2 id="permissions">Permissions</h2>
+<ul>
+  <li><b>Accessibility</b> (System Settings → Privacy &amp; Security → Accessibility) adds each entry's window title. Without it, entries carry the app only.</li>
+  <li><b>Paste from Other Apps</b> (macOS 15): allow it if macOS asks.</li>
+</ul>
+<p>macOS may ask again after you reinstall.</p>
+
+<h2 id="apps">App bundles</h2>
+<p>To get <code>clipborg</code> and <code>clipborg-gui</code> as apps with the clipborg icon, in Finder, Launchpad and Spotlight:</p>
+<pre><code>./packaging/macos/bundle.sh --install
+open -a clipborg-gui    <span class="c"># the popup; bind this to a hotkey</span></code></pre>
+<p>Grant Accessibility and "Paste from Other Apps" to <code>clipborg.app</code>, the daemon bundle. To run the daemon from it at login,
+point the LaunchAgent at <code>/Applications/clipborg.app/Contents/MacOS/clipborg-daemon</code>.</p>
+
+<h2 id="try">Try it</h2>
+<pre><code>clipborg init     <span class="c"># optional: starter config</span>
+clipborg list
+clipborg tui</code></pre>
+<p>Bind <code>clipborg-gui</code> to a hotkey in your launcher to open the popup.</p>
+<p><a href="install.html">&larr; Install</a> · <a href="usage.html">Usage</a></p>
+</main>
+
+<footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>
+</body>
+</html>

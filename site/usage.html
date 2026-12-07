@@ -49,7 +49,7 @@ clipborg delete --older-than 30d --yes
 clipborg llm 42 -p summarize --stdout</code></pre>
 
 <h2 id="config">Config</h2>
-<p>Two optional files. <code>~/.config/clipborg/config.toml</code> is the base.
+<p>Two optional files. <code>~/.config/clipborg/config.toml</code> is the base (on macOS, <code>~/Library/Application Support/clipborg/config.toml</code> is used if it exists, else this one).
 <code>config.local.toml</code> beside it layers machine-local overrides, such as API keys, over it. Tables merge key by key,
 and arrays of tables (<code>[[actions]]</code>, <code>[[llm.prompts]]</code>, <code>[[llm.harnesses]]</code>) merge by <code>id</code>.
 Strings may use <code>${VAR}</code> and <code>${VAR:-default}</code>.</p>
@@ -61,8 +61,10 @@ Strings may use <code>${VAR}</code> and <code>${VAR:-default}</code>.</p>
   <li><b>tmux popup:</b> <code>bind-key v display-popup -E -w 80% -h 75% "clipborg tui"</code></li>
   <li><b>Quickshell dialog:</b> a QML module over the daemon's socket, in <code>examples/quickshell/</code>.</li>
   <li><b>GPUI popup:</b> <code>clipborg-gui</code>, a keyboard-driven floating picker. Prototype.</li>
-  <li><b>Neovim:</b> a <code>TextYankPost</code> hook that calls <code>clipborg insert</code> with file, filetype and line range.
-  <a href="@REPO@#nvim-integration">Snippet in the README.</a></li>
+  <li><b>Neovim:</b> one autocmd in your nvim config. On every yank into the unnamed, <code>+</code> or <code>*</code> register it sends the text to
+  <code>clipborg insert</code> with the file path, filetype, line range and register, stored with source <code>nvim</code>.
+  Deletes and other registers are ignored. If your clipboard also captures the yank, the two merge into one entry that keeps the nvim details.
+  clipborg never reads nvim's registers itself. <a href="@REPO@#nvim-integration">Snippet in the README.</a></li>
 </ul>
 </main>
 
