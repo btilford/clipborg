@@ -139,7 +139,7 @@ skip_secrets = true
 [remote]
 preview_images = "off"       # Markdown / <img> images in a text clip's preview
 allow_hosts = []             # non-empty = ONLY these hosts (and subdomains); also exempts them
-                             # from the private-address rule, e.g. ["nas.home.arpa"]
+                             # from the private-address rule, e.g. ["nas.example.lan"]
 deny_hosts = []              # never these (and subdomains); wins over allow_hosts
 timeout_secs = 5             # per URL, redirects included
 max_bytes = 8388608          # largest body one URL may return (8 MiB)

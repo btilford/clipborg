@@ -6,6 +6,7 @@
 #   mise run install    cargo install clipborg + clipborg-gui, then restart them
 #   mise run hooks      install the hk git hooks into this clone (fallback only)
 #   mise run lint:secrets   scan TRACKED content for secrets, same as CI
+#   mise run lint:private   scan TRACKED content for private shapes (IPs, hosts, paths), same as CI
 
 [tools]
 # betterleaks — gitleaks successor, same author, MIT. Reads .betterleaks.toml,
@@ -81,6 +82,10 @@ git archive HEAD | tar -x -C "$tmp"
 cp .betterleaks.toml "$tmp/.betterleaks.toml"
 betterleaks dir "$tmp" -c "$tmp/.betterleaks.toml" --no-banner --redact
 '''
+
+[tasks."lint:private"]
+description = "Fail if tracked content carries a machine-local value or private pattern"
+run = "scripts/no-local-values.sh --check-pin && scripts/no-local-values.sh --all"
 
 [tasks."lint:history"]
 description = "betterleaks over the FULL git history of every PUSHABLE ref"

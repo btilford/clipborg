@@ -2682,9 +2682,9 @@ mod tests {
             "http://LOCALHOST/v1",
             "http://localhost./v1",
             "http://127.0.0.1:8080/v1",
-            "http://127.3.4.5/v1",
+            "http://127.3.4.5/v1", // ip-gate-allow
             "http://[::1]:11434/v1",
-            "http://[::ffff:127.0.0.1]/v1",
+            "http://[::ffff:127.0.0.1]/v1", // ip-gate-allow
             "http://user@localhost:1234/v1",
             "localhost:11434",
         ] {
@@ -2693,8 +2693,8 @@ mod tests {
         for url in [
             "https://api.anthropic.com",
             "https://api.openai.com/v1",
-            "http://192.168.1.1:11434/v1",
-            "http://10.0.0.1/v1",
+            "http://192.168.1.1:11434/v1", // ip-gate-allow
+            "http://10.0.0.1/v1",          // ip-gate-allow
             "http://[::2]/v1",
             "http://localhost.example.com/v1",
             "http://localhost@example.com/v1",

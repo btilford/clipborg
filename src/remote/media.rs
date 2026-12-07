@@ -660,7 +660,7 @@ case "$f" in *"height<=360]"*) printf '\000\000\000\040ftypisom' > "$(dirname "$
         assert_eq!(r.items[0].path, None);
         let elsewhere = Remote {
             media_delivery: MediaDelivery::Stream,
-            ..fake(&dir, "echo http://10.0.0.1/stream.mp4")
+            ..fake(&dir, "echo http://10.0.0.1/stream.mp4") // ip-gate-allow
         };
         let r = fetch_media(&elsewhere, &cache, 1, "http://127.0.0.1:9/page");
         assert!(
@@ -688,7 +688,7 @@ case "$f" in *"height<=360]"*) printf '\000\000\000\040ftypisom' > "$(dirname "$
             media_delivery: MediaDelivery::Stream,
             ..fake(
                 &dir,
-                "echo http://127.0.0.1:9/v.mp4; echo http://10.0.0.1/a.m4a",
+                "echo http://127.0.0.1:9/v.mp4; echo http://10.0.0.1/a.m4a", // ip-gate-allow
             )
         };
         assert!(

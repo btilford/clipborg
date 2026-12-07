@@ -1039,7 +1039,7 @@ mod tests {
             Path::new("/t/shot.png"),
             Path::new("/t/profile"),
             (1280, 800),
-            Some(("example.com", "93.184.215.14".parse().unwrap())),
+            Some(("example.com", "93.184.215.14".parse().unwrap())), // ip-gate-allow
         );
         let s: Vec<String> = argv
             .iter()
@@ -1049,7 +1049,7 @@ mod tests {
         assert!(s.contains(&"--user-data-dir=/t/profile".to_string()));
         assert!(s.contains(&"--window-size=1280,800".to_string()));
         assert!(s.contains(&"--screenshot=/t/shot.png".to_string()));
-        assert!(s.contains(&"--host-resolver-rules=MAP example.com 93.184.215.14".to_string()));
+        assert!(s.contains(&"--host-resolver-rules=MAP example.com 93.184.215.14".to_string())); // ip-gate-allow
         assert!(!s.iter().any(|a| a.contains("no-sandbox")));
         assert_eq!(&s[s.len() - 2..], ["--", url]);
 
@@ -1081,7 +1081,7 @@ mod tests {
     fn custom_templates_are_pinned_and_substitute_inside_arguments() {
         let custom = Remote {
             screenshot_args: vec![
-                "--host-resolver-rules=MAP * 10.0.0.1".into(),
+                "--host-resolver-rules=MAP * 10.0.0.1".into(), // ip-gate-allow
                 "--app={url}".into(),
                 "--shot={out}:{width}x{height}:{profile}".into(),
             ],
@@ -1093,7 +1093,7 @@ mod tests {
             Path::new("/o.png"),
             Path::new("/p"),
             (1366, 900),
-            Some(("example.com", "93.184.215.14".parse().unwrap())),
+            Some(("example.com", "93.184.215.14".parse().unwrap())), // ip-gate-allow
         );
         let s: Vec<String> = argv
             .iter()
@@ -1102,7 +1102,7 @@ mod tests {
         assert_eq!(
             s,
             [
-                "--host-resolver-rules=MAP example.com 93.184.215.14",
+                "--host-resolver-rules=MAP example.com 93.184.215.14", // ip-gate-allow
                 "--app=https://example.com/{out}",
                 "--shot=/o.png:1366x900:/p",
             ]

@@ -27,7 +27,7 @@ published. Read "Gates" before your first commit.
 | `crates/clipborg-gui/` | GPUI popup; talks to the daemon only over the socket, never opens the DB |
 | `examples/` | `config.toml` (exhaustive, test-enforced), `config.local.toml`, `tmux.conf`, the Quickshell QML module |
 | `packaging/` | systemd user unit, Homebrew formula, macOS `.app` bundle script |
-| `scripts/` | Gates and helpers (`check-images.sh`, `check-private-strings.pl`, `check-macos.sh`, `stage-site.sh`, `check-site.sh`) |
+| `scripts/` | Gates and helpers (`check-images.sh`, `no-local-values.sh`, `check-macos.sh`, `stage-site.sh`, `check-site.sh`) |
 | `docs/` | README illustrations only (`clipborg.png`, `paperclip.png`) |
 | `site/` | Hand-written static site, published to GitHub Pages. No build step |
 | `assets/icons/` | App icon variants |
@@ -84,8 +84,21 @@ a real clipboard. To add an image, add it to the allowlist in that script.
 1. **betterleaks** (`.betterleaks.toml`): credentials. `mise run lint:secrets`,
    `mise run lint:history`. The pre-commit hook runs it on staged changes and the
    commit-msg hook on the message.
-2. **`perl scripts/check-private-strings.pl`**: private hostnames, private IPv4 ranges,
-   home-directory paths and a personal mail provider, in the tree and in commit messages.
+2. **`scripts/no-local-values.sh`** (`mise run lint:private`): generic private-content
+   shapes (IP addresses, infrastructure hostnames, internal DNS names, MAC addresses,
+   home-directory paths, emails, phone numbers) in the tree (`--all`), the staged diff
+   (pre-commit) and commit messages (`--message`). The script is a byte-identical vendored
+   copy of a canonical one: never edit it here; `--check-pin` (run in CI) compares it to
+   `scripts/no-local-values.sha256`. To update it, re-copy the canonical script and
+   refresh the `.sha256` pin together; never hand-edit either. Optional
+   `.no-local-values.exclude` lists literal paths to skip. Values and patterns that are
+   private by identity live in untracked local files and are only checked on a dev box.
+   CI runs `--range BASE [HEAD]`, which gates every commit message in the range plus the
+   PR title and body (env `GATE_TITLE` / `GATE_BODY`) and prints only commit SHAs.
+   The per-line marker `gate-allow` is a documented exception to "fix the content": it
+   applies to one line, suppresses the shape checks only, and is never for a local value.
+   Prefer an exempt documentation value; keep a marker out of rustdoc and any
+   user-visible string.
 3. **`scripts/check-images.sh`**: the image allowlist above.
 4. **`scripts/check-site.sh`**: the staged site has no broken local links and no external
    hosts or trackers.

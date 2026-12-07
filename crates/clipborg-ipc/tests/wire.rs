@@ -308,7 +308,7 @@ fn fetch_request() {
 fn fetch_response() {
     let r: FetchResp = serde_json::from_value(json!({"items": [
         {"url": "https://h/a.png", "path": "/data/images/remote/4/ab.png"},
-        {"url": "http://10.0.0.1/b.png", "refused": "private address"},
+        {"url": "http://10.0.0.1/b.png", "refused": "private address"}, // ip-gate-allow
         {"url": "https://h/c.png", "refused": "timed out", "from_the_future": 1}
     ]}))
     .unwrap();
@@ -316,7 +316,7 @@ fn fetch_response() {
         r.path_for("https://h/a.png"),
         Some("/data/images/remote/4/ab.png")
     );
-    assert_eq!(r.path_for("http://10.0.0.1/b.png"), None);
+    assert_eq!(r.path_for("http://10.0.0.1/b.png"), None); // ip-gate-allow
     assert_eq!(r.items[1].refused.as_deref(), Some("private address"));
     assert_eq!(
         serde_json::to_value(&r.items[0]).unwrap(),

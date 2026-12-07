@@ -13,6 +13,7 @@ on:
   push:
     branches: [master]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 # Least privilege, declared once at the top so no job inherits the default write token.
 # Anything that needs more must ask for it in its own job block.
@@ -33,6 +34,34 @@ env:
   HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
 jobs:
+  private-content:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the commit range below resolves.
+          fetch-depth: 0
+          persist-credentials: false
+      # The script is a vendored, byte-identical copy of a canonical one; fail on drift.
+      - run: sh scripts/no-local-values.sh --check-pin
+      # --all is tree mode: it prints file:line of a hit and withholds the content,
+      # because job logs on a public repo are a published surface. The untracked
+      # local denylists (local.env, scrub.patterns) do not exist here, so this job
+      # enforces generic shapes only; the identity denylist runs in the local hooks.
+      - run: sh scripts/no-local-values.sh --all
+      # Commit messages and the PR title/body are published like files, and a squash merge
+      # on GitHub runs no commit-msg hook. --range gates every commit message in the range
+      # plus GATE_TITLE / GATE_BODY and prints only commit SHAs. Values come in through
+      # env, never expanded inside the script text, so a PR title cannot inject shell.
+      - name: commit messages and PR title
+        env:
+          GATE_TITLE: ${{ github.event.pull_request.title }}
+          GATE_BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: sh scripts/no-local-values.sh --range "$BASE" "$HEAD"
+
   linux:
     runs-on: ubuntu-latest
     # The runner default is 6 h, which one hung step would burn in full (macOS minutes are the

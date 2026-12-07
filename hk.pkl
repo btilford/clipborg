@@ -20,6 +20,14 @@ hooks {
         types = List("text")
         check = "betterleaks dir -c .betterleaks.toml --no-banner --redact {{files}}"
       }
+      // Reads `git diff --cached` itself. Home paths, IPs, hostnames, MACs, emails,
+      // phone numbers; plus local.env values and scrub.patterns where present.
+      ["no-local-values"] {
+        check = "scripts/no-local-values.sh"
+      }
+      ["no-local-values-pin"] {
+        check = "scripts/no-local-values.sh --check-pin"
+      }
       ["clippy"] {
         glob = List("*.rs")
         // No `-D warnings`: the tree carries 8 pre-existing clippy warnings, so
@@ -37,6 +45,9 @@ hooks {
       ["betterleaks"] {
         check = "betterleaks dir -c .betterleaks.toml --no-banner --redact {{commit_msg_file}}"
       }
+      ["no-local-values"] {
+        check = "scripts/no-local-values.sh --message {{commit_msg_file}}"
+      }
     }
   }
 
@@ -45,6 +56,12 @@ hooks {
       ["betterleaks"] {
         types = List("text")
         check = "betterleaks dir -c .betterleaks.toml --no-banner --redact {{files}}"
+      }
+      ["no-local-values"] {
+        check = "scripts/no-local-values.sh --all"
+      }
+      ["no-local-values-pin"] {
+        check = "scripts/no-local-values.sh --check-pin"
       }
     }
   }
