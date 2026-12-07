@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The popup's app bundle: gives clipborg-gui a name and an icon the OS can show (Spotlight,
+  launchers, Activity Monitor, System Settings), and something `open -a clipborg-gui` can start.
+
+  LSUIElement keeps it a picker: no dock icon, no menu bar, no app-switcher entry.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.clipborg.gui</string>
+    <key>CFBundleName</key>
+    <string>clipborg-gui</string>
+    <key>CFBundleDisplayName</key>
+    <string>clipborg</string>
+    <key>CFBundleExecutable</key>
+    <string>clipborg-gui</string>
+    <key>CFBundleIconFile</key>
+    <string>clipborg</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.1</string>
+    <key>CFBundleVersion</key>
+    <string>0.0.1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>

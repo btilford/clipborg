@@ -44,6 +44,20 @@ file is used.
 
 The grant is tied to the binary, so macOS may ask again after you reinstall.
 
+## App bundles (icon, Applications)
+
+To get `clipborg` and `clipborg-gui` as apps with the clipborg icon, in Finder, Launchpad and
+Spotlight, build and install the bundles:
+
+```sh
+./packaging/macos/bundle.sh --install
+open -a clipborg-gui          # the popup; bind this to a hotkey in your launcher
+```
+
+The daemon bundle (`clipborg.app`) is the one to grant Accessibility and "Paste from Other Apps"
+to, because macOS ties those grants to a bundle. To run the daemon from it at login, point the
+LaunchAgent at `/Applications/clipborg.app/Contents/MacOS/clipborg-daemon`.
+
 ## Try it
 
 ```sh

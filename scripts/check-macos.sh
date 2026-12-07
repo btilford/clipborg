@@ -1,9 +1,8 @@
 #!/bin/sh
 # Typecheck the macOS build from Linux.
 #
-# The macOS backend is written and compiler-verified on Linux;
-# the Mac is reserved for the questions a compiler can't answer. This is what keeps that honest:
-# a stray `use` in ipc.rs or a wrong AppKit signature fails here, not on a borrowed laptop.
+# Fast feedback for the macOS backend without a Mac: a stray `use` in ipc.rs or a wrong AppKit
+# signature fails here. CI builds and tests it on a real Mac runner.
 #
 # Why it isn't just `cargo check --target aarch64-apple-darwin`: four dependencies build C in a
 # build script (libsqlite3-sys, blake3, onig_sys, and ring via ureq's TLS), and the system cc

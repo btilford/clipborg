@@ -105,7 +105,7 @@ jobs:
       # encoder/decoder and webm muxer (gst-plugins-good) are for its decode test.
       - run: brew install gstreamer gst-plugins-base gst-plugins-good pkgconf
       - run: gst-inspect-1.0 vp8enc webmmux vp8dec
-      # The first time this crate has ever been compiled *and linked* for macOS.
+      # Build and link the workspace for macOS.
       - run: cargo build
       - run: cargo test
 

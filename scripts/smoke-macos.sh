@@ -1,5 +1,5 @@
 #!/bin/sh
-# Does the macOS backend actually capture a clip? Nobody knows yet. This finds out.
+# Does the macOS backend capture a clip? Copies a marker with pbcopy and checks it lands.
 #
 # Meant for a GitHub macOS runner (see .github/workflows/ci.yml), but it runs on any Mac. It is
 # the Linux smoke test we already do by hand — start a daemon on a scratch db, copy something,

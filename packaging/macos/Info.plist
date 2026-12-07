@@ -20,6 +20,8 @@
     <string>clipborg</string>
     <key>CFBundleExecutable</key>
     <string>clipborg-daemon</string>
+    <key>CFBundleIconFile</key>
+    <string>clipborg</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

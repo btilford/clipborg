@@ -47,6 +47,13 @@ The log is <code>~/Library/Logs/clipborg.log</code>. To try it first, run <code>
 </ul>
 <p>macOS may ask again after you reinstall.</p>
 
+<h2 id="apps">App bundles</h2>
+<p>To get <code>clipborg</code> and <code>clipborg-gui</code> as apps with the clipborg icon, in Finder, Launchpad and Spotlight:</p>
+<pre><code>./packaging/macos/bundle.sh --install
+open -a clipborg-gui    <span class="c"># the popup; bind this to a hotkey</span></code></pre>
+<p>Grant Accessibility and "Paste from Other Apps" to <code>clipborg.app</code>, the daemon bundle. To run the daemon from it at login,
+point the LaunchAgent at <code>/Applications/clipborg.app/Contents/MacOS/clipborg-daemon</code>.</p>
+
 <h2 id="try">Try it</h2>
 <pre><code>clipborg init     <span class="c"># optional: starter config</span>
 clipborg list

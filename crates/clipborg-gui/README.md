@@ -4,8 +4,8 @@ A cross-platform, keyboard-driven clipboard-history popup for the clipborg daemo
 built in [GPUI](https://www.gpui.rs/). It is modelled on the QuickShell dialog
 (`examples/quickshell/Clipborg/ClipboardDialog.qml`) and does not replace it.
 
-**Status: prototype.** It runs on Linux under Wayland (verified on Hyprland). X11 and macOS
-are written for but have not run. The shader effects are out of scope.
+**Status: prototype.** It runs on Linux under Wayland (Hyprland) and on macOS. X11 is
+written for but has not run. The shader effects are out of scope.
 
 ```sh
 cargo run -p clipborg-gui            # summon; run again to dismiss
@@ -42,7 +42,7 @@ is named after the window's Wayland app id, so docks and task switchers match th
 | **Wayland (Hyprland, wlroots, KDE)** | `zwlr_layer_shell_v1` surface: `Layer::Overlay`, no anchors (the compositor centres it), namespace `clipborg-gui`, `KeyboardInteractivity::OnDemand`. **No window rule needed:** a layer surface is not a toplevel, so tiling, decoration and z-order rules don't apply. Use `layerrule` with namespace `clipborg-gui` for blur or animation. | Hyprland 0.57: surface on the overlay layer, centred, gets keyboard focus on map, closes on focus loss. |
 | **Wayland without layer-shell** (GNOME) | falls back to the X11 route below: an xdg toplevel | not yet run |
 | **X11** (no `WAYLAND_DISPLAY`), or `--window` | `WindowKind::Dialog` without a parent: a WM-managed, undecorated, focusable window. **Not** `PopUp`: on X11, GPUI makes that an override-redirect NOTIFICATION window, and the WM never gives such a window keyboard focus. Staying on top is up to the WM. | `--window` on Hyprland: opens and toggles, but is **tiled**. Hyprland doesn't float a parentless dialog, so this route needs the rule below. X11 itself has not been run. |
-| **macOS** | `WindowKind::PopUp` (GPUI makes it a floating panel) plus `ActivationPolicy::Accessory`, so the app has no Dock icon and no menu bar. | **Not type-checked.** `scripts/check-macos.sh -p clipborg-gui` fails inside `gpui-pre-apple`: its build.rs is `#[cfg(target_os = "macos")]` on the *build host*, so on Linux it never writes `stitched_shaders.metal`, and its `include_str!` breaks. GPUI for macOS can only be checked on a Mac. `clipborg-ipc` and the daemon do check for macOS. |
+| **macOS** | `WindowKind::PopUp` (GPUI makes it a floating panel) plus `ActivationPolicy::Accessory`, so the app has no Dock icon and no menu bar. | Runs on macOS 15. `scripts/check-macos.sh -p clipborg-gui` cannot typecheck it from Linux (`gpui-pre-apple`'s build.rs only writes its shaders on a macOS build host), so build it on a Mac. |
 | **Windows** | Not supported yet. The daemon socket is a unix socket, and `clipborg-ipc`'s client is `cfg(unix)`. | — |
 
 Why `OnDemand` and not `Exclusive`: `Exclusive` holds the keyboard. It is the setting that
