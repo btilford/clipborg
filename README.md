@@ -25,6 +25,10 @@ clipborg tui                      # browse it
 
 ## Install
 
+> [!NOTE]
+> Building from source is the only way to install clipborg for now, and these steps are
+> temporary. Packaged installs (release binaries and a Homebrew formula) are coming soon.
+
 | Platform | Status | Guide |
 |---|---|---|
 | Linux, Wayland with `wlr-data-control` (Hyprland, sway, river, …) | Supported | [examples/linux](examples/linux/README.md) |
