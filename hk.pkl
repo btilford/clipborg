@@ -25,6 +25,9 @@ hooks {
       ["no-local-values"] {
         check = "scripts/no-local-values.sh"
       }
+      ["no-local-values-pin"] {
+        check = "scripts/no-local-values.sh --check-pin"
+      }
       ["clippy"] {
         glob = List("*.rs")
         // No `-D warnings`: the tree carries 8 pre-existing clippy warnings, so
@@ -56,6 +59,9 @@ hooks {
       }
       ["no-local-values"] {
         check = "scripts/no-local-values.sh --all"
+      }
+      ["no-local-values-pin"] {
+        check = "scripts/no-local-values.sh --check-pin"
       }
     }
   }

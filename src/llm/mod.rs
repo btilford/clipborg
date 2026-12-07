@@ -302,7 +302,7 @@ pub fn locality_of_url(url: &str) -> Locality {
     }
 }
 
-/// True when `url`'s host is `localhost` or a loopback address (`127.0.0.0/8`, `::1`, or // ip-gate-allow
+/// True when `url`'s host is `localhost` or a loopback address (`127.0.0.0/8`, `::1`, or
 /// an IPv4-mapped loopback). A hand-rolled split rather than a URL crate: only the host is
 /// needed, and every unparseable shape falls through to `false` (remote).
 fn url_host_is_loopback(url: &str) -> bool {

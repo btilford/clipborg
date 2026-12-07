@@ -89,9 +89,16 @@ a real clipboard. To add an image, add it to the allowlist in that script.
    home-directory paths, emails, phone numbers) in the tree (`--all`), the staged diff
    (pre-commit) and commit messages (`--message`). The script is a byte-identical vendored
    copy of a canonical one: never edit it here; `--check-pin` (run in CI) compares it to
-   `scripts/no-local-values.sha256`. Optional `.no-local-values.exclude` lists literal
-   paths to skip. Values and patterns that are private by identity live in untracked
-   local files and are only checked on a dev box.
+   `scripts/no-local-values.sha256`. To update it, re-copy the canonical script and
+   refresh the `.sha256` pin together; never hand-edit either. Optional
+   `.no-local-values.exclude` lists literal paths to skip. Values and patterns that are
+   private by identity live in untracked local files and are only checked on a dev box.
+   CI runs `--range BASE [HEAD]`, which gates every commit message in the range plus the
+   PR title and body (env `GATE_TITLE` / `GATE_BODY`) and prints only commit SHAs.
+   The per-line marker `gate-allow` is a documented exception to "fix the content": it
+   applies to one line, suppresses the shape checks only, and is never for a local value.
+   Prefer an exempt documentation value; keep a marker out of rustdoc and any
+   user-visible string.
 3. **`scripts/check-images.sh`**: the image allowlist above.
 4. **`scripts/check-site.sh`**: the staged site has no broken local links and no external
    hosts or trackers.

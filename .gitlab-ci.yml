@@ -223,25 +223,9 @@ private-content:
   script:
     - sh scripts/no-local-values.sh --check-pin
     - sh scripts/no-local-values.sh --all
-    # Commit messages are published like files. Range = this MR's own commits, else the
-    # commits since the previous push; older history is not re-judged on every run.
-    - |
-      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}"
-      if git cat-file -e "$base^{commit}" 2>/dev/null; then
-        commits=$(git rev-list "$base..HEAD")
-      else
-        commits=$(git rev-list -n 1 HEAD)
-      fi
-      status=0
-      msg=$(mktemp)
-      for c in $commits; do
-        git log -1 --format=%B "$c" > "$msg"
-        if ! sh scripts/no-local-values.sh --message "$msg" > /dev/null 2>&1; then
-          echo "commit $c: message fails the private-content gate (content withheld; run scripts/no-local-values.sh --message locally)"
-          status=1
-        fi
-      done
-      exit $status
+    # Commit messages and the MR title/description are published like files. --range gates
+    # every commit in the range plus GATE_TITLE / GATE_BODY and prints only commit SHAs.
+    - GATE_TITLE="${CI_MERGE_REQUEST_TITLE:-}" GATE_BODY="${CI_MERGE_REQUEST_DESCRIPTION:-}" sh scripts/no-local-values.sh --range "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}" "$CI_COMMIT_SHA"
 
 # ── macOS ────────────────────────────────────────────────────────────────────────────
 # A real Mac: a project runner on the maintainer's own machine (shell executor, tags

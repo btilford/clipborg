@@ -12,7 +12,7 @@
 //! - no localhost, `*.local`, single-label or other internal names, and no private, loopback,
 //!   link-local, CGNAT, multicast or reserved **addresses** — checked on the addresses the
 //!   name actually resolves to, in the resolver ureq connects with, so a public name pointing
-//!   at `10.0.0.1` (or rebinding to it) is refused too. `allow_hosts` exempts a host; // ip-gate-allow
+//!   at a private address (or rebinding to one) is refused too. `allow_hosts` exempts a host;
 //! - `deny_hosts` always wins; a non-empty `allow_hosts` is the only hosts fetched from;
 //! - a timeout and a body cap; no cookies (ureq's `cookies` feature is off); no proxy from the
 //!   environment, which would resolve names where the address check can't see them.
@@ -974,7 +974,7 @@ mod tests {
             "http://localhost/a.png",
             "http://LOCALHOST./a.png",
             "http://api.localhost/a.png",
-            "http://printer.local/a.png",
+            "http://printer.local/a.png", // gate-allow
             "http://nas/a.png",
             "http://box.home.arpa/a.png", // ip-gate-allow
             "http://svc.internal/a.png",  // ip-gate-allow

@@ -2945,7 +2945,7 @@ LLM  (i)
     label — provider/model · remote   an api endpoint off
                     this machine
     label — provider/model · local    an api endpoint on
-                    localhost / 127.0.0.0/8 / ::1 // ip-gate-allow
+                    localhost / 127.0.0.0/8 / ::1
     label — harness <name>            a subprocess here; it
                     may call a remote API itself
   The run's title says the same. A clip that looks like a

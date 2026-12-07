@@ -677,7 +677,7 @@ impl LlmPrompt {
 /// is [`Locality::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Locality {
-    /// An api provider whose endpoint host is loopback (`localhost`, `127.0.0.0/8`, // ip-gate-allow
+    /// An api provider whose endpoint host is loopback (`localhost`, `127.0.0.0/8`,
     /// `::1`): the clip stays on this machine.
     Local,
     /// An api provider anywhere else.
