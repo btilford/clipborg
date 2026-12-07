@@ -41,6 +41,9 @@
 # same constraint mise-scripts/shell-files.sh works under.
 
 set -u
+# No pathname expansion: the token loops word-split extracted values, and a glob-shaped
+# string must stay a string, never expand to filenames.
+set -f
 
 env_file="${DOTFILES_LOCAL_ENV:-$HOME/.config/dotfiles/local.env}"
 patterns_file="${DOTFILES_SCRUB_PATTERNS:-$HOME/.config/dotfiles/scrub.patterns}"
@@ -94,7 +97,12 @@ fi
 # Content under test. Staged mode looks at the diff so unrelated pre-existing
 # debt in other files never blocks a commit.
 if [ "$mode" = "--all" ]; then
-  content=$(git ls-files -z | xargs -0 grep -nIH '' 2> /dev/null)
+  # git grep, not grep -I over ls-files: binary detection must be the SAME on every
+  # platform. busybox grep (the alpine CI image) does not skip binaries the way GNU
+  # grep -I does, so a PNG's compressed bytes read as lines and tripped the IP/phone
+  # checks in CI while every developer machine was clean. git grep -I uses git's own
+  # NUL test everywhere.
+  content=$(git grep --no-color -nI -e '' 2> /dev/null)
   # One -F pattern per excluded path ("<path>:", the prefix grep -nIH emits), so
   # adding a path to the list above needs no change here.
   #
@@ -235,22 +243,28 @@ fi
 # EXTRA_EXCLUDE is per-pattern, so a narrow exemption cannot silently weaken the
 # other checks — the shared list below applies to everything and stays small.
 #
-# SCRUB_RE (optional, a sed -E regex with \1 = left boundary and \3 = right boundary)
-# removes exempt VALUES before matching, so the exemption is per-token: a line that
-# holds an exempt value and a real one still fails. Applied twice so two exempt values
-# separated by a single character both go (the first match consumes the boundary).
-SHARED_EXCL='example|placeholder|<[a-z-]+>|0\.0\.0\.0|127\.0\.0\.1|/(Users|home)/(me|user|username|you|youruser)/|SERIAL|MODEL|VENDOR|Vendor Inc|555[-. ]?01[0-9]{2}'
+# SCRUB (optional) is a complete sed -E script that rewrites exempt VALUES to "X" before
+# matching, so the exemption is per-value: a line holding an exempt value and a real
+# one still fails. Give it explicit group numbers and have the replacement put boundary
+# groups back. It runs twice so two exempt values one character apart both go (the
+# first match consumes the shared boundary).
+#
+# SHARED_EXCL drops WHOLE LINES (a word like "example", a <tag>). That is only right for
+# the serial check; pass NOSHARED=1 for any check that must see every value.
+SHARED_EXCL='example|placeholder|<[a-z-]+>|0\.0\.0\.0|127\.0\.0\.1|SERIAL|MODEL|VENDOR|Vendor Inc'
 
 check_pattern() {
   label="$1"
   pattern="$2"
   extra="${3:-}"
   scrub="${4:-}"
+  noshared="${5:-0}"
   src="$content"
-  [ -n "$scrub" ] && src=$(printf '%s' "$content" | sed -E "s/$scrub/\\1\\3/g; s/$scrub/\\1\\3/g")
+  [ -n "$scrub" ] && src=$(printf '%s' "$content" | sed -E "$scrub" | sed -E "$scrub")
   # A line carrying "gate-allow" is opted out, as for the token and IP checks: one
   # visible per-line marker, never a path exemption.
-  hits=$(printf '%s' "$src" | grep -nE "$pattern" | grep -vE "$SHARED_EXCL" | grep -v 'gate-allow')
+  hits=$(printf '%s' "$src" | grep -nE "$pattern" | grep -v 'gate-allow')
+  [ "$noshared" = 1 ] || hits=$(printf '%s' "$hits" | grep -vE "$SHARED_EXCL")
   [ -n "$extra" ] && hits=$(printf '%s' "$hits" | grep -vE "$extra")
   hits=$(printf '%s' "$hits" | head -5)
   if [ -n "$hits" ]; then
@@ -261,7 +275,7 @@ check_pattern() {
       # exact value this gate exists to keep out — the failure would leak what the
       # commit was blocked for. Location only. Fields are
       # <stream-index>:<path>:<line>:<text> — the index comes from the grep -n in
-      # check_pattern, the path and line from the grep -nIH that built `content`.
+      # check_pattern, the path and line from the git grep -nI that built `content`.
       printf '%s\n' "$hits" | cut -d: -f2,3 | sed 's/^/      /' >&2
       echo "      (content withheld — run: $self_rel --all locally)" >&2
     else
@@ -418,7 +432,30 @@ check_ip() {
   fi
 }
 
-# check_tokens LABEL TOKEN_RE EXEMPT_RE [NORMALISE] [KEEP]
+# mac_extract TEXT: print every MAC address in TEXT, one per line. Takes each maximal run
+# of [0-9A-Fa-f:-] (17+ chars), trims leading/trailing separators, then peels one MAC (17
+# chars) at a time; a failed start skips to the next separator so parsing stays aligned
+# on byte groups. A trailing ":" ("... 9d:07: link up") and two MACs joined by "-" both
+# work, and a UUID or timestamp never lines up as six two-hex groups.
+mac_extract() {
+  printf '%s\n' "$1" | grep -oE '[0-9A-Fa-f:-]{17,}' | while IFS= read -r run; do
+    run=$(printf '%s' "$run" | sed -E 's/^[:-]+//; s/[:-]+$//')
+    while [ "${#run}" -ge 17 ]; do
+      cand=$(printf '%s' "$run" | cut -c1-17)
+      if printf '%s' "$cand" | grep -qE '^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'; then
+        printf '%s\n' "$cand"
+        run=$(printf '%s' "$run" | cut -c19-)
+      else
+        case "$run" in
+          *[:-]*) run=${run#*[:-]} ;;
+          *) break ;;
+        esac
+      fi
+    done
+  done
+}
+
+# check_tokens LABEL TOKEN_RE EXEMPT_RE [NORMALISE] [KEEP] [LINE_EXCL]
 #
 # For checks where the same shape is sometimes fine, so a line-level exclusion would
 # let a real hit hide next to an exempt one (the same reason check_ip extracts every
@@ -433,6 +470,11 @@ check_ip() {
 # KEEP (the characters that occur inside a token) is doubled, so each token keeps a
 # boundary of its own.
 #
+# NORMALISE=mac also switches extraction to mac_extract (below), which walks each run of
+# hex/colon/dash characters byte group by byte group, so a MAC followed by ":" or by
+# another MAC joined with "-" is still seen. LINE_EXCL (optional) drops whole lines — used
+# only for the attribution form of an email, never for a path or a word.
+#
 # SHARED_EXCL is deliberately NOT applied: it drops whole lines on words like "example"
 # or a <tag>, and a path under examples/, which would blanket-skip these checks.
 # Exemptions here are per value (EXEMPT_RE) or the per-line gate-allow marker.
@@ -446,9 +488,10 @@ check_tokens() {
   exempt_re="$3"
   norm="${4:-}"
   keep="${5:--}"
+  line_excl="${6:-}"
   : > "$ip_tmp"
 
-  printf '%s\n' "$content" | grep -niE "$token_re" | while IFS= read -r record; do
+  printf '%s\n' "$content" | grep -niE "$token_re" | { if [ -n "$line_excl" ]; then grep -vE "$line_excl"; else cat; fi; } | while IFS= read -r record; do
     if [ "$mode" = "--all" ]; then
       text=$(printf '%s' "$record" | sed -E 's/^[0-9]+:[^: ]*:[0-9]+://')
     else
@@ -457,7 +500,12 @@ check_tokens() {
     case "$text" in *gate-allow*) continue ;; esac
 
     bad=0
-    for tok in $(printf '%s' "$text" | sed -E "s/([^A-Za-z0-9$keep])/\\1\\1/g" | grep -oiE "$token_re"); do
+    if [ "$norm" = "mac" ]; then
+      toks=$(mac_extract "$text")
+    else
+      toks=$(printf '%s' "$text" | sed -E "s/([^A-Za-z0-9$keep])/\\1\\1/g" | grep -oiE "$token_re")
+    fi
+    for tok in $toks; do
       tok=$(printf '%s' "$tok" | sed -E 's/^[^0-9A-Za-z]+//; s/[^0-9A-Za-z]+$//')
       [ "$norm" = "mac" ] && tok=$(printf '%s' "$tok" | tr 'A-Z-' 'a-z:')
       printf '%s' "$tok" | grep -qiE "^($exempt_re)$" && continue
@@ -495,7 +543,7 @@ check_ip "IPv6 address" "$IPV6_RE" "$IPV6_TOKEN"
 # number (a hypervisor, NAS or firewall name with a numeric suffix). Case-insensitive; the digit run is the shape that
 # separates a machine name from the product name ("Proxmox VE", "UDM Pro").
 check_tokens "infrastructure hostname" \
-  '(^|[^A-Za-z0-9])(pmx|pve|proxmox|truenas|nas|esxi|unraid|opnsense|pfsense|udm)(-[0-9]{1,3}|[0-9]{2,3})([^A-Za-z0-9]|$)' \
+  '(^|[^A-Za-z0-9])((pmx|proxmox|truenas|nas|unraid|opnsense|pfsense|udm)-?[0-9]{1,3}|(pve|esxi)(-[0-9]{1,3}|[0-9]{2,3}))([^A-Za-z0-9]|$)' \
   '^$' '' '-'
 
 # Internal DNS suffixes on a hostname-shaped left side. The right edge must not
@@ -507,10 +555,18 @@ check_tokens "internal DNS name" \
 
 # MAC addresses, colon or dash separated. Documentation/broadcast values exempt.
 check_tokens "MAC address" \
-  '(^|[^0-9A-Fa-f:-])([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}([^0-9A-Fa-f:-]|$)' \
+  '([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}' \
   '00:00:00:00:00:00|aa:bb:cc:dd:ee:ff|01:23:45:67:89:ab|ff:ff:ff:ff:ff:ff|11:22:33:44:55:66|12:34:56:78:9a:bc' mac ':-'
 
-check_pattern "absolute home path" '/home/[a-z][a-z0-9_-]+/|/Users/[a-z][a-z0-9_-]+/'
+# Home directories under the usual roots (Linux, macOS, WSL, Windows): the name may be
+# any case and needs no trailing slash. The path must START at a boundary, so a route
+# like /api/<Name>/list is not a home. Placeholders and default service accounts are
+# exempt PER VALUE, never by a word elsewhere on the line.
+HOME_ROOT='(/home|/Users|/mnt/[a-z]/Users)'
+HOME_PLACEHOLDER='(u|my|me|myuser|user|username|you|youruser|yourname|name|NAME|USER|USERNAME|YOURNAME|YourName|someone|runner|linuxbrew|vscode|ubuntu|node|builder|build|ci|Shared|Public|Default|All Users|Default User)'
+HOME_RE="(^|[^A-Za-z0-9_.-])$HOME_ROOT/[A-Za-z][A-Za-z0-9._-]*|[A-Za-z]:[\\\\/]+Users[\\\\/]+[A-Za-z]" # gate-allow: the pattern itself
+HOME_SCRUB="s#(^|[^A-Za-z0-9_.-])$HOME_ROOT/$HOME_PLACEHOLDER([^A-Za-z0-9_-]|\$)#\\1X\\4#g; s#[A-Za-z]:[\\\\/]+Users[\\\\/]+$HOME_PLACEHOLDER([^A-Za-z0-9_-]|\$)#X\\2#g" # gate-allow: the scrub itself
+check_pattern "absolute home path" "$HOME_RE" '' "$HOME_SCRUB" 1
 check_pattern "hardware serial in a monitor descriptor" 'desc:[^"]*[A-Z0-9]{6,}'
 
 # US/NANP phone numbers, in every common written form: 212-555-0143, (212) 555-0143,
@@ -529,7 +585,8 @@ check_pattern "hardware serial in a monitor descriptor" 'desc:[^"]*[A-Z0-9]{6,}'
 #   - 555-01xx is excluded above. NANP reserves it for fiction, so documentation
 #     can use an example number without failing the gate.
 check_pattern "US phone number" '(^|[^0-9A-Za-z.])(\+?1[-. ]?)?(\([2-9][0-9]{2}\)|[2-9][0-9]{2})[-. ]?[2-9][0-9]{2}[-. ]?[0-9]{4}([^0-9A-Za-z]|$)' \
-  '\.svg:[0-9]+:[-0-9 .,eE+MmLlHhVvCcSsQqTtAaZz]*$'
+  '\.svg:[0-9]+:[-0-9 .,eE+MmLlHhVvCcSsQqTtAaZz]*$' \
+  's/(\+?1[-. ]?)?(\([2-9][0-9]{2}\)|[2-9][0-9]{2})[-. ]?555[-. ]?01[0-9]{2}/X/g' 1
 
 # Email addresses. Exempt by shape, not by path:
 #
@@ -545,9 +602,15 @@ check_pattern "US phone number" '(^|[^0-9A-Za-z.])(\+?1[-. ]?)?(\([2-9][0-9]{2}\
 #     work (the SPDX one is a licence header). Exempting the ATTRIBUTION FORM
 #     rather than those file paths means a new vendored file is covered too, while
 #     a bare address anywhere still fails.
-check_pattern "email address" '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
-  'users\.noreply\.|no-?reply@|@a\.hole|SPDX-FileCopyrightText|[Mm]aintainer[[:space:]]*:|[Aa]uthor[[:space:]]*:|Copyright' \
-  '(^|[^A-Za-z0-9._%+-])(support|noreply)@github\.com([^A-Za-z0-9.-]|$)'
+# Per ADDRESS, via check_tokens, so an exempt address never hides a real one on the same
+# line (an exempt no-reply address followed by a real one fails). Exempt values: users.noreply.*,
+# a bare noreply@/no-reply@, GitHub's support@/noreply@github.com, @a.hole and
+# example.com/org/net. The attribution lines are exempt as LINES, by their form.
+check_tokens "email address" \
+  '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
+  '[A-Za-z0-9._%+-]+@users\.noreply\.[A-Za-z0-9.-]+|no-?reply@[A-Za-z0-9.-]+|(support|noreply)@github\.com|[A-Za-z0-9._%+-]+@a\.hole|[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)*example(\.(com|org|net|invalid))?' \
+  '' '._%+@-' \
+  'SPDX-FileCopyrightText|[Mm]aintainer[[:space:]]*:|[Aa]uthor[[:space:]]*:|Copyright'
 
 # ---------------------------------------------------------------------------
 # 3. Local patterns

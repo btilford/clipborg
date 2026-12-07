@@ -12,7 +12,6 @@
 # GitHub API. Tools come from the pinned images, Debian's apt mirror, or crates.io.
 # Job logs may be public. Every scan here reports the location of a finding and never its
 # value (`--redact` for betterleaks; the private-content sweep prints path:line + rule only).
-# string sweep prints path:line + rule only).
 
 # When pipelines run: on merge requests, and on branches with NO open MR (so a branch
 # pushed without an MR is still scanned). The middle rule is the load-bearing one —
