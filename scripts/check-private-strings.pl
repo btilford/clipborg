@@ -4,9 +4,9 @@
 #
 #   perl scripts/check-private-strings.pl
 #
-# Run by the `private-content` job in .gitlab-ci.yml; runs the same way on a dev box.
+# Run by the `private-content` job in CI; runs the same way on a dev box.
 #
-# CI job logs are public once the mirror exists, so a finding prints WHERE it is
+# CI job logs may be public, so a finding prints WHERE it is
 # (path:line, or commit SHA + message line) and WHICH rule matched — never the matched
 # text. A log that quotes the leak is a second copy of the leak.
 #
