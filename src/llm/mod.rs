@@ -302,7 +302,7 @@ pub fn locality_of_url(url: &str) -> Locality {
     }
 }
 
-/// True when `url`'s host is `localhost` or a loopback address (`127.0.0.0/8`, `::1`, or
+/// True when `url`'s host is `localhost` or a loopback address (`127.0.0.0/8`, `::1`, or // ip-gate-allow
 /// an IPv4-mapped loopback). A hand-rolled split rather than a URL crate: only the host is
 /// needed, and every unparseable shape falls through to `false` (remote).
 fn url_host_is_loopback(url: &str) -> bool {
@@ -2682,9 +2682,9 @@ mod tests {
             "http://LOCALHOST/v1",
             "http://localhost./v1",
             "http://127.0.0.1:8080/v1",
-            "http://127.3.4.5/v1",
+            "http://127.3.4.5/v1", // ip-gate-allow
             "http://[::1]:11434/v1",
-            "http://[::ffff:127.0.0.1]/v1",
+            "http://[::ffff:127.0.0.1]/v1", // ip-gate-allow
             "http://user@localhost:1234/v1",
             "localhost:11434",
         ] {
@@ -2693,8 +2693,8 @@ mod tests {
         for url in [
             "https://api.anthropic.com",
             "https://api.openai.com/v1",
-            "http://192.168.1.1:11434/v1",
-            "http://10.0.0.1/v1",
+            "http://192.168.1.1:11434/v1", // ip-gate-allow
+            "http://10.0.0.1/v1",          // ip-gate-allow
             "http://[::2]/v1",
             "http://localhost.example.com/v1",
             "http://localhost@example.com/v1",

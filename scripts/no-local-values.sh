@@ -502,9 +502,13 @@ check_pattern "hardware serial in a monitor descriptor" 'desc:[^"]*[A-Z0-9]{6,}'
 #   - Explicit boundaries rather than \b — the CI image's busybox grep cannot be
 #     relied on for it. Without them the bare 10-digit form matched INSIDE longer
 #     numbers: GLSL float matrices and git SHAs in lazy-lock.json, 31 hits.
+#   - SVG path data (`.svg` lines made only of numbers and path commands) is
+#     exempt: coordinates routinely have the shape of a phone number. Narrow on
+#     purpose — a `<text>` line or any other file type is still scanned.
 #   - 555-01xx is excluded above. NANP reserves it for fiction, so documentation
 #     can use an example number without failing the gate.
-check_pattern "US phone number" '(^|[^0-9A-Za-z.])(\+?1[-. ]?)?(\([2-9][0-9]{2}\)|[2-9][0-9]{2})[-. ]?[2-9][0-9]{2}[-. ]?[0-9]{4}([^0-9A-Za-z]|$)'
+check_pattern "US phone number" '(^|[^0-9A-Za-z.])(\+?1[-. ]?)?(\([2-9][0-9]{2}\)|[2-9][0-9]{2})[-. ]?[2-9][0-9]{2}[-. ]?[0-9]{4}([^0-9A-Za-z]|$)' \
+  '\.svg:[0-9]+:[-0-9 .,eE+MmLlHhVvCcSsQqTtAaZz]*$'
 
 # Email addresses. Exempt by shape, not by path:
 #

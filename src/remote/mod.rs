@@ -12,7 +12,7 @@
 //! - no localhost, `*.local`, single-label or other internal names, and no private, loopback,
 //!   link-local, CGNAT, multicast or reserved **addresses** — checked on the addresses the
 //!   name actually resolves to, in the resolver ureq connects with, so a public name pointing
-//!   at `10.0.0.1` (or rebinding to it) is refused too. `allow_hosts` exempts a host;
+//!   at `10.0.0.1` (or rebinding to it) is refused too. `allow_hosts` exempts a host; // ip-gate-allow
 //! - `deny_hosts` always wins; a non-empty `allow_hosts` is the only hosts fetched from;
 //! - a timeout and a body cap; no cookies (ureq's `cookies` feature is off); no proxy from the
 //!   environment, which would resolve names where the address check can't see them.
@@ -451,7 +451,7 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
                 return is_public_v4(v4);
             }
             let s = v6.segments();
-            // NAT64 (64:ff9b::/96) reaches the IPv4 address it embeds
+            // NAT64 (64:ff9b::/96) reaches the IPv4 address it embeds // ip-gate-allow
             if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 let o = v6.octets();
                 return is_public_v4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
@@ -886,8 +886,8 @@ mod tests {
         for u in [
             "https://example.com/a.png",
             "http://example.com:8080/a.png?w=100&v=3",
-            "https://93.184.215.14/x.gif",
-            "https://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/x.png",
+            "https://93.184.215.14/x.gif", // ip-gate-allow
+            "https://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/x.png", // ip-gate-allow
         ] {
             assert!(check_url(&r, u).is_ok(), "{u}");
         }
@@ -957,16 +957,16 @@ mod tests {
         let r = remote();
         for u in [
             "http://127.0.0.1/a.png",
-            "http://10.1.2.3/a.png",
-            "http://172.16.0.1/a.png",
-            "http://192.168.1.1/a.png",
-            "http://169.254.169.254/latest/meta-data",
-            "http://100.64.0.1/a.png",
+            "http://10.1.2.3/a.png",                   // ip-gate-allow
+            "http://172.16.0.1/a.png",                 // ip-gate-allow
+            "http://192.168.1.1/a.png",                // ip-gate-allow
+            "http://169.254.169.254/latest/meta-data", // ip-gate-allow
+            "http://100.64.0.1/a.png",                 // ip-gate-allow
             "http://0.0.0.0/a.png",
             "http://[::1]/a.png",
-            "http://[fd00::1]/a.png",
-            "http://[fe80::1]/a.png",
-            "http://[::ffff:10.0.0.1]/a.png",
+            "http://[fd00::1]/a.png",         // ip-gate-allow
+            "http://[fe80::1]/a.png",         // ip-gate-allow
+            "http://[::ffff:10.0.0.1]/a.png", // ip-gate-allow
         ] {
             assert_eq!(why(&r, u), "private address", "{u}");
         }
@@ -976,8 +976,8 @@ mod tests {
             "http://api.localhost/a.png",
             "http://printer.local/a.png",
             "http://nas/a.png",
-            "http://box.home.arpa/a.png",
-            "http://svc.internal/a.png",
+            "http://box.home.arpa/a.png", // ip-gate-allow
+            "http://svc.internal/a.png",  // ip-gate-allow
         ] {
             assert_eq!(why(&r, u), "local host name", "{u}");
         }
@@ -998,7 +998,7 @@ mod tests {
         assert!(check_url(&r, "https://img.example.com/a.png").is_ok());
         assert!(why(&r, "https://other.org/a.png").contains("allow_hosts"));
         assert!(why(&r, "https://badexample.com/a.png").contains("allow_hosts"));
-        let t = check_url(&r, "http://nas.home.arpa/a.png").unwrap();
+        let t = check_url(&r, "http://nas.home.arpa/a.png").unwrap(); // ip-gate-allow
         assert!(t.allow_private);
         assert!(
             check_url(&r, "http://127.0.0.1:9/a.png")
@@ -1023,22 +1023,22 @@ mod tests {
     #[test]
     fn address_classification() {
         let p = |s: &str| is_public(s.parse().unwrap());
-        assert!(p("1.1.1.1"));
-        assert!(p("2606:4700:4700::1111"));
-        assert!(!p("198.18.0.1"));
-        assert!(!p("240.0.0.1"));
+        assert!(p("1.1.1.1")); // ip-gate-allow
+        assert!(p("2606:4700:4700::1111")); // ip-gate-allow
+        assert!(!p("198.18.0.1")); // ip-gate-allow
+        assert!(!p("240.0.0.1")); // ip-gate-allow
         assert!(!p("255.255.255.255"));
-        assert!(!p("224.0.0.1"));
+        assert!(!p("224.0.0.1")); // ip-gate-allow
         assert!(!p("192.0.2.1"));
-        assert!(!p("ff02::1"));
+        assert!(!p("ff02::1")); // ip-gate-allow
         assert!(!p("2001:db8::1"));
-        assert!(!p("64:ff9b::a00:1")); // NAT64 of 10.0.0.1
-        assert!(p("64:ff9b::101:101")); // NAT64 of 1.1.1.1
-        assert!(!p("2002:a00:1::1")); // 6to4 of 10.0.0.1
-        assert!(p("2002:101:101::1")); // 6to4 of 1.1.1.1
-        assert!(!p("2001:0:4136:e378::1")); // Teredo
-        assert!(!p("64:ff9b:1::1"));
-        assert!(!p("100::1"));
+        assert!(!p("64:ff9b::a00:1")); // NAT64 of 10.0.0.1 // ip-gate-allow
+        assert!(p("64:ff9b::101:101")); // NAT64 of 1.1.1.1 // ip-gate-allow
+        assert!(!p("2002:a00:1::1")); // 6to4 of 10.0.0.1 // ip-gate-allow
+        assert!(p("2002:101:101::1")); // 6to4 of 1.1.1.1 // ip-gate-allow
+        assert!(!p("2001:0:4136:e378::1")); // Teredo // ip-gate-allow
+        assert!(!p("64:ff9b:1::1")); // ip-gate-allow
+        assert!(!p("100::1")); // ip-gate-allow
         assert!(!p("::"));
     }
 
