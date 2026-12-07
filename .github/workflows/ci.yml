@@ -33,6 +33,58 @@ env:
   HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
 jobs:
+  private-content:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the commit range below resolves.
+          fetch-depth: 0
+          persist-credentials: false
+      # The script is a vendored, byte-identical copy of a canonical one; fail on drift.
+      - run: sh scripts/no-local-values.sh --check-pin
+      # --all is tree mode: it prints file:line of a hit and withholds the content,
+      # because job logs on a public repo are a published surface. The untracked
+      # local denylists (local.env, scrub.patterns) do not exist here, so this job
+      # enforces generic shapes only; the identity denylist runs in the local hooks.
+      - run: sh scripts/no-local-values.sh --all
+      # Commit messages are published like files. The commit-msg hook gates them
+      # locally, but a squash merge on GitHub runs no hook: the squash message is the
+      # PR title plus these commit messages. So gate both here. --message mode prints
+      # the offending line, so its output is dropped and only the commit is named.
+      # Values come in through env, never expanded inside the script text, so a PR
+      # title cannot inject shell.
+      - name: commit messages and PR title
+        env:
+          RANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          RANGE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          status=0
+          msg=$(mktemp)
+          if git cat-file -e "$RANGE_BASE^{commit}" 2>/dev/null; then
+            commits=$(git rev-list "$RANGE_BASE..$RANGE_HEAD")
+          else
+            commits=$RANGE_HEAD
+          fi
+          for c in $commits; do
+            git log -1 --format=%B "$c" > "$msg"
+            if ! sh scripts/no-local-values.sh --message "$msg" > /dev/null 2>&1; then
+              echo "commit $c: message fails the private-content gate (content withheld; run scripts/no-local-values.sh --message locally)"
+              status=1
+            fi
+          done
+          if [ -n "$PR_TITLE" ]; then
+            printf '%s\n' "$PR_TITLE" > "$msg"
+            if ! sh scripts/no-local-values.sh --message "$msg" > /dev/null 2>&1; then
+              echo "PR title fails the private-content gate (content withheld)"
+              status=1
+            fi
+          fi
+          echo "checked $(printf '%s\n' $commits | wc -l) commit message(s)"
+          exit $status
+
   linux:
     runs-on: ubuntu-latest
     # The runner default is 6 h, which one hung step would burn in full (macOS minutes are the

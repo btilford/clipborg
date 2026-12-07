@@ -1,6 +1,6 @@
 # GitLab CI for clipborg: a backup gate. GitHub Actions (.github/workflows/ci.yml and
 # security.yml) are the primary CI. This pipeline runs build/lint/test for correctness, plus
-# three secret scans and a private-string sweep.
+# three secret scans and a private-content sweep.
 #
 # Images are pinned by DIGEST, never by tag. A tag is a moving pointer: an upstream
 # rebuild can turn this pipeline red (or green) with no commit here, and nothing would
@@ -11,7 +11,7 @@
 # No mise in CI: the runner's egress is restricted and mise's aqua/ubi backends need the
 # GitHub API. Tools come from the pinned images, Debian's apt mirror, or crates.io.
 # Job logs may be public. Every scan here reports the location of a finding and never its
-# value (`--redact` for betterleaks; the private-string sweep prints path:line + rule only).
+# value (`--redact` for betterleaks; the private-content sweep prints path:line + rule only).
 # string sweep prints path:line + rule only).
 
 # When pipelines run: on merge requests, and on branches with NO open MR (so a branch
@@ -207,20 +207,42 @@ secrets:tree:
     # history pass, which sees every version of it.
     - betterleaks dir "$tree" -c "$tree/.betterleaks.toml" --no-banner --redact
 
-# ── Private strings ──────────────────────────────────────────────────────────────────
-# Private hostname, private IPv4 ranges, home-directory paths and the personal mail
-# provider, in the tracked tree AND in every commit message. See the script header for
-# why identities are matched by digest (so this file and the script leak nothing).
+# ── Private content ──────────────────────────────────────────────────────────────────
+# scripts/no-local-values.sh: IP addresses, infrastructure hostnames, internal DNS
+# names, MAC addresses, home-directory paths, emails and phone numbers, in the tracked
+# tree AND in the commit messages of this pipeline's range. The script is a vendored,
+# byte-identical copy of a canonical one; --check-pin fails on drift. It prints
+# path:line + rule only, never the matched text.
 private-content:
   stage: security
-  # Perl and git are both in the rust image; reuse it rather than pin another.
+  # sh and git are both in the rust image; reuse it rather than pin another.
   image: $RUST_IMAGE
   variables:
     GIT_DEPTH: "0"
     GIT_STRATEGY: clone
   cache: []
   script:
-    - perl scripts/check-private-strings.pl
+    - sh scripts/no-local-values.sh --check-pin
+    - sh scripts/no-local-values.sh --all
+    # Commit messages are published like files. Range = this MR's own commits, else the
+    # commits since the previous push; older history is not re-judged on every run.
+    - |
+      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}"
+      if git cat-file -e "$base^{commit}" 2>/dev/null; then
+        commits=$(git rev-list "$base..HEAD")
+      else
+        commits=$(git rev-list -n 1 HEAD)
+      fi
+      status=0
+      msg=$(mktemp)
+      for c in $commits; do
+        git log -1 --format=%B "$c" > "$msg"
+        if ! sh scripts/no-local-values.sh --message "$msg" > /dev/null 2>&1; then
+          echo "commit $c: message fails the private-content gate (content withheld; run scripts/no-local-values.sh --message locally)"
+          status=1
+        fi
+      done
+      exit $status
 
 # ── macOS ────────────────────────────────────────────────────────────────────────────
 # A real Mac: a project runner on the maintainer's own machine (shell executor, tags
