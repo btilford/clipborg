@@ -1,8 +1,5 @@
 {
-  // Renovate config. Dormant alongside the workflows — it only runs once the GitHub mirror
-  // exists and the app is installed. Committed now so the pins added in this branch have
-  // something keeping them current; an unmaintained pin is a stale dependency wearing a
-  // security hat.
+  // Renovate config. Keeps the pinned actions, images and crates current.
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: [
     "config:recommended",

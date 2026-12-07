@@ -1,4 +1,4 @@
-# CI. Linux is built and tested here; macOS runs on a real Mac runner (a GUI session, so
+# CI. Linux is built and tested here; macOS runs on a hosted Mac runner (a GUI session, so
 # `pbcopy` works and scripts/smoke-macos.sh can watch the daemon capture a clip).
 # scripts/check-macos.sh additionally typechecks the macOS backend from Linux.
 #

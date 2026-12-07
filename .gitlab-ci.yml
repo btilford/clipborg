@@ -1,10 +1,6 @@
-# GitLab CI for clipborg — the gate that has to exist before the GitHub push mirror is
-# switched on. Once it is, every GitLab branch and tag is public, so this pipeline is
-# what stands between a commit and publication: build/lint/test for correctness, and
-# three secret scans plus a private-string sweep for "is it safe to publish".
-#
-# Mirrors .github/workflows/ci.yml (linux job) and security.yml; those stay dormant
-# until the mirror exists and are not replaced by this file.
+# GitLab CI for clipborg: a backup gate. GitHub Actions (.github/workflows/ci.yml and
+# security.yml) are the primary CI. This pipeline runs build/lint/test for correctness, plus
+# three secret scans and a private-string sweep.
 #
 # Images are pinned by DIGEST, never by tag. A tag is a moving pointer: an upstream
 # rebuild can turn this pipeline red (or green) with no commit here, and nothing would
@@ -14,9 +10,8 @@
 #
 # No mise in CI: the runner's egress is restricted and mise's aqua/ubi backends need the
 # GitHub API. Tools come from the pinned images, Debian's apt mirror, or crates.io.
-#
-# Job logs are a published surface once the mirror exists. Every scan here reports the
-# location of a finding and never its value (`--redact` for betterleaks; the private-
+# Job logs may be public. Every scan here reports the location of a finding and never its
+# value (`--redact` for betterleaks; the private-string sweep prints path:line + rule only).
 # string sweep prints path:line + rule only).
 
 # When pipelines run: on merge requests, and on branches with NO open MR (so a branch
@@ -229,9 +224,8 @@ private-content:
 
 # ── macOS ────────────────────────────────────────────────────────────────────────────
 # A real Mac: a project runner on the maintainer's own machine (shell executor, tags
-# `macos` + `arm64`). This is the interim home of the macOS build. Once the GitHub
-# mirror exists, the macOS jobs in .github/workflows/ci.yml take over (free hosted
-# Macs, two OS versions) and these move there or go away.
+# `macos` + `arm64`). A backup for the macOS jobs in .github/workflows/ci.yml, which are the
+# primary macOS build (hosted Macs).
 #
 # The shell executor runs on the host, not in a container: no $RUST_IMAGE, and the
 # toolchain is whatever rustup has installed on that Mac. Jobs run as the maintainer's

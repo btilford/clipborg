@@ -6,7 +6,7 @@
 /// repo carrying an hk.pkl. Otherwise: `mise run hooks`.
 ///
 /// Deliberately narrow: this repo's gate is *secrets*, not formatting. The tree
-/// is rustfmt-clean and GitLab CI enforces it (`cargo fmt --all --check`); it is
+/// is rustfmt-clean and CI enforces it (`cargo fmt --all --check`); it is
 /// not repeated here so a commit is never blocked on formatting alone.
 amends "package://github.com/jdx/hk/releases/download/v2.8.0/hk@2.8.0#/Config.pkl"
 
