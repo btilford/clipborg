@@ -565,6 +565,7 @@ check_tokens "MAC address" \
 HOME_ROOT='(/home|/Users|/mnt/[a-z]/Users)'
 HOME_PLACEHOLDER='(u|my|me|myuser|user|username|you|youruser|yourname|name|NAME|USER|USERNAME|YOURNAME|YourName|someone|runner|linuxbrew|vscode|ubuntu|node|builder|build|ci|Shared|Public|Default|All Users|Default User)'
 HOME_RE="(^|[^A-Za-z0-9_.-])$HOME_ROOT/[A-Za-z][A-Za-z0-9._-]*|[A-Za-z]:[\\\\/]+Users[\\\\/]+[A-Za-z]" # gate-allow: the pattern itself
+
 HOME_SCRUB="s#(^|[^A-Za-z0-9_.-])$HOME_ROOT/$HOME_PLACEHOLDER([^A-Za-z0-9_-]|\$)#\\1X\\4#g; s#[A-Za-z]:[\\\\/]+Users[\\\\/]+$HOME_PLACEHOLDER([^A-Za-z0-9_-]|\$)#X\\2#g" # gate-allow: the scrub itself
 check_pattern "absolute home path" "$HOME_RE" '' "$HOME_SCRUB" 1
 check_pattern "hardware serial in a monitor descriptor" 'desc:[^"]*[A-Z0-9]{6,}'
