@@ -1,0 +1,25 @@
+/* Comic reader: one 4:5 page per screen on a dark table, whatever the site theme. */
+.reader { --ink:#0e0e11; --table:#16161b; --paper:#efe9da; --muted:#9a96a6; --cyan:#4fe3e6; --line:#2a2a33; margin: 1rem 0 2rem; }
+.reader .where { font-size: .85rem; color: var(--muted); letter-spacing: .06em; text-transform: uppercase; margin: 0 0 .5rem; }
+.reader .stage { position: relative; display: flex; align-items: center; justify-content: center; height: min(70vh, 880px); min-height: 380px; background: var(--table); border-radius: 6px; overflow: hidden; touch-action: pan-y; }
+.reader .page { position: relative; height: 100%; max-width: 100%; aspect-ratio: 4 / 5; overflow: hidden; box-shadow: 0 10px 40px #000a; }
+.reader .page img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; transform-origin: 0 0; transition: transform .45s cubic-bezier(.2,.7,.2,1), opacity .2s; }
+.reader .page img.fade { opacity: .15; }
+.reader .hit { position: absolute; top: 0; bottom: 0; width: 30%; background: none; border: 0; cursor: pointer; z-index: 2; }
+.reader .hit.prev { left: 0; }
+.reader .hit.next { right: 0; }
+.reader .hit:focus-visible { outline: 2px solid var(--cyan); outline-offset: -4px; }
+.reader .bar { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: .75rem; }
+.reader .bar button { font: 600 .85rem ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--paper); background: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: .5rem .9rem; cursor: pointer; }
+.reader .bar button:hover { border-color: var(--muted); }
+.reader .bar button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.reader .bar button[aria-pressed="true"] { border-color: var(--cyan); color: var(--cyan); }
+.reader .bar button:disabled { opacity: .35; cursor: default; }
+.reader .dots { display: flex; gap: 6px; align-items: center; }
+.reader .dots i { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+.reader .dots i.act { width: 2px; height: 14px; border-radius: 0; background: transparent; margin-inline: 4px; border-left: 1px solid var(--muted); }
+.reader .dots i.on { background: var(--cyan); }
+.reader .hint { font-size: .8rem; color: var(--muted); text-align: center; margin-top: .5rem; }
+.reader noscript { display: block; padding: 1rem; }
+@media (max-width: 520px) { .reader .hint { display: none; } .reader .bar button { padding: .45rem .7rem; } }
+@media (prefers-reduced-motion: reduce) { .reader .page img { transition: none; } }

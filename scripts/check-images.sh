@@ -22,7 +22,7 @@ bad=$(
     '*.avif' '*.PNG' '*.GIF' '*.JPG' '*.JPEG' |
     while IFS= read -r f; do
       case "$f" in
-        assets/icons/* | docs/clipborg.png | docs/paperclip.png | site/assets/*) continue ;;
+        assets/icons/* | docs/clipborg.png | docs/paperclip.png | site/assets/* | site/comic/act[12]-p[0-9][0-9].jpg) continue ;;
       esac
       printf '%s\n' "$f"
     done

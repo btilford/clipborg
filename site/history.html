@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A history of clipborg</title>
+<meta name="description" content="The history of clipborg, as a two-act comic.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/reader.css">
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="brand" href="./"><img src="assets/favicon.png" alt="" width="28" height="28">clipborg</a>
+  <a href="./">Home</a>
+  <a href="install.html">Install</a>
+  <a href="usage.html">Usage</a>
+  <a href="history.html" aria-current="page">History</a>
+  <a href="@REPO@">GitHub</a>
+</div></nav>
+
+<main class="wrap">
+<h1 style="margin-top:2rem">A history of clipborg</h1>
+<p>Two acts. Turn pages with the buttons, the arrow keys, a swipe, or a tap on either edge of the page.
+<b>Panel by panel</b> zooms in on each panel in turn, which suits a phone.</p>
+
+<section class="reader" id="reader" aria-label="Comic reader">
+  <p class="where" id="where" aria-live="polite">Act I · page 1 of 5</p>
+  <div class="stage" id="stage">
+    <div class="page" id="page">
+      <img id="img" alt="">
+      <button class="hit prev" id="hitPrev" aria-label="Previous page"></button>
+      <button class="hit next" id="hitNext" aria-label="Next page"></button>
+    </div>
+  </div>
+  <div class="bar">
+    <button id="prev">&larr; Prev</button>
+    <div class="dots" id="dots" aria-hidden="true"></div>
+    <button id="next">Next &rarr;</button>
+    <button id="mode" aria-pressed="false">Panel by panel</button>
+  </div>
+  <noscript>The reader needs JavaScript. The pages are <code>comic/act1-p01.jpg</code> to <code>comic/act2-p06.jpg</code>.</noscript>
+</section>
+</main>
+
+<footer><div class="wrap">MIT licensed. <a href="@REPO@">Source on GitHub</a>.</div></footer>
+<script src="assets/reader.js"></script>
+</body>
+</html>
