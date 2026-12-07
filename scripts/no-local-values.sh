@@ -240,7 +240,9 @@ check_pattern() {
   label="$1"
   pattern="$2"
   extra="${3:-}"
-  hits=$(printf '%s' "$content" | grep -nE "$pattern" | grep -vE "$SHARED_EXCL")
+  # A line carrying "gate-allow" is opted out, as for the token and IP checks: one
+  # visible per-line marker, never a path exemption.
+  hits=$(printf '%s' "$content" | grep -nE "$pattern" | grep -vE "$SHARED_EXCL" | grep -v 'gate-allow')
   [ -n "$extra" ] && hits=$(printf '%s' "$hits" | grep -vE "$extra")
   hits=$(printf '%s' "$hits" | head -5)
   if [ -n "$hits" ]; then
